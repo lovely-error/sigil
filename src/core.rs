@@ -132,8 +132,8 @@ pub enum Core {
     W,
     /// Introduction `sup` (all args explicit; iota lives with `w_rect`).
     Sup,
-    /// W eliminator (primitive constant; iota needs an environment — see
-    /// `w_rect_env_redex` — so it fires in `eval`, not `do_apply`).
+    /// W eliminator (primitive constant; iota fires uniformly in `elim_redex`
+    /// via `w_rect_reduce` across `eval`, `do_apply`, and `whnf`).
     WRect,
     Lam { name: String, body: Box<Core> },
     App(Box<Core>, Box<Core>),
@@ -254,9 +254,8 @@ pub enum Value {
     W,
     /// Stuck W introduction (canonical tree once fully applied).
     Sup,
-    /// Stuck W eliminator (iota needs an environment — see
-    /// `w_rect_env_redex` — so unlike the other eliminators it never fires
-    /// in `do_apply`/`whnf`, only in `eval`).
+    /// Stuck W eliminator (iota fires uniformly in `elim_redex` via
+    /// `w_rect_reduce` across `eval`, `do_apply`, and `whnf`).
     WRect,
     Lam { name: String, body: Closure },
     App(Box<Value>, Box<Value>),
@@ -709,51 +708,87 @@ fn w_rect_reduce(
 }
 
 fn has_unsolved_meta(v: &Value, metas: MetaLookup<'_>) -> bool {
+    has_unsolved_meta_in(v, metas, 0)
+}
+
+fn has_unsolved_meta_in(v: &Value, metas: MetaLookup<'_>, depth: u32) -> bool {
+    if depth > DEPTH_LIMIT {
+        return true;
+    }
     match v {
         Value::Meta { id, spine, .. } => match metas(*id, spine) {
-            Some(resolved) => has_unsolved_meta(&resolved, metas),
+            Some(resolved) => has_unsolved_meta_in(&resolved, metas, depth + 1),
             None => true,
         },
         Value::App(f, a)
         | Value::Pair(f, a)
         | Value::Either(f, a)
-        | Value::Quotient(f, a) => has_unsolved_meta(f, metas) || has_unsolved_meta(a, metas),
-        Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
-            has_unsolved_meta(dom, metas) || has_unsolved_meta_closure(cod, metas)
+        | Value::Quotient(f, a) => {
+            has_unsolved_meta_in(f, metas, depth + 1) || has_unsolved_meta_in(a, metas, depth + 1)
         }
-        Value::Lam { body, .. } => has_unsolved_meta_closure(body, metas),
+        Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
+            has_unsolved_meta_in(dom, metas, depth + 1)
+                || has_unsolved_meta_closure(cod, metas, depth + 1)
+        }
+        Value::Lam { body, .. } => has_unsolved_meta_closure(body, metas, depth + 1),
         Value::Inl(a) | Value::Inr(a) | Value::Fst(a) | Value::Snd(a) | Value::QuotMk(a) => {
-            has_unsolved_meta(a, metas)
+            has_unsolved_meta_in(a, metas, depth + 1)
         }
         _ => false,
     }
 }
 
-fn has_unsolved_meta_closure(c: &Closure, metas: MetaLookup<'_>) -> bool {
-    c.env.iter().any(|e| has_unsolved_meta(e, metas)) || contains_meta_core_unsolved(&c.term)
+fn has_unsolved_meta_closure(c: &Closure, metas: MetaLookup<'_>, depth: u32) -> bool {
+    if depth > DEPTH_LIMIT {
+        return true;
+    }
+    c.env.iter().any(|e| has_unsolved_meta_in(e, metas, depth + 1))
+        || has_unsolved_meta_core(&c.term, c.env.len() + 1, metas, depth + 1)
 }
 
-fn contains_meta_core_unsolved(t: &Core) -> bool {
+fn has_unsolved_meta_core(t: &Core, env_len: usize, metas: MetaLookup<'_>, depth: u32) -> bool {
+    if depth > DEPTH_LIMIT {
+        return true;
+    }
     match t {
-        Core::Hole { .. } => true,
+        Core::Hole { id, spine, .. } => {
+            let sp_len = match spine {
+                Some(sp) => {
+                    if sp.iter().any(|e| has_unsolved_meta_core(e, env_len, metas, depth + 1)) {
+                        return true;
+                    }
+                    sp.len()
+                }
+                None => env_len,
+            };
+            let dummy: Vec<Value> = (0..sp_len).map(Value::Var).collect();
+            match metas(*id, &dummy) {
+                Some(resolved) => has_unsolved_meta_in(&resolved, metas, depth + 1),
+                None => true,
+            }
+        }
         Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
-            contains_meta_core_unsolved(dom) || contains_meta_core_unsolved(cod)
+            has_unsolved_meta_core(dom, env_len, metas, depth + 1)
+                || has_unsolved_meta_core(cod, env_len + 1, metas, depth + 1)
         }
         Core::Pair(a, b)
         | Core::Either(a, b)
         | Core::App(a, b)
         | Core::Quotient(a, b)
-        | Core::Ann(a, b) => contains_meta_core_unsolved(a) || contains_meta_core_unsolved(b),
-        Core::Inl(a)
-        | Core::Inr(a)
-        | Core::Fst(a)
-        | Core::Snd(a)
-        | Core::QuotMk(a)
-        | Core::Lam { body: a, .. } => contains_meta_core_unsolved(a),
+        | Core::Ann(a, b) => {
+            has_unsolved_meta_core(a, env_len, metas, depth + 1)
+                || has_unsolved_meta_core(b, env_len, metas, depth + 1)
+        }
+        Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
+            has_unsolved_meta_core(a, env_len, metas, depth + 1)
+        }
+        Core::Lam { body, .. } => has_unsolved_meta_core(body, env_len + 1, metas, depth + 1),
         Core::Let { ann, val, body, .. } => {
-            ann.as_ref().is_some_and(|a| contains_meta_core_unsolved(a))
-                || contains_meta_core_unsolved(val)
-                || contains_meta_core_unsolved(body)
+            ann.as_ref().is_some_and(|a| {
+                !matches!(a.as_ref(), Core::Hole { .. })
+                    && has_unsolved_meta_core(a, env_len, metas, depth + 1)
+            }) || has_unsolved_meta_core(val, env_len, metas, depth + 1)
+                || has_unsolved_meta_core(body, env_len + 1, metas, depth + 1)
         }
         _ => false,
     }
@@ -1432,8 +1467,12 @@ fn norm_for_conv(
     if !allow_pmct {
         return Ok(cur);
     }
-    for _ in 0..8 {
+    loop {
+        if *fuel == 0 {
+            return Err(EvalError { msg: "evaluation fuel exhausted during conversion".to_string() });
+        }
         if let Some(next) = pmct_eta_step(&cur, level, var_types, globals, metas, fuel, depth, ucs)? {
+            *fuel = fuel.saturating_sub(1);
             cur = whnf_m(&next, globals, metas, fuel)?;
         } else {
             break;

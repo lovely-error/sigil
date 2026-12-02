@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A universe level: concrete `Const(n)` (`Type0`, `Type1`, ...) or an
 /// inference variable `Var(a)` (surface `Type`, typical ambiguity).
@@ -70,7 +70,7 @@ impl fmt::Display for Level {
     }
 }
 
-static LEVEL_SUPPLY: AtomicU32 = AtomicU32::new(0);
+static LEVEL_SUPPLY: AtomicU64 = AtomicU64::new(0);
 
 /// Substitute levels through one side of a constraint.
 fn subst_side(l: Level, m: &HashMap<u32, Level>) -> Level {
@@ -87,8 +87,11 @@ pub fn subst_level_constraint(c: &Constraint, m: &HashMap<u32, Level>) -> Constr
 
 /// Mint a fresh level variable id. Deterministic for fixed input (single
 /// elaboration order); ids carry no meaning across runs — never assert them.
+/// Fails loudly rather than wrapping if the u32 supply is ever exhausted.
 pub fn fresh_level_var() -> u32 {
-    LEVEL_SUPPLY.fetch_add(1, Ordering::SeqCst)
+    let id = LEVEL_SUPPLY.fetch_add(1, Ordering::SeqCst);
+    assert!(id <= u32::MAX as u64, "universe level variable supply exhausted");
+    id as u32
 }
 
 /// Check a set of constraints for satisfiability. `Ok(())` means some
@@ -163,8 +166,11 @@ pub fn check_satisfiable(cs: &[Constraint]) -> Result<(), String> {
     for _ in 0..nnodes {
         last = None;
         for (ei, &(u, v, w)) in edges.iter().enumerate() {
-            if dist[v] > dist[u] + w {
-                dist[v] = dist[u] + w;
+            let cand = dist[u]
+                .checked_add(w)
+                .ok_or_else(|| "universe constraint arithmetic overflow".to_string())?;
+            if dist[v] > cand {
+                dist[v] = cand;
                 pred[v] = Some(ei);
                 last = Some(v);
             }

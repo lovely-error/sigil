@@ -36,6 +36,7 @@ convention is sampled by the tour below.
 | `fail_bogus_rec.sig` | Bogus recursion shapes rejected. |
 | `fail_either.sig` | Non-sum scrutinees, bad motives, bare injections rejected. |
 | `fail_forward.sig`, `fail_self.sig` | Forward/self references rejected. |
+| `fail_global_scheme_ty.sig` | Bare global type aliases must instantiate retained universe scheme constraints in `check_ty`. |
 | `fail_hole.sig` | Undetermined holes fail with typed-hole errors; infer-position holes need annotations. |
 | `fail_hole_subtyping.sig` | Creation-context hole checking blocks `* : *`, `Type0 : Type0`, second-order spine smuggling, path lifting, and closed Hurkens `Void`. |
 | `fail_hole_universe.sig` | Unchecked hole solutions against universe levels rejected. |

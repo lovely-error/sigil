@@ -549,14 +549,6 @@ enum UOut {
     Mismatch,
 }
 
-fn combine_unify(a: UOut, b: UOut) -> UOut {
-    match (a, b) {
-        (UOut::Mismatch, _) | (_, UOut::Mismatch) => UOut::Mismatch,
-        (UOut::Defer, _) | (_, UOut::Defer) => UOut::Defer,
-        _ => UOut::Eq,
-    }
-}
-
 /// A solved metavariable's template: `params` records the de Bruijn levels
 /// from the Miller-pattern spine at solving time; instantiating at `spine`
 /// substitutes `Var(params[j]) -> spine[j]` into `body`.
@@ -1413,11 +1405,13 @@ impl Checker {
                 self.check_quot_rel(&a_v, r, ctx)?;
                 self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
-            Core::Fst(_) | Core::Snd(_) => {
-                self.infer(ty, ctx)?;
+            Core::Global(g, inst) => {
+                // Instantiate the global's retained universe constraints
+                // before `whnf` unfolds the alias (without cloning `gtypes`).
+                self.instantiate_global_constraints(*g, inst)?;
                 self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
-            Core::App(_, _) => {
+            Core::Fst(_) | Core::Snd(_) | Core::App(_, _) => {
                 self.infer(ty, ctx)?;
                 self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
@@ -1687,6 +1681,37 @@ impl Checker {
         self.infer_sort_value(&rxy, &ctx2)
     }
 
+    /// Validate a global reference and record its retained universe scheme
+    /// constraints substituted through `inst`.
+    fn instantiate_global_constraints(&self, g: usize, inst: &[Level]) -> Result<(), CheckError> {
+        if self.failed.get(g).copied().unwrap_or(true) {
+            let nm = self.gnames.get(g).cloned().unwrap_or_else(|| format!("g{g}"));
+            return Err(CheckError::new(format!("reference to failed/unknown definition '{nm}'")));
+        }
+        let Some(scheme) = self.gschemes.get(g) else {
+            return Err(CheckError::new(format!("unknown global g{g}")));
+        };
+        if scheme.arity() != inst.len() {
+            return Err(CheckError::new(format!(
+                "global g{g} takes {} universe levels, got {} (stale reference — please report)",
+                scheme.arity(),
+                inst.len(),
+            )));
+        }
+        if !scheme.constraints.is_empty() {
+            let map: HashMap<u32, Level> = scheme
+                .vars
+                .iter()
+                .copied()
+                .zip(inst.iter().copied())
+                .collect();
+            for c in &scheme.constraints {
+                self.urecord(subst_level_constraint(c, &map));
+            }
+        }
+        Ok(())
+    }
+
     // -- inference ----------------------------------------------------------
 
     fn infer(&self, term: &Core, ctx: &Ctx) -> Result<Value, CheckError> {
@@ -1700,35 +1725,24 @@ impl Checker {
                     .ok_or_else(|| CheckError::new(format!("untyped variable at de Bruijn index {ix}")))
             }
             Core::Global(g, inst) => {
-                if self.failed.get(*g).copied().unwrap_or(true) {
-                    let nm = self.gnames.get(*g).cloned().unwrap_or_else(|| format!("g{g}"));
-                    return Err(CheckError::new(format!("reference to failed/unknown definition '{nm}'")));
-                }
-                let scheme = self.gschemes.get(*g).cloned().unwrap_or_default();
-                if scheme.arity() != inst.len() {
-                    return Err(CheckError::new(format!(
-                        "global g{g} takes {} universe levels, got {} (stale reference — please report)",
-                        scheme.arity(),
-                        inst.len(),
-                    )));
-                }
-                // Instantiate: substitute the instance for scheme variables in
-                // the stored type, and re-add the retained constraints
-                // (substituted) — this use varies independently of all others.
-                let map: HashMap<u32, Level> = scheme
-                    .vars
-                    .iter()
-                    .copied()
-                    .zip(inst.iter().copied())
-                    .collect();
-                for c in &scheme.constraints {
-                    self.urecord(subst_level_constraint(c, &map));
-                }
-                self.gtypes
+                self.instantiate_global_constraints(*g, inst)?;
+                let scheme = self.gschemes.get(*g).expect("validated above");
+                let ty = self
+                    .gtypes
                     .get(*g)
-                    .and_then(|o| o.clone())
-                    .map(|ty| subst_level_value(&ty, &map))
-                    .ok_or_else(|| CheckError::new(format!("unknown global g{g}")))
+                    .and_then(|o| o.as_ref())
+                    .ok_or_else(|| CheckError::new(format!("unknown global g{g}")))?;
+                if scheme.vars.is_empty() {
+                    Ok(ty.clone())
+                } else {
+                    let map: HashMap<u32, Level> = scheme
+                        .vars
+                        .iter()
+                        .copied()
+                        .zip(inst.iter().copied())
+                        .collect();
+                    Ok(subst_level_value(ty, &map))
+                }
             }
             Core::Sort(Sort::Star) => Ok(Value::Sort(Sort::Type(Level::Const(0)))), // `* : Type0`
             // Every level has a type one up (axioms live in `infer_sort_value`
@@ -2375,40 +2389,52 @@ impl Checker {
         let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
         match (a, b) {
             (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
-                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)?;
-                if dom == UOut::Mismatch {
-                    return Ok(UOut::Mismatch);
+                let p_ckpt = self.postponed.borrow().len();
+                match self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)? {
+                    UOut::Mismatch => Ok(UOut::Mismatch),
+                    UOut::Defer => {
+                        self.postponed.borrow_mut().truncate(p_ckpt);
+                        self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                        Ok(UOut::Defer)
+                    }
+                    UOut::Eq => {
+                        let mut ctx2 = ctx.clone();
+                        while ctx2.len() < level {
+                            let lv = ctx2.len();
+                            ctx2.push_untyped(Value::Var(lv));
+                        }
+                        let fresh = Value::Var(level);
+                        let zd1 = self.zonk_value(d1)?;
+                        ctx2.push(zd1, fresh.clone());
+                        let v1 = self.apply_closure(c1, fresh.clone())?;
+                        let v2 = self.apply_closure(c2, fresh)?;
+                        self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)
+                    }
                 }
-                let mut ctx2 = ctx.clone();
-                while ctx2.len() < level {
-                    let lv = ctx2.len();
-                    ctx2.push_untyped(Value::Var(lv));
-                }
-                let fresh = Value::Var(level);
-                let zd1 = self.zonk_value(d1)?;
-                ctx2.push(zd1, fresh.clone());
-                let v1 = self.apply_closure(c1, fresh.clone())?;
-                let v2 = self.apply_closure(c2, fresh)?;
-                let cod = self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)?;
-                Ok(combine_unify(dom, cod))
             }
             (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
-                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)?;
-                if dom == UOut::Mismatch {
-                    return Ok(UOut::Mismatch);
+                let p_ckpt = self.postponed.borrow().len();
+                match self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)? {
+                    UOut::Mismatch => Ok(UOut::Mismatch),
+                    UOut::Defer => {
+                        self.postponed.borrow_mut().truncate(p_ckpt);
+                        self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                        Ok(UOut::Defer)
+                    }
+                    UOut::Eq => {
+                        let mut ctx2 = ctx.clone();
+                        while ctx2.len() < level {
+                            let lv = ctx2.len();
+                            ctx2.push_untyped(Value::Var(lv));
+                        }
+                        let fresh = Value::Var(level);
+                        let zd1 = self.zonk_value(d1)?;
+                        ctx2.push(zd1, fresh.clone());
+                        let v1 = self.apply_closure(c1, fresh.clone())?;
+                        let v2 = self.apply_closure(c2, fresh)?;
+                        self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)
+                    }
                 }
-                let mut ctx2 = ctx.clone();
-                while ctx2.len() < level {
-                    let lv = ctx2.len();
-                    ctx2.push_untyped(Value::Var(lv));
-                }
-                let fresh = Value::Var(level);
-                let zd1 = self.zonk_value(d1)?;
-                ctx2.push(zd1, fresh.clone());
-                let v1 = self.apply_closure(c1, fresh.clone())?;
-                let v2 = self.apply_closure(c2, fresh)?;
-                let cod = self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)?;
-                Ok(combine_unify(dom, cod))
             }
             (Value::Either(a1, b1), Value::Either(a2, b2)) => {
                 let p_ckpt = self.postponed.borrow().len();
@@ -4656,6 +4682,7 @@ mod tests {
             ("fail_hole_universe", include_str!("../examples/fail_hole_universe.sig")),
             ("fail_hole_subtyping", include_str!("../examples/fail_hole_subtyping.sig")),
             ("fail_subsumes_pmct", include_str!("../examples/fail_subsumes_pmct.sig")),
+            ("fail_global_scheme_ty", include_str!("../examples/fail_global_scheme_ty.sig")),
             ("fail_leib_lift", include_str!("../examples/fail_leib_lift.sig")),
             ("fail_quot_stuck", include_str!("../examples/fail_quot_stuck.sig")),
         ] {
@@ -5488,6 +5515,94 @@ mod tests {
                id_path * ((A:Type0) -> A -> Unit); \
              def use1 : path * (PolyProp ()) ((A:Type1) -> A -> Unit) = \
                id_path * ((A:Type1) -> A -> Unit);",
+        );
+    }
+
+    #[test]
+    fn global_scheme_constraints_enforced_in_type_position() {
+        // Every attack in `fail_global_scheme_ty.sig` must fail with a
+        // universe inconsistency while the helper defs (`ReqLt`, `ReqGt0`) check.
+        let src = include_str!("../examples/fail_global_scheme_ty.sig");
+        let checker = check_program(src).expect("fail_global_scheme_ty.sig must parse");
+        for d in &checker.decls {
+            if d.name.starts_with("bad_") {
+                assert!(
+                    !d.ok,
+                    "attack '{}' must be rejected, but checked OK!",
+                    d.name
+                );
+                let err = d.error.as_deref().unwrap_or("");
+                assert!(
+                    err.contains("universe inconsistency"),
+                    "attack '{}' must fail with universe inconsistency, got: {err}",
+                    d.name
+                );
+            } else {
+                assert!(
+                    d.ok,
+                    "helper '{}' must check OK, got: {:?}",
+                    d.name, d.error
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pmct_eta_deep_chain_reduces_beyond_eight() {
+        // `norm_for_conv` is bounded by shared fuel rather than a hardcoded
+        // 8-step cap, so a 10-step nested PMCT transport chain normalizes cleanly.
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def chain10 : (T:*) -> (v:T) -> (p:path T v v) -> (P:(T -> *)) -> (x:P v) \
+               -> path (P v) (p P (p P (p P (p P (p P (p P (p P (p P (p P (p P x)))))))))) x = \
+               \\T v p P x. id_path (P v) x;",
+        );
+    }
+
+    #[test]
+    fn unify_rigid_pi_defers_cleanly_until_domain_solves() {
+        // When `Pi` domain unification returns `UOut::Defer` (non-pattern meta
+        // `?0[()]` vs `Unit`), `unify_rigid` must postpone the whole `Pi`
+        // rather than checking codomains under the un-unified flex domain.
+        let c = Checker::new();
+        let ctx = Ctx::default();
+        c.ensure_meta(0, Span::empty(0), Some(Value::Sort(Sort::Star)), 0, &ctx).unwrap();
+        let flex_dom = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Pt] };
+        // `Pi(x : ?0[()], x)` vs `Pi(x : Unit, ())` (Unit-eta on `x` vs `()`
+        // only succeeds once `?0` resolves to `Unit`; before then it must Defer,
+        // NOT Mismatch!).
+        let pi1 = Value::Pi {
+            name: "x".to_string(),
+            dom: Box::new(flex_dom),
+            cod: Closure::new(vec![], Core::Bound(0)),
+        };
+        let pi2 = Value::Pi {
+            name: "x".to_string(),
+            dom: Box::new(Value::Unit),
+            cod: Closure::new(vec![], Core::Pt),
+        };
+        let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+        assert_eq!(c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(), UOut::Defer);
+    }
+
+    #[test]
+    fn w_rect_reduces_with_solved_eta_hole_in_step() {
+        // A solved eta-expanded hole (`_ : Unit -> Unit` -> `\_. ()`) inside
+        // `w_rect`'s step function must NOT keep `w_rect` iota stuck.
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def T : * = W Unit (\\_. Void); \
+             def leaf : T = sup Unit (\\_. Void) () (\\v. absurd T v); \
+             def step_with_hole : path Unit \
+               (w_rect Unit (\\_. Void) (\\_. Unit) (\\a f ih. ((_ : Unit -> Unit) a)) leaf) \
+               () = id_path Unit (); \
+             def Bool : * = Unit or Unit; \
+             def step_bool : path Bool \
+               (w_rect Unit (\\_. Void) (\\_. Bool) \
+                 (\\a f ih. unit_rect (\\_. Bool) (inl () : Bool) ((_ : Unit -> Unit) a)) leaf) \
+               (inl () : Bool) = id_path Bool (inl () : Bool);",
         );
     }
 }

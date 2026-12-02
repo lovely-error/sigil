@@ -235,7 +235,7 @@ Every known attack path is pinned; run them as part of `cargo test`
 | Gate file | Attack it blocks |
 |---|---|
 | `fail_hurkens_star.sig` | **Consistency gate**: impredicativity + large motives → Hurkens' `V` in `*` |
-| `fail_levels.sig`, `fail_typetype.sig`, `fail_pi_level.sig` | `Type : Type` via concrete or inferred levels |
+| `fail_levels.sig`, `fail_typetype.sig`, `fail_pi_level.sig`, `fail_global_scheme_ty.sig` | `Type : Type` via concrete/inferred levels and retained global scheme constraints in type positions |
 | `fail_alias*.sig`, `fail_tele.sig` | Saturated families smuggled as terms (via aliases, lets, projections, telescopes) |
 | `fail_k_conv.sig` | K-as-conversion over-identifying branches |
 | `fail_leib_lift.sig` | Leibniz proofs lifted into large motives |

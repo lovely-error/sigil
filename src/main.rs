@@ -43,8 +43,8 @@
 //! - `W`-types: `W : (A:Type(?a)) -> (B:(A -> Type(?b))) -> Type(?m)` with
 //!   `?a, ?b <= ?m`; `W A B` applications compute their level from the
 //!   actuals, so small-data trees still live in `*`. `sup` introduction and
-//!   dependent `w_rect` (iota builds an IH closure, so it fires in `eval`
-//!   where environments exist). Nat derived two ways (`examples/nat.sig`):
+//!   dependent `w_rect` (iota fires uniformly in `elim_redex` across `eval`,
+//!   `do_apply`, and `whnf`). Nat derived two ways (`examples/nat.sig`):
 //!   structurally via `W` with a split Bool family (formation/intro plus
 //!   non-dependent recursion via `either_rect`-split steps, plus dependent
 //!   induction via funext/Unit-eta transports under a generalized motive)

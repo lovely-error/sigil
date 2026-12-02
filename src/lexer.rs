@@ -33,7 +33,10 @@ impl Span {
 }
 
 pub fn line_col(src: &str, off: usize) -> (usize, usize) {
-    let off = off.min(src.len());
+    let mut off = off.min(src.len());
+    while off > 0 && !src.is_char_boundary(off) {
+        off -= 1;
+    }
     let upto = &src[..off];
     let line = upto.bytes().filter(|&b| b == b'\n').count() + 1;
     // Character columns (not byte offsets): a multibyte character before the
@@ -414,5 +417,16 @@ mod tests {
     fn lex_bad_char() {
         assert!(lex("@").is_err());
         assert!(lex("- x").is_err());
+    }
+
+    #[test]
+    fn line_col_mid_multibyte_does_not_panic() {
+        // `λ` is 2 UTF-8 bytes; byte offset 1 is mid-character and must clamp
+        // safely without panicking.
+        let src = "λx. x";
+        assert_eq!(line_col(src, 0), (1, 1));
+        assert_eq!(line_col(src, 1), (1, 1));
+        assert_eq!(line_col(src, 2), (1, 2));
+        assert_eq!(line_col(src, 999), (1, 6));
     }
 }
