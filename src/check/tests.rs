@@ -1,0 +1,1594 @@
+use super::*;
+use crate::core::{eval, ConvCtx, Prim};
+
+fn conv_type_closed(a: &Value, b: &Value, globals: &GlobalVals) -> Result<bool, EvalError> {
+    let mut fuel = FUEL_LIMIT;
+    let mut ucs = Vec::new();
+    ConvCtx::closed(globals, &mut fuel, &mut ucs, true).conv_type(0, a, b, &mut Vec::new(), 0)
+}
+
+fn ok(src: &str) -> Checker {
+    let c = check_program(src).expect("parse failed");
+    assert!(!c.has_errors(), "expected OK, got:\n{}", c.report());
+    c
+}
+
+fn fails(src: &str) -> Checker {
+    let c = check_program(src).expect("parse failed");
+    assert!(c.has_errors(), "expected failure, got OK:\n{}", c.report());
+    c
+}
+
+#[test]
+fn identity_checks() {
+    ok("def id : (T : *) -> T -> T = \\T x. x;");
+}
+
+#[test]
+fn const_checks() {
+    ok("def const : (A : *) -> (B : *) -> A -> B -> A = \\A B x y. x;");
+}
+
+#[test]
+fn sorts_stratified() {
+    // Axioms: `* : Type0`, `Type0 : Type1` ...
+    ok("def a : Type0 = *;");
+    ok("def b : Type0 = * -> *;");
+    ok("def c : Type1 = Type0;");
+    // ... but no level contains itself (Girard-analog, checked directly)
+    // ...
+    fails("def bad : Type0 = Type0;");
+    // ... and `*` lives in `Type0`, not in `*` (no `* : *`).
+    fails("def bad : * = *;");
+    // Typical ambiguity: bare `Type` elaborates and generalizes.
+    ok("def t : Type = Type;");
+    ok("def up : Type1 = Type0 -> Type0;");
+}
+
+#[test]
+fn impredicative_pi() {
+    // Large domain, `*`-codomain: accepted (impredicative into `*` at any
+    // domain level). Here `P` ranges over type constructors, yet the
+    // result stays small.
+    ok("def polyid : (P : * -> *) -> (u : *) -> P u -> P u = \\P u x. x;");
+    // But `T -> *` (small domain, `*`-as-codomain-term) lives in `Type0`,
+    // not `*` (predicative above `*` — the codomain *term* `*` is itself
+    // large).
+    fails("def f : * = (T : *) -> T -> *;");
+    ok("def f : Type0 = (T : *) -> T -> *;");
+    // Quantifying over a sort is well-formed (every level has a successor)
+    // and lands one level up.
+    ok("def f : Type1 = (A : Type0) -> A -> A;");
+    fails("def f : Type0 = (A : Type0) -> A -> A;");
+}
+
+#[test]
+fn hurkens_v_stays_large() {
+    // Hurkens' V needs `A -> *` at small level to close in `*`; here that
+    // arrow lives in `Type0`, so V lands in `Type0` — the paradox's
+    // self-membership switch (`V : *`) is rejected. (If this `fails` ever
+    // flips to `ok`, the design is inconsistent — see the header gate.)
+    fails("def v : * = (A:*) -> ((A -> *) -> (A -> *)) -> A -> *;");
+    ok("def v : Type0 = (A:*) -> ((A -> *) -> (A -> *)) -> A -> *;");
+}
+
+#[test]
+fn universe_polymorphic_reuse() {
+    // One `id` serves two pinned levels: each reference mints a fresh
+    // instance, so the `? = 0` and `? = 5` requirements never meet.
+    // (With shared/floating levels this cycles and fails.)
+    ok("def id : (A:Type) -> A -> A = \\A x. x;");
+    ok("def id : (A:Type) -> A -> A = \\A x. x; \
+        def f : (X:Type0) -> X -> X = id; \
+        def g : (X:Type5) -> X -> X = id;");
+}
+
+#[test]
+fn user_case_analysis_reused_at_two_levels() {
+    // A user-written eliminator over ambiguous levels, used on `*`-data
+    // with a `*`-motive AND on `Type0`-data with a `Type1`-motive.
+    ok("def mycase : (A:Type) -> (B:Type) -> (P:((A or B) -> Type)) -> (f:(a:A) -> P (inl a)) -> (g:(b:B) -> P (inr b)) -> (e:A or B) -> P e = \\A B P f g e. either_rect A B (\\x. P x) (\\a. f a) (\\b. g b) e; \
+        def u1 : Unit = mycase Unit Unit (\\_. Unit) (\\_. ()) (\\_. ()) (inl () : Unit or Unit); \
+        def u2 : Type1 = mycase Type0 Type0 (\\_. Type1) (\\_. Type0) (\\_. Type0) (inl Unit : Type0 or Type0);");
+}
+
+#[test]
+fn leibniz_path_suite() {
+    // Definitional Leibniz equality, living in `*`, eliminating
+    // definitionally (motive domains are `(T -> *)`-typed = `#`-domains
+    // with `*`-codomains, so `(#,*)` keeps every step small).
+    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);");
+    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+        def path_subst : (T:*) -> (a:T) -> (b:T) -> (p:path T a b) -> (M:(T -> *)) -> (v:M a) -> M b = \\T a b p M v. p M v;");
+    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+        def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h;");
+    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+        def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+        def path_symm : (T:*) -> (a:T) -> (b:T) -> (p:path T a b) -> path T b a = \\T a b p. p (\\i. path T i a) (id_path T a);");
+}
+
+#[test]
+fn path_sig_checks_end_to_end() {
+    let src = include_str!("../../examples/path.sig");
+    let checker = check_program(src).expect("path.sig must parse");
+    assert!(
+        !checker.has_errors(),
+        "path.sig must check:\n{}",
+        checker.report()
+    );
+}
+
+#[test]
+fn bad_application_rejected() {
+    // `f` takes one arg; the second application hits non-function `Type0`.
+    fails("def f : * -> Type0 = \\x. x; def b : Type0 = f * *;");
+}
+
+#[test]
+fn argument_is_checked_despite_reduction() {
+    // `k` ignores its 2nd arg; a bad 2nd arg (`Type0` never fits in `Unit`)
+    // must still fail even though the application would reduce past it.
+    fails("def k : (T : *) -> T -> Type0 = \\T x. *; def b : Type0 = k Unit Type0;");
+}
+
+#[test]
+fn annotated_let_checks() {
+    // `* : Type0`, so a let-bound `*` needs a `Type0` annotation (or inference).
+    ok("def a : Type0 = let X : Type0 = * in X;");
+    ok("def a : Type0 = let X = * in X;");
+}
+
+#[test]
+fn eta_holds() {
+    // `\\x. f x` checks against the same Pi as `f`.
+    ok("def e : ((T : *) -> T -> T) -> (T : *) -> T -> T = \\f. \\T x. f T x;");
+}
+
+#[test]
+fn forward_ref_rejected() {
+    fails("def a : Type0 = b; def b : Type0 = *;");
+}
+
+#[test]
+fn self_ref_rejected() {
+    fails("def a : Type0 = a;");
+}
+
+#[test]
+fn unbound_rejected() {
+    fails("def a : Type0 = nope;");
+}
+
+#[test]
+fn duplicate_rejected() {
+    fails("def a : Type0 = *; def a : Type0 = *;");
+}
+
+#[test]
+fn dependent_codomain_substitutes() {
+    // `\\T x. x` against `(T : *) -> (x : T) -> T`: 2nd binder type is `T`.
+    ok("def id : (T : *) -> (x : T) -> T = \\T x. x;");
+    fails("def id : (T : *) -> (x : T) -> Unit = \\T x. x;");
+}
+
+#[test]
+fn void_is_empty_but_wellformed() {
+    // `Void : *`, and `absurd` eliminates into any small type.
+    ok("def v : * = Void;");
+    ok("def exfalso : (A:*) -> Void -> A = \\A v. absurd A v;");
+    ok("def absurdVoid : (v:Void) -> Void = \\v. absurd Void v;");
+}
+
+#[test]
+fn void_has_no_intro() {
+    // No lambda fits `Void`, sorts aren't its inhabitants ...
+    fails("def bad : Void = \\x. x;");
+    fails("def bad : Void = *;");
+    // ... and `absurd`'s arguments are still checked (soundness-critical:
+    // `*` fits nowhere near `Void`, even in scrutinee position).
+    fails("def b : * = absurd * *;");
+    fails("def b : (A:*) -> A = \\A. absurd A *;");
+}
+
+#[test]
+fn shadowing_ok() {
+    ok("def a : Type0 = let x : Type0 = * in let x : Type0 = x in x;");
+    ok("def a : Type0 = let x = * in let x = x in x;");
+}
+
+#[test]
+fn sigma_formation_predicative() {
+    // Small parts: small Sigma. (`Void` is the only closed small type.)
+    ok("def s : * = (x : Void) and Void;");
+    ok("def s : * = Void and Void;");
+    // `(a, b)` is values only — never a type spelling.
+    fails("def s : * = (Void, Void);");
+    // Any `Type0` part forces `Type0` — impredicative-Sigma would claim `*`.
+    fails("def bad : * = Void and *;");
+    ok("def good : Type0 = Void and *;");
+    fails("def bad : * = (u:*) -> ((A : * -> *) and A u);");
+    ok("def good : Type0 = (u:*) -> ((A : * -> *) and A u);");
+}
+
+#[test]
+fn pair_intro_projections() {
+    ok("def p : (v:Void) -> ((x:Void) and Void) = \\v. (absurd Void v, absurd Void v);");
+    ok("def f : (p:(x:Void) and Void) -> Void = \\p. fst p;");
+    ok("def s : (A:*) -> (B:A -> *) -> (p:(x:A) and B x) -> B (fst p) = \\A B p. snd p;");
+    // Iota computes: `fst`/`snd` of a literal reduce in conversion.
+    ok("def t : (v:Void) -> Void = \\v. fst ((absurd Void v), (absurd Void v));");
+    // `fst f x` is `(fst f) x`, not `fst (f x)` (needs no annotation
+    // since every part is neutral — lambdas as parts would, see below).
+    ok("def t : (f:Void -> Void) -> (v:Void) -> Void = \\f v. fst (f, (absurd Void v)) (absurd Void v);");
+    // The ignored component is still checked: projections cannot hide
+    // ill-typed pair halves.
+    fails("def bad : Unit = fst ((), (() : Void));");
+    fails("def bad : Unit = snd (((() : Void)), ());");
+    // Nested pairs are still accepted: their components are inferable.
+    ok("def t : Unit = fst ((), ((), ()));");
+    ok("def t : Unit = snd ((((), ()), ()));");
+}
+
+#[test]
+fn diverging_term_is_checked_error_not_crash() {
+    // Totality: fuel/depth-bounded evaluation turns divergence into a
+    // clean per-def error — even in annotation position (this used to
+    // overflow the host stack).
+    fails("def bad : (\\x. x x) (\\x. x x) = *;");
+}
+
+#[test]
+fn w_types_match_surface_spellings() {
+    // The hand-built W types must convert with the elaborated surface
+    // spellings (catches de Bruijn index slips loudly — this caught three
+    // across the other eliminators). The spellings use ambiguous `Type`
+    // (fresh variables), matching the primitives' level-generality:
+    // conversion is equality, so `*`-pinned spellings would (correctly)
+    // fail against the general hand types — `*`-usability is covered by
+    // the `ok(...)` tests below instead.
+    fn cross(src: &str, prim: &Core) {
+        let sexpr = crate::parser::parse_expr(src).expect("parse W type");
+        let mut checker = Checker::new();
+        let gmap = std::collections::HashMap::new();
+        let mut locals = Vec::new();
+        let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope W type");
+        let ctx = Ctx::default();
+        checker.infer_sort(&core, &ctx).expect("W type well-formed");
+        let empty: Env = Vec::new();
+        let surface_val = eval(&core, &empty, &checker.gvals).expect("eval W type");
+        let prim_val = checker.infer(prim, &ctx).expect("infer W primitive");
+        let eq = conv_type_closed(&surface_val, &prim_val, &checker.gvals)
+            .expect("conv W type");
+        if !eq {
+            let ps = crate::core::pretty_value(&surface_val, 0, &checker.gvals, &[]);
+            let qs = crate::core::pretty_value(&prim_val, 0, &checker.gvals, &[]);
+            panic!("hand-built W type differs from surface spelling: {src}\n surface: {ps}\n prim:    {qs}");
+        }
+    }
+    cross("(A:Type) -> (B:(A -> Type)) -> Type", &Core::Prim(Prim::W));
+    cross(
+        "(A:Type) -> (B:(A -> Type)) -> (a:A) -> (f:(B a) -> W A B) -> W A B",
+        &Core::Prim(Prim::Sup),
+    );
+    cross(
+        "(A:Type) -> (B:(A -> Type)) -> (P:((W A B) -> Type)) -> (s:(a:A) -> (f:(B a) -> W A B) -> ((b:B a) -> P (f b)) -> P (sup A B a f)) -> (w:W A B) -> P w",
+        &Core::Prim(Prim::WRect),
+    );
+}
+
+#[test]
+fn w_formation_intro_elim() {
+    // Formation over small families.
+    ok("def t : * = W Void (\\_. Void);");
+    // Introduction: label plus child-function.
+    ok("def t : (v:Void) -> W Void (\\_. Void) = \\v. sup Void (\\_. Void) v (\\x. absurd (W Void (\\_. Void)) x);");
+    // Full eliminator checks with all explicit args.
+    ok("def r : (A:*) -> (B:(A -> *)) -> (P:((w:W A B) -> *)) -> (s:(a:A) -> (f:(B a) -> W A B) -> ((b:B a) -> P (f b)) -> P (sup A B a f)) -> (w:W A B) -> P w = \\A B P s w. w_rect A B P s w;");
+}
+
+#[test]
+fn w_rect_iota_concrete() {
+    // Closed computation through the IH machinery: quoting, IH-lambda
+    // building, and nested application all run (result would stay stuck
+    // if any stage failed to fire).
+    ok("def t : (v:Void) -> Void = \\v. w_rect Void (\\_. Void) (\\_. Void) (\\a f ih. absurd Void a) (sup Void (\\_. Void) v (\\x. absurd (W Void (\\_. Void)) x));");
+}
+
+#[test]
+fn w_rect_iota_pinned_neutral() {
+    // With neutral `P`/`s`, only iota closes this gap: the goal mentions
+    // the reduced `s v f0 ih0` while the body infers the stuck chain.
+    // Fails without `w_rect_env_redex`. (`f0` is a binder — an inline
+    // `((\x. ...) b)` redex would hit the unrelated pre-existing limit
+    // that head-lambda applications never infer; binders stay neutral.)
+    ok("def t : (v:Void) -> (P:((w:W Void (\\_. Void)) -> *)) -> (s:(a:Void) -> (f:(Void -> W Void (\\_. Void))) -> ((b:Void) -> P (f b)) -> P (sup Void (\\_. Void) a f)) -> (f0:(Void -> W Void (\\_. Void))) -> (H:P (sup Void (\\_. Void) v f0) -> *) -> H (s v f0 (\\b. w_rect Void (\\_. Void) P s (f0 b))) -> H (w_rect Void (\\_. Void) P s (sup Void (\\_. Void) v f0)) = \\v P s f0 H h. h;");
+}
+
+#[test]
+fn w_rejects_nonsense() {
+    // Scrutinee must be a W-tree (`v : Void` is not one).
+    fails("def bad : (v:Void) -> Void = \\v. w_rect Void (\\_. Void) (\\_. Void) (\\a f ih. absurd Void a) v;");
+    // ...and motives are `*`-valued.
+    fails("def bad : (v:Void) -> Void = \\v. w_rect Void (\\_. Void) (\\_. *) (\\a f ih. absurd Void a) (sup Void (\\_. Void) v (\\x. absurd (W Void (\\_. Void)) x));");
+    // `W` needs small families (`*` itself never fits).
+    fails("def bad : * = W * (\\_. *);");
+    // The W-spine level shortcut must not skip checking its function
+    // part: this reduces to `W Unit` while hiding `(() : Void)`.
+    fails("def bad : Type0 = ((\\x. W Unit) (() : Void)) (\\_. Unit);");
+}
+
+#[test]
+fn wnat_recursion_derives_bare_transport_stalls() {
+    // Non-dependent `nat_rec` goes through (split family + convoy step),
+    // and full `nat_ind` with explicit transports checks in `nat.sig`;
+    // but a BARE `z` cannot cross the `inl`-branch (the child functions
+    // differ — transport, now derived, is genuinely required). So this
+    // shape must keep failing.
+    ok("def Bf : (Unit or Unit) -> * = \\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b; \
+        def nat_rec : (P:*) -> P -> (P -> P) -> W (Unit or Unit) Bf -> P = \\P z st w. w_rect (Unit or Unit) Bf (\\_. P) \
+              (\\a f ih. either_rect Unit Unit (\\a2. ((b:Bf a2) -> P) -> P) \
+                          (\\u ih2. z) \
+                          (\\u ih2. st (ih2 ())) \
+                          a ih) w;");
+    fails("def Bf : (Unit or Unit) -> * = \\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b; \
+        def WNat : * = W (Unit or Unit) Bf; \
+        def wzero : WNat = sup (Unit or Unit) Bf (inl () : Unit or Unit) (\\x. absurd WNat x); \
+        def inlCase : (P:(WNat -> *)) -> (z:P wzero) -> (f:(Void -> WNat)) -> P (sup (Unit or Unit) Bf (inl () : Unit or Unit) f) = \\P z f. z;");
+}
+
+#[test]
+fn nat_ind_stuck_at_sound() {
+    // With uniform PMCT eta, reflexive `quot_sound` transports (whose
+    // endpoints are definitionally equal, as in `funext` on equal child
+    // functions) reduce definitionally, so `nat_ind` computes on closed
+    // numerals (`wtwo`) even into `Bool`!
+    let base = include_str!("../../examples/nat.sig");
+    let comp_src = format!(
+        "{base}\ndef indBool : WNat -> Bool = nat_ind (\\_. Bool) (inl () : Bool) (\\_ _. (inr () : Bool));\ndef indBoolComp : path Bool (indBool wtwo) (inr () : Bool) = id_path Bool (inr () : Bool);"
+    );
+    let checker = check_program(&comp_src).expect("must parse");
+    assert!(
+        !checker.has_errors(),
+        "uniform PMCT eta must let `nat_ind` compute on closed `wtwo`:\n{}",
+        checker.report()
+    );
+    // Non-reflexive `quot_sound` (distinct endpoints `inl ()` vs `inr ()`)
+    // does NOT satisfy PMCT eta and stays genuinely stuck on `Bool`.
+    let stuck_src = format!(
+        "{base}\ndef stuck : path Bool (quot_sound Bool (\\_ _. Unit) (inl () : Bool) (inr () : Bool) () (\\_. Bool) (inl () : Bool)) (inl () : Bool) = id_path Bool (inl () : Bool);"
+    );
+    let checker = check_program(&stuck_src).expect("must parse");
+    assert!(
+        checker.has_errors(),
+        "non-reflexive `quot_sound` into Bool must stay stuck"
+    );
+    // Control: non-reflexive `quot_sound` into `Unit` still converts via
+    // Unit-eta (no reduction needed).
+    let ok_src = format!(
+        "{base}\ndef unitOk : path Unit (quot_sound Bool (\\_ _. Unit) (inl () : Bool) (inr () : Bool) () (\\_. Unit) ()) () = id_path Unit ();"
+    );
+    let checker = check_program(&ok_src).expect("must parse");
+    assert!(
+        !checker.has_errors(),
+        "non-reflexive `quot_sound` into Unit must convert by Unit-eta:\n{}",
+        checker.report()
+    );
+}
+
+#[test]
+fn assigned_hole_rechecks_against_expected_type() {
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    let sol = |body| MetaSolution { params: vec![], body };
+    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    c.assign_meta(0, sol(Value::Prim(Prim::Pt)));
+    c.check_hole(0, Span::empty(0), &Value::Prim(Prim::Unit), &ctx).unwrap();
+    c.ensure_meta(1, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    c.assign_meta(1, sol(Value::Prim(Prim::Pt)));
+    assert!(c.check_hole(1, Span::empty(0), &Value::Prim(Prim::Void), &ctx).is_err());
+    c.ensure_meta(2, Span::empty(0), None, 0, &ctx).unwrap();
+    c.assign_meta(2, sol(Value::Prim(Prim::Pt)));
+    c.ensure_meta(2, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    c.ensure_meta(3, Span::empty(0), None, 0, &ctx).unwrap();
+    c.assign_meta(3, sol(Value::Prim(Prim::Pt)));
+    assert!(c.ensure_meta(3, Span::empty(0), Some(Value::Prim(Prim::Void)), 0, &ctx).is_err());
+}
+
+#[test]
+fn rigid_pi_domain_mismatch_not_masked_by_meta() {
+    // A meta in the codomain must not hide an incompatible domain.
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(
+        0,
+        Span::empty(0),
+        Some(Value::Sort(Sort::Type(Level::Const(0)))),
+        0,
+        &ctx,
+    )
+    .unwrap();
+    let pi1 = Value::Pi {
+        name: "_".to_string(),
+        dom: Box::new(Value::Prim(Prim::Unit)),
+        cod: Closure::new(vec![], Core::Sort(Sort::Star)),
+    };
+    let pi2 = Value::Pi {
+        name: "_".to_string(),
+        dom: Box::new(Value::Prim(Prim::Void)),
+        cod: Closure::new(vec![], Core::Hole { id: 0, span: Span::empty(0), spine: None }),
+    };
+    let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+    assert_eq!(c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(), UOut::Mismatch);
+}
+
+#[test]
+fn hole_occurs_rejected() {
+    // `?0[] := ?0[] ()` would build an infinite term: occurs violation
+    // is a mismatch, never an assignment (and never a hang).
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
+    let m = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
+    let rhs = Value::App(Box::new(m.clone()), Box::new(Value::Prim(Prim::Pt)));
+    assert_eq!(c.unify_inner(&m, &rhs, None, &ctx, 0).unwrap(), UOut::Mismatch);
+}
+
+#[test]
+fn hole_level_bound_rejected() {
+    // Solutions may only mention levels older than the hole's oldest
+    // occurrence (`?0` from the empty context cannot see level 5).
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
+    let m = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
+    assert_eq!(c.unify_inner(&m, &Value::Var(5), None, &ctx, 0).unwrap(), UOut::Mismatch);
+}
+
+#[test]
+fn hole_postpone_makes_progress() {
+    // Flex-flex postpones; solving one side elsewhere unblocks the
+    // queued pair on drain (no progress → drain simply stops).
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
+    c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
+    let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
+    let m1 = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
+    assert_eq!(c.unify_inner(&m0, &m1, Some(&Value::Prim(Prim::Unit)), &ctx, 0).unwrap(), UOut::Defer);
+    assert_eq!(c.postponed.len(), 1);
+    assert_eq!(c.unify_inner(&m1, &Value::Prim(Prim::Pt), Some(&Value::Prim(Prim::Unit)), &ctx, 0).unwrap(), UOut::Eq);
+    c.drain_postponed().unwrap();
+    assert!(c.postponed.is_empty());
+}
+
+#[test]
+fn hole_same_id_equal() {
+    // One unknown is itself, whatever the occurrence spines (a single
+    // assignment, valid in every occurrence context, decides all uses).
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
+    let l = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Var(0)] };
+    let r = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Var(1)] };
+    assert_eq!(c.unify_inner(&l, &r, None, &ctx, 1).unwrap(), UOut::Eq);
+    assert!(c.postponed.is_empty());
+}
+
+#[test]
+fn hole_nonpattern_postpones_then_errors() {
+    // A non-variable spine cannot invert (Miller pattern required), so
+    // the equation waits — and the end-of-def sweep reports the hole
+    // instead of accepting silently.
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
+    let m = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Prim(Prim::Pt)] };
+    assert_eq!(c.unify_inner(&m, &Value::Prim(Prim::Unit), None, &ctx, 0).unwrap(), UOut::Defer);
+    c.drain_postponed().unwrap();
+    let err = c.unsolved_holes().expect_err("must report the hole");
+    assert!(format!("{err}").contains("unsolved hole"), "got: {err}");
+}
+
+#[test]
+fn hole_zonk_follows_chains() {
+    // Assignments compose transitively through the store.
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
+    c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
+    let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
+    let m1 = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
+    c.assign_meta(0, MetaSolution { params: vec![], body: m1.clone() });
+    assert_eq!(format!("{:?}", c.zonk_value(&m0).unwrap()), format!("{m1:?}"));
+    c.assign_meta(1, MetaSolution { params: vec![], body: Value::Prim(Prim::Pt) });
+    assert_eq!(c.zonk_value(&m0).unwrap(), Value::Prim(Prim::Pt));
+}
+
+#[test]
+fn hole_unit_and_eta_synth() {
+    // Determined shapes fill directly: `()` for `Unit`, eta-expansion
+    // for functions (the body hole defers like any other hole).
+    ok("def u : Unit = _;");
+    ok("def e : (x:Unit) -> Unit = \\x. _;");
+    ok("def t : _ = ();");
+}
+
+#[test]
+fn hole_miller_through_app() {
+    // The type hole in `id_path _ zero` is solved by the later argument
+    // (`zero : ?T` forces `?T := Nat`) — synthesis through application.
+    let base = include_str!("../../examples/nat.sig");
+    let src = format!("{base}\ndef e2 : path Nat zero zero = id_path _ zero;");
+    let checker = check_program(&src).expect("must parse");
+    assert!(!checker.has_errors(), "type hole must solve:\n{}", checker.report());
+}
+
+#[test]
+fn hole_ambiguous_errors() {
+    // Nothing determines these: each fails with a located typed-hole
+    // error (never a guess, never silence).
+    let c = fails("def p : (A:*) -> A -> A = \\A x. _;");
+    assert!(c.report().contains("unsolved hole"), "got:\n{}", c.report());
+    let c2 = fails("def t : Unit = _ ();");
+    assert!(c2.report().contains("cannot infer"), "got:\n{}", c2.report());
+}
+
+#[test]
+fn telescope_sugar_matches_plain() {
+    // `def f (x:A) : B = b` elaborates exactly like the Pi/Lam form
+    // (same Core after scoping): both accept, and both apply alike.
+    let sugared = check_program(
+        "def const (A : *) (x : A) : A = x; def t : Unit = const Unit ();",
+    )
+    .expect("must parse");
+    assert!(!sugared.has_errors(), "sugar must check:\n{}", sugared.report());
+    let plain = check_program(
+        "def const : (A : *) -> (x : A) -> A = \\A x. x; def t : Unit = const Unit ();",
+    )
+    .expect("must parse");
+    assert!(!plain.has_errors(), "plain must check:\n{}", plain.report());
+}
+
+#[test]
+fn codomain_inference_aliases() {
+    // App-headed family bodies elaborate (their types inferred) and
+    // unfold transparently at use sites — including in type position,
+    // where the plain form cannot even be written.
+    let src = "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);\
+        def is_center (T : *) (v : T) (i : T) = path T i v;\
+        def t : (T:*) -> (v:T) -> (i:T) -> * = \\T v i. is_center T v i;";
+    let checker = check_program(src).expect("must parse");
+    assert!(!checker.has_errors(), "aliases must check:\n{}", checker.report());
+    // A term body is not a type (the inference gate, not just scoping).
+    let bad = check_program("def bad (A : *) = ();").expect("must parse");
+    assert!(bad.has_errors(), "term body must fail");
+    assert!(bad.report().contains("not a type"), "got:\n{}", bad.report());
+}
+
+#[test]
+fn formation_fallback_alias() {
+    // Applied aliases denoting types check in formation position
+    // (neutral infer gives a type, not a sort — formation validates
+    // instead of converting), while large ones still respect
+    // cumulativity and aliases-as-terms still fail.
+    let src = "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);\
+        def is_center (T : *) (v : T) (i : T) = path T i v;\
+        def t : * = is_center Unit () ();";
+    let checker = check_program(src).expect("must parse");
+    assert!(!checker.has_errors(), "alias in formation must check:\n{}", checker.report());
+    let bad = check_program("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);\
+        def is_center (T : *) (v : T) (i : T) = path T i v;\
+        def bad : Unit = is_center Unit () ();");
+    let checker = bad.expect("must parse");
+    assert!(checker.has_errors(), "alias as term must fail");
+}
+
+#[test]
+fn alias_saturated_term_rejected_partial_usable() {
+    // A saturated family application denotes a type and is rejected as a
+    // term (inference produces the codomain type, so conversion refuses
+    // it); partial applications stay usable (genuine closures);
+    // formation positions are unaffected.
+    // (Partial applications get the recorded codomain — coarse `*`, not
+    // the body — so ascribing a more precise Pi to one fails, exactly as
+    // for any family: `Type` is not `nat -> Prop`.)
+    let base = "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);\
+        def is_center (T : *) (v : T) (i : T) = path T i v;";
+    let bad = check_program(&format!("{base} def bad : path Unit () () = is_center Unit () ();"))
+        .expect("must parse");
+    assert!(bad.has_errors(), "saturated alias as term must fail");
+    let precise = check_program(&format!("{base} def pap : ((i:Unit) -> path Unit i i) = is_center Unit ();"))
+        .expect("must parse");
+    assert!(precise.has_errors(), "over-precise ascription of a partial alias must fail");
+    let ok = check_program(&format!("{base}\
+        def pap : ((i:Unit) -> *) = is_center Unit ();\
+        def t : * = is_center Unit () ();"))
+    .expect("must parse");
+    assert!(!ok.has_errors(), "partial alias and formation use must check:\n{}", ok.report());
+}
+
+#[test]
+fn scheme_constraints_generalized() {
+    // Universe constraints mentioning only internal level variables must
+    // still be freshened per use: `use2` passes with and without `use1`
+    // (order-independent — previously the second failed spuriously).
+    let mk = |tail: &str| {
+        check_program(&format!(
+            "def foo (A : Type) (B : Type) : Type = (A and B);{tail}"
+        ))
+        .expect("must parse")
+    };
+    let both = mk("def use1 : Type0 = foo Unit Unit; def use2 : Type1 = foo Type0 Type0;");
+    assert!(!both.has_errors(), "combined uses must check:\n{}", both.report());
+    let late = mk("def use2 : Type1 = foo Type0 Type0;");
+    assert!(!late.has_errors(), "lone use must check:\n{}", late.report());
+}
+
+#[test]
+fn sorts_not_terms() {
+    // Stratification holds: sorts cannot inhabit each other as terms, so
+    // the Leibniz-over-sorts route to `* == Type0` cannot even be stated
+    // (the second argument fails: `Type0 : Type1`, not `Type0`).
+    let src = "def path1 : (a:Type0) -> (b:Type0) -> * = \\a b. (P:(Type0 -> *)) -> P a -> P b;\
+        def r1 : (a:Type0) -> path1 a a = \\a P h. h;\
+        def p : path1 * Type0 = r1 *;";
+    let checker = check_program(src).expect("must parse");
+    assert!(checker.has_errors(), "sort equation must fail");
+    assert!(checker.report().contains("large type"), "got:\n{}", checker.report());
+}
+
+#[test]
+fn fail_alias_rejects() {
+    // Soundness gate: saturated families denote types and must never
+    // check as terms — `bigalias Void` proving `Void` would make the
+    // logic inconsistent. (Inference produces types, so conversion
+    // rejects them: `Type(?n) :! Void`.)
+    let src = include_str!("../../examples/fail_alias.sig");
+    let checker = check_program(src).expect("fail_alias.sig must parse");
+    assert!(checker.has_errors(), "fail_alias.sig must fail");
+}
+
+#[test]
+fn audit_gates_reject() {
+    // Soundness gates from the type-checker audit: each file's base defs
+    // check while the attacks fail (smuggled families via `let`/pair
+    // projection, unchecked ascriptions, unchecked `let`s in types,
+    // unchecked hole solutions against universe levels, small-to-large
+    // proof ascriptions).
+    for (name, src) in [
+        ("fail_alias_let", include_str!("../../examples/fail_alias_let.sig")),
+        ("fail_alias_fst", include_str!("../../examples/fail_alias_fst.sig")),
+        ("fail_ann", include_str!("../../examples/fail_ann.sig")),
+        ("fail_letann", include_str!("../../examples/fail_letann.sig")),
+        ("fail_hole_universe", include_str!("../../examples/fail_hole_universe.sig")),
+        ("fail_hole_subtyping", include_str!("../../examples/fail_hole_subtyping.sig")),
+        ("fail_subsumes_pmct", include_str!("../../examples/fail_subsumes_pmct.sig")),
+        ("fail_global_scheme_ty", include_str!("../../examples/fail_global_scheme_ty.sig")),
+        ("fail_leib_lift", include_str!("../../examples/fail_leib_lift.sig")),
+        ("fail_quot_stuck", include_str!("../../examples/fail_quot_stuck.sig")),
+    ] {
+        let checker = check_program(src).unwrap_or_else(|e| panic!("{name}.sig must parse: {e}"));
+        assert!(checker.has_errors(), "{name}.sig must fail");
+    }
+}
+
+#[test]
+fn formation_validates_nested_types() {
+    // `let`s with false bindings are rejected wherever they hide inside
+    // types (domains, sum sides, carrier positions) — evaluation alone
+    // would silently unfold them. True bindings still elaborate.
+    fails("def bad : ((let X : Void = () in Unit) -> Unit) = \\x. x;");
+    fails("def bad : (Unit or (let X : Void = () in Unit)) = inl ();");
+    fails("def bad : (let X : Void = () in Unit) -> Unit = \\x. x;");
+    fails("def bad : Quot (let X : Void = () in Unit) (\\_ _. Unit) = quot_mk ();");
+    // Type expressions are checked before evaluation, so reducible
+    // applications/projections cannot discard ill-typed arguments.
+    fails("def k : (A:*) -> A -> * = \\A x. A; def bad (v:Void) : k Unit (() : Void) = absurd Unit v;");
+    fails("def bad (v:Void) : fst (Void, (() : Void)) = absurd Void v;");
+    ok("def good : ((let X : Unit = () in Unit) -> Unit) = \\x. x;");
+    ok("def good : (Unit or (let X : Unit = () in Unit)) = inl ();");
+}
+
+#[test]
+fn duplicate_def_keeps_first() {
+    // A duplicate definition fails without poisoning later references to
+    // the original (fail-closed: the error stays on the duplicate).
+    let src = "def a : Type0 = *; def a : Type0 = *; def c : Type0 = a;";
+    let checker = check_program(src).expect("must parse");
+    assert!(checker.has_errors(), "the duplicate must fail");
+    assert_eq!(checker.decls.len(), 3, "every declaration is recorded");
+    assert!(checker.decls[0].ok, "first `a` must check");
+    assert!(!checker.decls[1].ok, "the duplicate must fail");
+    assert!(
+        checker.decls[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("duplicate definition 'a'"),
+        "the error must blame the duplicate: {:?}",
+        checker.decls[1].error
+    );
+    assert!(checker.decls[2].ok, "later refs must resolve to the original");
+}
+
+#[test]
+fn wmap_sig_checks_end_to_end() {
+    // Weak maps, fibers, and quotient splicing ported from Lean (all
+    // args explicit): definitions plus the computational proofs
+    // (transports, both quotient maps, canonical roundtrip equation).
+    // The full coherence proofs need `quot_ind` + `exists_rep` work
+    // documented in the file — this test pins the ported prefix.
+    let src = include_str!("../../examples/wmap.sig");
+    let checker = check_program(src).expect("wmap.sig must parse");
+    assert!(
+        !checker.has_errors(),
+        "wmap.sig must check:\n{}",
+        checker.report()
+    );
+}
+
+#[test]
+fn holes_sig_checks_end_to_end() {
+    // Elaborated holes: determined shapes fill (Unit, eta), the rest
+    // solves through unification or errors — one file so the behavior
+    // cannot drift from the core.
+    let src = include_str!("../../examples/holes.sig");
+    let checker = check_program(src).expect("holes.sig must parse");
+    assert!(
+        !checker.has_errors(),
+        "holes.sig must check:\n{}",
+        checker.report()
+    );
+}
+
+#[test]
+fn fail_hole_rejects() {
+    // Undetermined holes fail the def (located typed-hole errors), and
+    // infer-position holes ask for annotations.
+    let src = include_str!("../../examples/fail_hole.sig");
+    let checker = check_program(src).expect("fail_hole.sig must parse");
+    assert!(
+        checker.has_errors(),
+        "fail_hole.sig must fail"
+    );
+    let report = checker.report();
+    assert!(report.contains("unsolved hole"), "got:\n{report}");
+    assert!(report.contains("cannot infer"), "got:\n{report}");
+}
+
+#[test]
+fn nat_sig_checks_end_to_end() {
+    // The full Nat development (W-derived formation plus Church numerals
+    // with computation) lives in one file so it cannot drift from the
+    // core: `include_str!` (compile-time, no cwd fragility).
+    let src = include_str!("../../examples/nat.sig");
+    let checker = check_program(src).expect("nat.sig must parse");
+    assert!(
+        !checker.has_errors(),
+        "nat.sig must check:\n{}",
+        checker.report()
+    );
+}
+
+#[test]
+fn funext_sig_checks_end_to_end() {
+    // Derived funext (quotient classes + transport + iota-under-eta) plus
+    // its first use (the `inl`-case transport of WNat induction): one file
+    // so it cannot drift from the core.
+    let src = include_str!("../../examples/funext.sig");
+    let checker = check_program(src).expect("funext.sig must parse");
+    assert!(
+        !checker.has_errors(),
+        "funext.sig must check:\n{}",
+        checker.report()
+    );
+}
+
+#[test]
+fn afsnat_sig_checks_end_to_end() {
+    // AFS refinement Nat (subtype `Σ(ν:NatStar) Lim(ν)` + Lim′
+    // certificates, `rec` as `pr₁`-application, definitional β, and the
+    // `etaMid` pointwise-η engine): the uip-free AFS agenda, one file so
+    // it cannot drift from the core.
+    let src = include_str!("../../examples/afsnat.sig");
+    let checker = check_program(src).expect("afsnat.sig must parse");
+    assert!(
+        !checker.has_errors(),
+        "afsnat.sig must check:\n{}",
+        checker.report()
+    );
+}
+
+#[test]
+fn unit_eta_holds() {
+    // Definitional uniqueness of `()`: any `u : Unit` is convertible with
+    // `()` (conversion-level Unit-eta, no axiom).
+    ok("def ueta : (u:Unit) -> (P:(Unit -> *)) -> P u -> P () = \\u P x. x;");
+    // The `inr`-case of WNat induction goes through on Unit-eta alone
+    // (`f` vs `\\_. f ()` and `u` vs `()` both convert now).
+    ok("def Bf : (Unit or Unit) -> * = \\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b; \
+        def WNat : * = W (Unit or Unit) Bf; \
+        def wzero : WNat = sup (Unit or Unit) Bf (inl () : Unit or Unit) (\\x. absurd WNat x); \
+        def wsucc : WNat -> WNat = \\n. sup (Unit or Unit) Bf (inr () : Unit or Unit) (\\_. n); \
+        def inrCase : (P:(WNat -> *)) -> (st:(n:WNat) -> P n -> P (wsucc n)) -> (f:(Unit -> WNat)) -> (ih:(u:Unit) -> P (f u)) -> P (sup (Unit or Unit) Bf (inr () : Unit or Unit) f) = \\P st f ih. st (f ()) (ih ());");
+}
+
+#[test]
+fn sigma_eta_holds() {
+    // Definitional `p ≡ (fst p, snd p)` (conversion-level Sigma-eta,
+    // no axiom): transport along it checks by `\\x. x`.
+    ok("def peta : (A:*) -> (B:A -> *) -> (p:(x:A) and B x) -> (P:(((x:A) and B x) -> *)) -> P p -> P (fst p, snd p) = \\A B p P x. x;");
+    // Eta does not over-identify: distinct neutrals stay unequal.
+    fails("def bad : (A:*) -> (p:(x:A) and A) -> (q:(x:A) and A) -> (P:(((x:A) and A) -> *)) -> P p -> P q = \\A p q P x. x;");
+}
+
+#[test]
+fn pmct_eta_holds() {
+    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+        def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+        def pmct_eta_1 : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) -> path ((P:(T -> *)) -> P v -> P v) p (\\P x. x) = \\T v p. id_path ((P:(T -> *)) -> P v -> P v) p; \
+        def pmct_beta : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) -> (P:(T -> *)) -> (x:P v) -> path (P v) (p P x) x = \\T v p P x. id_path (P v) x; \
+        def pmct_eq : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) -> (q:(P:(T -> *)) -> P v -> P v) -> path ((P:(T -> *)) -> P v -> P v) p q = \\T v p q. id_path ((P:(T -> *)) -> P v -> P v) p;");
+    fails("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+           def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+           def bad : (A:*) -> (f:A -> A) -> (x:A) -> path A (f x) x = \\A f x. id_path A x;");
+    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+        def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+        def constPmct : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P (((\\Q. v) : ((T -> *) -> T)) P) -> P (((\\Q. v) : ((T -> *) -> T)) P)) -> path ((P:(T -> *)) -> P (((\\Q. v) : ((T -> *) -> T)) P) -> P (((\\Q. v) : ((T -> *) -> T)) P)) p (\\P x. x) = \\T v p. id_path ((P:(T -> *)) -> P (((\\Q. v) : ((T -> *) -> T)) P) -> P (((\\Q. v) : ((T -> *) -> T)) P)) p;");
+    fails("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+           def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+           def large : (T:*) -> (v:T) -> (p:(P:(T -> Type)) -> P v -> P v) -> path ((P:(T -> Type)) -> P v -> P v) p (\\P x. x) = \\T v p. id_path ((P:(T -> Type)) -> P v -> P v) p;");
+    fails("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+           def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+           def dependentIndex : (T:*) -> (f:(T -> *) -> T) -> (p:(P:(T -> *)) -> P (f P) -> P (f P)) -> (P:(T -> *)) -> (x:P (f P)) -> path (P (f P)) (p P x) x = \\T f p P x. id_path (P (f P)) x;");
+}
+
+#[test]
+fn unit_rect_type_matches_surface_spelling() {
+    // The hand-built `unit_rect_type` must convert with the elaborated
+    // surface spelling (catches de Bruijn index slips loudly).
+    // Ambiguous `Type` (not `*`): the hand type is level-general, and
+    // conversion is equality — a `*`-pinned spelling would (correctly)
+    // fail against it.
+    let src = "(P:(Unit -> Type)) -> (b:P ()) -> (u:Unit) -> P u";
+    let sexpr = crate::parser::parse_expr(src).expect("parse unit_rect type");
+    let mut checker = Checker::new();
+    let gmap = std::collections::HashMap::new();
+    let mut locals = Vec::new();
+    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope unit_rect type");
+    let ctx = Ctx::default();
+    checker.infer_sort(&core, &ctx).expect("unit_rect type well-formed");
+    let empty: Env = Vec::new();
+    let surface_val = eval(&core, &empty, &checker.gvals).expect("eval unit_rect type");
+    let prim_val = checker.infer(&Core::Prim(Prim::UnitRect), &ctx).expect("infer unit_rect");
+    assert!(
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
+            .expect("conv unit_rect type"),
+        "hand-built unit_rect type differs from surface spelling"
+    );
+}
+
+#[test]
+fn unit_intro_elim() {
+    // `Unit : *` with sole value `()`, eliminated by `unit_rect`.
+    ok("def u : Unit = ();");
+    ok("def t : * = Unit;");
+    ok("def r : (P:(Unit -> *)) -> (b:P ()) -> (u:Unit) -> P u = \\P b u. unit_rect P b u;");
+    // Closed inhabitants of sums at last: `inl ()`, `inr ()`.
+    ok("def t1 : Unit or Unit = inl ();");
+    ok("def t2 : Unit or Unit = inr ();");
+    ok("def f : (Unit or Unit) -> Unit = \\e. either_rect Unit Unit (\\_. Unit) (\\_. ()) (\\_. ()) e;");
+}
+
+#[test]
+fn unit_rect_iota_pinned() {
+    // With neutral `P`, only iota closes this gap: the goal mentions the
+    // reduced `b` while the body infers the stuck chain.
+    ok("def t : (P:(Unit -> *)) -> (b:P ()) -> (H:P () -> *) -> H b -> H (unit_rect P b ()) = \\P b H h. h;");
+}
+
+#[test]
+fn unit_rejects_nonsense() {
+    // `()` fits `Unit` only (not `Void`, not sorts-as-terms).
+    fails("def bad : Void = ();");
+    fails("def bad : Unit = Void;");
+    // Motives are `*`-valued.
+    fails("def bad : (u:Unit) -> * = \\u. unit_rect (\\_. *) * ();");
+    // `Unit` the type is not a term of itself... (`Unit : *`, not `Unit`).
+    fails("def bad : Unit = Unit;");
+}
+
+#[test]
+fn either_rect_type_matches_surface_spelling() {
+    // The hand-built `either_rect_type` must convert with the elaborated
+    // surface spelling (catches de Bruijn index slips loudly). NOTE the
+    // double parens around the motive domain: `(P:(A or B -> *))` would
+    // misparse (`or`-operands don't extend over `->`). Ambiguous `Type`
+    // (not `*`): the hand type is level-general, and conversion is
+    // equality.
+    let src = "(A:Type) -> (B:Type) -> (P:((A or B) -> Type)) -> (f:(a:A) -> P (inl a)) -> (g:(b:B) -> P (inr b)) -> (e:A or B) -> P e";
+    let sexpr = crate::parser::parse_expr(src).expect("parse either_rect type");
+    let mut checker = Checker::new();
+    let gmap = std::collections::HashMap::new();
+    let mut locals = Vec::new();
+    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope either_rect type");
+    let ctx = Ctx::default();
+    checker.infer_sort(&core, &ctx).expect("either_rect type well-formed");
+    let empty: Env = Vec::new();
+    let surface_val = eval(&core, &empty, &checker.gvals).expect("eval either_rect type");
+    let prim_val = checker.infer(&Core::Prim(Prim::EitherRect), &ctx).expect("infer either_rect");
+    assert!(
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
+            .expect("conv either_rect type"),
+        "hand-built either_rect type differs from surface spelling"
+    );
+}
+
+#[test]
+fn either_formation_predicative() {
+    // Small sides: small sum.
+    ok("def s : * = Void or Void;");
+    // Any `Type0` side forces `Type0` — an impredicative sum would claim `*`.
+    fails("def bad : * = Void or *;");
+    ok("def good : Type0 = Void or *;");
+    fails("def bad : * = (* -> *) or Void;");
+    ok("def good : Type0 = (* -> *) or Void;");
+}
+
+#[test]
+fn injections_check_against_sums() {
+    ok("def t : (v:Void) -> (Void or Void) = \\v. inl (absurd Void v);");
+    ok("def t : (v:Void) -> (Void or Void) = \\v. inr (absurd Void v);");
+    // Full case analysis.
+    ok("def c : (A:*) -> (B:*) -> (P:((A or B) -> *)) -> (f:(a:A) -> P (inl a)) -> (g:(b:B) -> P (inr b)) -> (e:A or B) -> P e = \\A B P f g e. either_rect A B P f g e;");
+}
+
+#[test]
+fn either_rect_iota_pinned() {
+    // With neutral `P`/`f`/`g`, only iota closes this gap: the goal
+    // mentions the reduced `f x` while the body infers the stuck chain.
+    // Fails without the `elim_redex` branch, passes with it. (`g` stays
+    // abstract: no closed body inhabits `P (inr b)` for abstract `P`.)
+    ok("def t : (v:Void) -> (P:((Void or Void) -> *)) -> (f:(a:Void) -> P (inl a)) -> (g:(b:Void) -> P (inr b)) -> (H:P (inl (absurd Void v)) -> *) -> H (f (absurd Void v)) -> H (either_rect Void Void P f g (inl (absurd Void v))) = \\v P f g H h. h;");
+}
+
+#[test]
+fn either_rejects_nonsense() {
+    // Scrutinee must be a sum (neutral of non-sum type rejected).
+    fails("def bad : (A:*) -> A = \\A. either_rect A A (\\_. A) (\\a. a) (\\b. b) A;");
+    // Motives are `*`-valued.
+    fails("def bad : (v:Void) -> Void = \\v. either_rect Void Void (\\_. *) (\\a. absurd Void a) (\\b. b) (inl (absurd Void v));");
+    // Bare `inl`/`inr` don't infer (which side? annotate).
+    fails("def b : (v:Void) -> * = \\v. (let X = inl (absurd Void v) in X);");
+}
+
+#[test]
+fn quot_lift_type_matches_surface_spelling() {
+    // The hand-built `quot_lift_type` must convert with the elaborated
+    // surface spelling (catches de Bruijn index slips loudly).
+    let src = "(A:Type) -> (R:(A -> A -> Type)) -> (B:Type) -> (f:(A -> B)) -> (h:(a:A) -> (b:A) -> (R a b) -> (Q2:(B -> *)) -> Q2 (f a) -> Q2 (f b)) -> (q:Quot A R) -> B";
+    let sexpr = crate::parser::parse_expr(src).expect("parse quot_lift type");
+    let mut checker = Checker::new();
+    let gmap = std::collections::HashMap::new();
+    let mut locals = Vec::new();
+    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope quot_lift type");
+    let ctx = Ctx::default();
+    checker.infer_sort(&core, &ctx).expect("quot_lift type well-formed");
+    let empty: Env = Vec::new();
+    let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_lift type");
+    let prim_val = checker.infer(&Core::Prim(Prim::QuotLift), &ctx).expect("infer quot_lift");
+    assert!(
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
+            .expect("conv quot_lift type"),
+        "hand-built quot_lift type differs from surface spelling"
+    );
+}
+
+#[test]
+fn quot_sound_type_matches_surface_spelling() {
+    // Same cross-check for the soundness axiom (inlined Leibniz shape).
+    let src = "(A:Type) -> (R:(A -> A -> Type)) -> (a:A) -> (b:A) -> (R a b) -> (Q2:((Quot A R) -> *)) -> Q2 (quot_mk a) -> Q2 (quot_mk b)";
+    let sexpr = crate::parser::parse_expr(src).expect("parse quot_sound type");
+    let mut checker = Checker::new();
+    let gmap = std::collections::HashMap::new();
+    let mut locals = Vec::new();
+    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope quot_sound type");
+    let ctx = Ctx::default();
+    checker.infer_sort(&core, &ctx).expect("quot_sound type well-formed");
+    let empty: Env = Vec::new();
+    let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_sound type");
+    let prim_val = checker.infer(&Core::Prim(Prim::QuotSound), &ctx).expect("infer quot_sound");
+    assert!(
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
+            .expect("conv quot_sound type"),
+        "hand-built quot_sound type differs from surface spelling"
+    );
+}
+
+#[test]
+fn quotient_formation_predicative() {
+    // Carrier + relation codomain levels max out (here all small).
+    ok("def q : * = Quot (Unit or Unit) (\\_ _. Unit or Unit);");
+    // A `Type0` part forces `Type0` (here the relation's codomain).
+    ok("def q : Type0 = Quot * (\\_ _. *);");
+    fails("def bad : * = Quot * (\\_ _. *);");
+    // Non-relations rejected: `R` must be a binary family on `A`.
+    fails("def bad : * = Quot Void Void;");
+    fails("def bad : * = Quot Void (\\x. x);");
+}
+
+#[test]
+fn quot_mk_intro() {
+    // `quot_mk` checks against a known quotient, infers nothing bare.
+    ok("def c : Quot (Unit or Unit) (\\_ _. Unit or Unit) = quot_mk (inl () : Unit or Unit);");
+    // Payload must fit the carrier.
+    fails("def bad : Quot (Unit or Unit) (\\_ _. Unit or Unit) = quot_mk ();");
+    // Bare `quot_mk` doesn't infer (which quotient? annotate).
+    fails("def b : (u:Unit) -> * = \\u. (let X = quot_mk u in X);");
+}
+
+#[test]
+fn quot_lift_iota_pinned() {
+    // With neutral `B`/`f`, only iota closes this gap: the goal mentions
+    // the reduced `f (inl ())` while the body infers the stuck chain.
+    // Fails without the `elim_redex` branch, passes with it.
+    ok("def t : (B:*) -> (f:(Unit or Unit) -> B) -> (h:(a:(Unit or Unit)) -> (b:(Unit or Unit)) -> Unit -> (Q2:(B -> *)) -> Q2 (f a) -> Q2 (f b)) -> (H:(B -> *)) -> H (f (inl ())) -> H (quot_lift (Unit or Unit) (\\_ _. Unit) B f h (quot_mk (inl () : Unit or Unit) : Quot (Unit or Unit) (\\_ _. Unit))) = \\B f h H x. x;");
+}
+
+#[test]
+fn quot_sound_feeds_path() {
+    // `quot_sound` proofs check against `path` (delta+beta interop with
+    // the inlined Leibniz shape — no `path` primitive needed).
+    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+        def rel : (a:(Unit or Unit)) -> (b:(Unit or Unit)) -> Unit -> path (Quot (Unit or Unit) (\\_ _. Unit)) (quot_mk a) (quot_mk b) = \\a b h. quot_sound (Unit or Unit) (\\_ _. Unit) a b h;");
+}
+
+#[test]
+fn quot_rejects_nonsense() {
+    // Relation must be binary on the carrier (a bare type is not one).
+    fails("def bad : * = Quot Void Void;");
+    // Respectfulness is checked: an `h` proving the wrong statement fails
+    // (`h : Unit` is not a Leibniz proof between `f`-values).
+    fails("def bad : (e:Quot (Unit or Unit) (\\_ _. Unit)) -> Unit = \\e. quot_lift (Unit or Unit) (\\_ _. Unit) Unit (\\_. ()) (\\a b h. h) e;");
+    // `quot_mk` against a non-quotient.
+    fails("def bad : Unit = quot_mk ();");
+}
+
+#[test]
+fn quot_ind_type_matches_surface_spelling() {
+    // Same cross-check for dependent elimination (transport-coherence
+    // stated with `quot_sound` applied — surface-expressible since the
+    // motive is `*`-valued).
+    let src = "(A:Type) -> (R:(A -> A -> Type)) -> (P:((Quot A R) -> *)) -> (f:(a:A) -> P (quot_mk a)) -> (coh:(a:A) -> (b:A) -> (h:R a b) -> (Q2:(P (quot_mk b) -> *)) -> Q2 (quot_sound A R a b h P (f a)) -> Q2 (f b)) -> (q:Quot A R) -> P q";
+    let sexpr = crate::parser::parse_expr(src).expect("parse quot_ind type");
+    let mut checker = Checker::new();
+    let gmap = std::collections::HashMap::new();
+    let mut locals = Vec::new();
+    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope quot_ind type");
+    let ctx = Ctx::default();
+    checker.infer_sort(&core, &ctx).expect("quot_ind type well-formed");
+    let empty: Env = Vec::new();
+    let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_ind type");
+    let prim_val = checker.infer(&Core::Prim(Prim::QuotInd), &ctx).expect("infer quot_ind");
+    assert!(
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
+            .expect("conv quot_ind type"),
+        "hand-built quot_ind type differs from surface spelling"
+    );
+}
+
+#[test]
+fn quot_ind_iota_pinned() {
+    // With neutral `P`/`f`, only iota closes this gap: the goal mentions
+    // the reduced `f`-application while the body infers the stuck chain.
+    // Fails without the `elim_redex` branch, passes with it.
+    ok("def t : (P:((Quot (Unit or Unit) (\\_ _. Unit)) -> *)) -> (f:(a:(Unit or Unit)) -> P (quot_mk a)) -> (coh:(a:(Unit or Unit)) -> (b:(Unit or Unit)) -> (hh:Unit) -> (Q2:(P (quot_mk b) -> *)) -> Q2 (quot_sound (Unit or Unit) (\\_ _. Unit) a b hh P (f a)) -> Q2 (f b)) -> (H:P (quot_mk (inl () : Unit or Unit)) -> *) -> H (f (inl () : Unit or Unit)) -> H (quot_ind (Unit or Unit) (\\_ _. Unit) P f coh (quot_mk (inl () : Unit or Unit) : Quot (Unit or Unit) (\\_ _. Unit))) = \\P f coh H x. x;");
+}
+
+#[test]
+fn sig_rect_type_matches_surface_spelling() {
+    // The hand-built `sig_rect_type` must convert with the elaborated
+    // surface spelling (catches de Bruijn index slips loudly).
+    // NOTE the triple parens around P's domain: `(P:((x:A) and B x -> *))`
+    // would misparse — the named-`and` rule swallows the `->` into the
+    // Sigma's codomain. `(((x:A) and B x) -> *)` groups first.
+    // Ambiguous `Type` throughout (not `*`): the hand type is
+    // level-general, and conversion is equality.
+    let src = "(A:Type) -> (B:(A -> Type)) -> (P:(((x:A) and B x) -> Type)) -> (f:(a:A) -> (b:B a) -> P (a, b)) -> (p:(x:A) and B x) -> P p";
+    let sexpr = crate::parser::parse_expr(src).expect("parse sig_rect type");
+    let mut checker = Checker::new();
+    let gmap = std::collections::HashMap::new();
+    let mut locals = Vec::new();
+    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope sig_rect type");
+    let ctx = Ctx::default();
+    checker.infer_sort(&core, &ctx).expect("sig_rect type well-formed");
+    let empty: Env = Vec::new();
+    let surface_val = eval(&core, &empty, &checker.gvals).expect("eval sig_rect type");
+    let prim_val = checker.infer(&Core::Prim(Prim::SigRect), &ctx).expect("infer sig_rect");
+    assert!(
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
+            .expect("conv sig_rect type"),
+        "hand-built sig_rect type differs from surface spelling"
+    );
+}
+
+#[test]
+fn eliminator_subsumes_projections() {
+    // `fst`/`snd` are definable from `sig_rect` (the eliminator is the
+    // stronger primitive). `snd2`'s motive forces `fst`-iota during
+    // checking: its `f`-case goal `B (fst (a, b))` reduces to `B a`.
+    ok("def fst2 : (A:*) -> (B:A -> *) -> (p:(x:A) and B x) -> A = \\A B p. sig_rect A B (\\_. A) (\\a b. a) p;");
+    ok("def snd2 : (A:*) -> (B:A -> *) -> (p:(x:A) and B x) -> B (fst p) = \\A B p. sig_rect A B (\\p. B (fst p)) (\\a b. b) p;");
+}
+
+#[test]
+fn sig_rect_iota_pinned() {
+    // With neutral `P`/`f`, only iota closes this gap: the goal mentions
+    // the reduced `f a b` while the body infers the stuck chain. Fails
+    // without the `do_apply` iota branch, passes with it.
+    ok("def t : (v:Void) -> (P:((x:Void) and Void) -> *) -> (f:(a:Void) -> (b:Void) -> P (a, b)) -> (H:P ((absurd Void v), (absurd Void v)) -> *) -> H (f (absurd Void v) (absurd Void v)) -> H (sig_rect Void (\\_. Void) P f ((absurd Void v), (absurd Void v))) = \\v P f H h. h;");
+}
+
+#[test]
+fn sig_rect_rejects_nonsense() {
+    // Scrutinee must be a pair (neutral of non-Sigma type rejected).
+    fails("def bad : Void = \\v. sig_rect Void (\\_. Void) (\\_. Void) (\\a b. a) v;");
+    // Branch must fit the motive at the pattern (`a : Void` is not a
+    // type in `*`, though the `Type0`-motive itself is now legal).
+    fails("def bad : (v:Void) -> Void = \\v. sig_rect Void (\\_. Void) (\\_. *) (\\a b. a) ((absurd Void v), (absurd Void v));");
+}
+
+#[test]
+fn sigma_rejects_nonsense() {
+    // `fst` of a non-pair (neutral whose type is not Sigma).
+    fails("def bad : (A:*) -> A = \\A. fst A;");
+    fails("def bad : * = fst *;");
+    // Bare `(a, b)` never forms a type (values only — use `and`).
+    fails("def bad : * = (Void, Void);");
+    // Bare `(a, b)` in inference position is ambiguous (needs Sigma).
+    fails("def b : * = (let X = (Void, Void) in X);");
+    // Lambdas as components need annotations (bidirectional limit).
+    fails("def t : (v:Void) -> Void = \\v. fst ((\\w. w), (absurd Void v)) (absurd Void v);");
+    ok("def t : (v:Void) -> Void = \\v. fst (((\\w. w) : Void -> Void), (absurd Void v)) (absurd Void v);");
+}
+
+#[test]
+fn pmct_eta_preserves_extra_args() {
+    // Exploit #1 regression: `pmct_eta_normalize` must apply `args[2..]`
+    // when normalising an over-applied PMCT witness `p P x a2 ...`.
+    fails(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def Bool : * = Unit or Unit; \
+         def T_false : Bool -> * = \\b. either_rect Unit Unit (\\_. *) (\\_. Unit) (\\_. Void) b; \
+         def eq_fn : (p:(P:(Unit -> *)) -> P () -> P ()) -> path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)) (p (\\_. Bool -> Bool) (\\b. b) (inr () : Bool)) = \
+             \\p. id_path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)); \
+         def boom : Void = eq_fn (\\P x. x) T_false ();",
+    );
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def Bool : * = Unit or Unit; \
+         def good : (p:(P:(Unit -> *)) -> P () -> P ()) -> path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)) (inl () : Bool) = \
+             \\p. id_path Bool (inl () : Bool);",
+    );
+    fails(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def Bool : * = Unit or Unit; \
+         def bad : (p:(P:(Unit -> *)) -> P () -> P ()) -> path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)) (inr () : Bool) = \
+             \\p. id_path Bool (inr () : Bool);",
+    );
+}
+
+#[test]
+fn hole_spine_capture_and_closure_zonk_rejected() {
+    // Exploit #2 regression: solving `?m[x] := x` abstracts `params` and
+    // applies occurrence spines instead of substituting raw levels.
+    fails(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def boom : Void = \
+           (let k : * -> * = \\x. _ in \
+            let eq : (z:*) -> path * (k z) z = \\z. id_path * z in \
+            ((\\a. (id_path * (k Void) : path * a (k Void))) : (a:*) -> path * a (k Void)) Unit) \
+           (\\X. X) ();",
+    );
+    // Solved internal holes inside nested closures must reduce cleanly at
+    // distinct arguments without variable capture.
+    ok(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def ok_inst : Unit = \
+           (let inner : * -> * = \\w. _ in \
+            let k : * -> * = \\z. inner z in \
+            let eq : (z:*) -> path * (k z) z = \\z. id_path * z in \
+            (id_path * (k Unit) : path * (k Unit) Unit) (\\X. X) ());",
+    );
+    fails(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def boom : Void = \
+           (let inner : * -> * = \\w. _ in \
+            let k : * -> * = \\z. inner z in \
+            let eq : (z:*) -> path * (k z) z = \\z. id_path * z in \
+            (id_path * (k Void) : path * (k Void) Unit) (\\X. X) ());",
+    );
+}
+
+#[test]
+fn w_rect_outer_binder_no_capture() {
+    // Exploit #3 regression: `w_rect_env_redex` must quote above all free
+    // levels in `w_f`/`w_p`/`w_s` rather than aliasing outer binders against
+    // `w_s.env` (`Void` at slot 0 must not capture outer variable `x`).
+    fails(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def Bool : * = Unit or Unit; \
+         def A : Type0 = Bool or *; \
+         def B : A -> * = \\a. either_rect Bool * (\\_. *) (\\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b) (\\_. Void) a; \
+         def WA : Type0 = W A B; \
+         def bad : Void = \
+           (((\\x. \
+              let step : (a:A) -> (f:(B a -> WA)) -> ((b:B a) -> *) -> * = \
+                (\\d a f ih. either_rect Bool * (\\a2. ((b:B a2) -> *) -> *) (\\b2 ih2. either_rect Unit Unit (\\b3. ((u:B (inl b3)) -> *) -> *) (\\_ _. Unit) (\\_ ih3. ih3 ()) b2 ih2) (\\X _. X) a ih) Void in \
+              (id_path * Void : path * (w_rect A B (\\_. *) step (sup A B (inl (inr ()) : A) (\\_. sup A B (inr x : A) (\\v. absurd WA v)))) x)) \
+             : (x:*) -> path * Void x) Unit) \
+           (\\X. X) ();",
+    );
+    // W-iota under 2 outer binders with short `w_s.env` reduces cleanly to `x`
+    // (no stuck-level error and no variable capture).
+    ok(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def Bool : * = Unit or Unit; \
+         def A : Type0 = Bool or *; \
+         def B : A -> * = \\a. either_rect Bool * (\\_. *) (\\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b) (\\_. Void) a; \
+         def WA : Type0 = W A B; \
+         def good : (u:*) -> (x:*) -> path * (w_rect A B (\\_. *) (\\a f ih. either_rect Bool * (\\a2. ((b:B a2) -> *) -> *) (\\b2 ih2. either_rect Unit Unit (\\b3. ((u:B (inl b3)) -> *) -> *) (\\_ _. Unit) (\\_ ih3. ih3 ()) b2 ih2) (\\X _. X) a ih) (sup A B (inl (inr ()) : A) (\\_. sup A B (inr x : A) (\\v. absurd WA v)))) x = \
+           \\u x. id_path * x;",
+    );
+}
+
+#[test]
+fn quot_relation_checks_ann_and_let() {
+    fails("def bad : Type0 = Quot Unit (\\x y. let z : Void = () in Unit);");
+    fails("def bad : Type0 = Quot Unit (\\x y. (Unit : Void));");
+}
+
+#[test]
+fn let_wildcard_annotation_supported() {
+    ok("def u : Unit = let x : _ = () in x;");
+    ok("def id : (A:*) -> A -> A = \\A a. let x : _ = a in x;");
+    fails("def bad : Void = let x : _ = () in x;");
+}
+
+#[test]
+fn unit_and_sigma_neutral_transitivity() {
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def u_trans : (x:Unit) -> (y:Unit) -> path Unit x y = \\x y. id_path Unit x; \
+         def s_trans : (x:(a:Unit) and Unit) -> (y:(a:Unit) and Unit) -> path ((a:Unit) and Unit) x y = \\x y. id_path ((a:Unit) and Unit) x;",
+    );
+}
+
+#[test]
+fn hole_subtyping_and_second_order_rejected() {
+    // Every attack in `fail_hole_subtyping.sig` must fail individually
+    // while the helper definitions (`path`, `id_path`, `U_big`) succeed.
+    let src = include_str!("../../examples/fail_hole_subtyping.sig");
+    let checker = check_program(src).expect("fail_hole_subtyping.sig must parse");
+    for d in &checker.decls {
+        if d.name.starts_with("bad_") || d.name == "lower_U" {
+            assert!(
+                !d.ok,
+                "attack '{}' must be rejected, but checked OK!",
+                d.name
+            );
+        } else {
+            assert!(
+                d.ok,
+                "helper '{}' must check OK, got: {:?}",
+                d.name, d.error
+            );
+        }
+    }
+}
+
+#[test]
+fn subsumes_binds_subtype_domain_and_allows_small_congruence() {
+    // Large-predicate PMCT bypass via contravariant Pi subsumption fails.
+    let src = include_str!("../../examples/fail_subsumes_pmct.sig");
+    let checker = check_program(src).expect("fail_subsumes_pmct.sig must parse");
+    let bad = checker.decls.iter().find(|d| d.name == "bad_large_pmct").expect("decl present");
+    assert!(!bad.ok, "bad_large_pmct must be rejected");
+    // Conversely, congruence at a small-PMCT argument position succeeds
+    // even when the passed function `q` has a larger domain `(Q : T -> Type0)`.
+    ok(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def cong : (T:*) -> (v:T) -> (R:*) -> (f:(((Q:(T -> *)) -> Q v -> Q v) -> R)) \
+           -> (q:(Q:(T -> Type0)) -> Q v -> Q v) -> path R (f q) (f (\\P x. x)) = \
+           \\T v R f q. id_path R (f (\\P x. x));",
+    );
+}
+
+#[test]
+fn pmct_eta_lambda_transitivity_and_reflexive_sound() {
+    // Type-directed Lam/Lam conversion pushes `Some(dom)` so PMCT eta
+    // is transitive across lambda abstractions.
+    ok(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def trans1 : (T:*) -> (v:T) -> (R:*) -> (f:(((P:(T -> *)) -> P v -> P v) -> R)) \
+           -> path (((P:(T -> *)) -> P v -> P v) -> R) (\\p. f p) f = \
+           \\T v R f. id_path (((P:(T -> *)) -> P v -> P v) -> R) f; \
+         def trans2 : (T:*) -> (v:T) -> (R:*) -> (f:(((P:(T -> *)) -> P v -> P v) -> R)) \
+           -> path (((P:(T -> *)) -> P v -> P v) -> R) f (\\p. f (\\P x. x)) = \
+           \\T v R f. id_path (((P:(T -> *)) -> P v -> P v) -> R) f; \
+         def trans3 : (T:*) -> (v:T) -> (R:*) -> (f:(((P:(T -> *)) -> P v -> P v) -> R)) \
+           -> path (((P:(T -> *)) -> P v -> P v) -> R) (\\p. f p) (\\p. f (\\P x. x)) = \
+           \\T v R f. id_path (((P:(T -> *)) -> P v -> P v) -> R) (\\p. f (\\P x. x));",
+    );
+    // Reflexive `quot_sound` (equal endpoints) obeys uniform PMCT eta
+    // both directly and under eta-expansion `\P x. e P x`.
+    ok(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def Bool : * = Unit or Unit; \
+         def Q : * = Quot Unit (\\_ _. Unit); \
+         def e : path Q (quot_mk () : Q) (quot_mk () : Q) = quot_sound Unit (\\_ _. Unit) () () (); \
+         def refl_direct : path Bool (e (\\_. Bool) (inl () : Bool)) (inl () : Bool) = id_path Bool (inl () : Bool); \
+         def refl_eta : path (path Q (quot_mk () : Q) (quot_mk () : Q)) e (\\P x. x) = id_path (path Q (quot_mk () : Q) (quot_mk () : Q)) (\\P x. x); \
+         def refl_wrap : path (path Q (quot_mk () : Q) (quot_mk () : Q)) (\\P x. e P x) (\\P x. x) = id_path (path Q (quot_mk () : Q) (quot_mk () : Q)) (\\P x. x);",
+    );
+}
+
+#[test]
+fn dependent_hole_shifted_levels_accepted() {
+    // A dependent hole whose binders appear at shifted levels at the
+    // unification site must succeed after inverting back into `origin_ctx`.
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def ok_dep : (d:Unit) -> (A:*) -> A -> A = \
+           let k : (d:Unit) -> (A:*) -> A -> A = \\d A x. _ in \
+           let solve : (d:Unit) -> (A:*) -> (x:A) -> path A (k d A x) x = \
+             \\d A x. id_path A x in \
+           k;",
+    );
+}
+
+#[test]
+fn zonk_closure_binder_depth_ok() {
+    // Eta-expanding a multi-argument Pi hole produces nested closures
+    // whose bodies sit at `env.len() + 1` (not `env.len()`).
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def id_via_hole : (A:*) -> A -> A = \
+           let f : (A:*) -> A -> A = _ in \
+           let solve : (A:*) -> (x:A) -> path A (f A x) x = \\A x. id_path A x in \
+           f;",
+    );
+}
+
+#[test]
+fn whnf_loops_through_iota_redexes() {
+    // `whnf` must keep normalizing after an eliminator iota reduction so
+    // checking a lambda against `myF (inl ())` sees the resulting `Pi`.
+    ok(
+        "def myF : (Unit or Unit) -> * = \\e. either_rect Unit Unit (\\_. *) (\\_. Unit -> Unit) (\\_. Void) e; \
+         def ok_fn : myF (inl () : Unit or Unit) = \\x. x;",
+    );
+}
+
+#[test]
+fn w_rect_iota_fires_after_either_rect() {
+    // `w_rect` iota fires uniformly via `elim_redex`/`whnf`, even when
+    // its `sup` scrutinee only appears after an `either_rect` reduction.
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def T : * = W Unit (\\_. Void); \
+         def leaf : T = sup Unit (\\_. Void) () (\\v. absurd T v); \
+         def pick : (Unit or Unit) -> T = \\e. either_rect Unit Unit (\\_. T) (\\_. leaf) (\\_. leaf) e; \
+         def via_either : path (Unit or Unit) \
+           (w_rect Unit (\\_. Void) (\\_. Unit or Unit) (\\_ _ _. (inl () : Unit or Unit)) (pick (inl () : Unit or Unit))) \
+           (inl () : Unit or Unit) = id_path (Unit or Unit) (inl () : Unit or Unit);",
+    );
+}
+
+#[test]
+fn infer_sort_value_accepts_pair_type_projections() {
+    // Neutral `fst p` / `snd p` denoting types must sort-check cleanly,
+    // while non-type pair projections are still rejected.
+    ok("def proj_fst_ty : (p:(T:*) and T) -> fst p = \\p. snd p;");
+    ok("def proj_snd_ty : (p:(u:Unit) and *) -> snd p -> snd p = \\p x. x;");
+    fails("def bad_proj_ty : (p:Unit and Unit) -> fst p = \\p. ();");
+}
+
+#[test]
+fn unit_eta_no_spurious_universe_cycle() {
+    // Failed structural conversion before Unit-eta must roll back any
+    // universe constraints pushed on the failed branch.
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def no_cycle1 : (k:(A:Type) -> Unit) -> path Unit (k Type0) (k Type1) = \
+           \\k. id_path Unit (k Type0); \
+         def no_cycle2 : (A:Type) -> (k:(X:Type) -> (Y:Type) -> Unit) \
+           -> path Unit (k A Type0) (k Type0 Type1) \
+           -> path Unit (k A Type1) (k Type1 Type0) = \
+           \\A k _. id_path Unit (k A Type1);",
+    );
+}
+
+#[test]
+fn universe_level_overflow_rejected_in_type_annotation() {
+    // `Type4294967295` has no representable successor level and must fail
+    // even in bare type annotation position (`is_type_value`).
+    fails("def huge : Type4294967295 = Unit;");
+}
+
+#[test]
+fn check_ty_typed_holes() {
+    // Bare `_` in `check_ty` elaborates as a typed hole of sort `Type(?l)`:
+    // valid types solve it; unsolved holes error; non-types and cycles fail.
+    ok("def good_ty_hole : (x:_) -> (let y : Unit = x in Unit) = \\x. ();");
+    ok("def good_sort_hole : (A:_) -> (let B : Type0 = A in Unit) = \\A. ();");
+    fails("def unsolved_ty_hole : (x:_) -> Unit = \\x. ();");
+    fails("def bad_nontype_hole : (A:_) -> (x:A) -> Unit = \\A x. ();");
+}
+
+#[test]
+fn drain_postponed_preserves_newly_pushed_and_rejects_unresolved() {
+    // Unresolved postponed equations must be rejected by `unresolved_postponed`,
+    // and `drain_postponed` must never discard constraints pushed during solving.
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Prim(Prim::Pt)] };
+    assert_eq!(c.unify_inner(&m0, &Value::Prim(Prim::Pt), Some(&Value::Prim(Prim::Unit)), &ctx, 0).unwrap(), UOut::Defer);
+    c.drain_postponed().unwrap();
+    assert_eq!(c.postponed.len(), 1);
+    assert!(c.unresolved_postponed().is_err());
+}
+
+#[test]
+fn urollback_restores_preexisting_meta_assignments() {
+    // Rolling back to a checkpoint must undo mutations (`assigned`/`ty`) on
+    // metavariables that already existed before the checkpoint.
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    let ckpt = c.ucheckpoint();
+    c.assign_meta(0, MetaSolution { params: vec![], body: Value::Prim(Prim::Pt) });
+    assert!(c.metas.get(&0).unwrap().assigned.is_some());
+    c.urollback(&ckpt);
+    assert!(c.metas.get(&0).unwrap().assigned.is_none());
+}
+
+#[test]
+fn codomain_inference_quantifies_body_level_vars() {
+    // Level variables occurring only inside a codomain-inferred body (like
+    // `Type` in the impredicative domain of a `*`-valued Pi, where the
+    // inferred type `Unit -> *` mentions no level vars) must be quantified
+    // in the recorded scheme so distinct uses stay independent.
+    ok(
+        "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+         def PolyProp (u:Unit) = (A:Type) -> A -> Unit; \
+         def use0 : path * (PolyProp ()) ((A:Type0) -> A -> Unit) = \
+           id_path * ((A:Type0) -> A -> Unit); \
+         def use1 : path * (PolyProp ()) ((A:Type1) -> A -> Unit) = \
+           id_path * ((A:Type1) -> A -> Unit);",
+    );
+}
+
+#[test]
+fn global_scheme_constraints_enforced_in_type_position() {
+    // Every attack in `fail_global_scheme_ty.sig` must fail with a
+    // universe inconsistency while the helper defs (`ReqLt`, `ReqGt0`) check.
+    let src = include_str!("../../examples/fail_global_scheme_ty.sig");
+    let checker = check_program(src).expect("fail_global_scheme_ty.sig must parse");
+    for d in &checker.decls {
+        if d.name.starts_with("bad_") {
+            assert!(
+                !d.ok,
+                "attack '{}' must be rejected, but checked OK!",
+                d.name
+            );
+            let err = d.error.as_deref().unwrap_or("");
+            assert!(
+                err.contains("universe inconsistency"),
+                "attack '{}' must fail with universe inconsistency, got: {err}",
+                d.name
+            );
+        } else {
+            assert!(
+                d.ok,
+                "helper '{}' must check OK, got: {:?}",
+                d.name, d.error
+            );
+        }
+    }
+}
+
+#[test]
+fn pmct_eta_deep_chain_reduces_beyond_eight() {
+    // `norm_for_conv` is bounded by shared fuel rather than a hardcoded
+    // 8-step cap, so a 10-step nested PMCT transport chain normalizes cleanly.
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def chain10 : (T:*) -> (v:T) -> (p:path T v v) -> (P:(T -> *)) -> (x:P v) \
+           -> path (P v) (p P (p P (p P (p P (p P (p P (p P (p P (p P (p P x)))))))))) x = \
+           \\T v p P x. id_path (P v) x;",
+    );
+}
+
+#[test]
+fn unify_rigid_pi_defers_cleanly_until_domain_solves() {
+    // When `Pi` domain unification returns `UOut::Defer` (non-pattern meta
+    // `?0[()]` vs `Unit`), `unify_rigid` must postpone the whole `Pi`
+    // rather than checking codomains under the un-unified flex domain.
+    let mut c = Checker::new();
+    let ctx = Ctx::default();
+    c.ensure_meta(0, Span::empty(0), Some(Value::Sort(Sort::Star)), 0, &ctx).unwrap();
+    let flex_dom = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Prim(Prim::Pt)] };
+    // `Pi(x : ?0[()], x)` vs `Pi(x : Unit, ())` (Unit-eta on `x` vs `()`
+    // only succeeds once `?0` resolves to `Unit`; before then it must Defer,
+    // NOT Mismatch!).
+    let pi1 = Value::Pi {
+        name: "x".to_string(),
+        dom: Box::new(flex_dom),
+        cod: Closure::new(vec![], Core::Bound(0)),
+    };
+    let pi2 = Value::Pi {
+        name: "x".to_string(),
+        dom: Box::new(Value::Prim(Prim::Unit)),
+        cod: Closure::new(vec![], Core::Prim(Prim::Pt)),
+    };
+    let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+    assert_eq!(c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(), UOut::Defer);
+}
+
+#[test]
+fn w_rect_reduces_with_solved_eta_hole_in_step() {
+    // A solved eta-expanded hole (`_ : Unit -> Unit` -> `\_. ()`) inside
+    // `w_rect`'s step function must NOT keep `w_rect` iota stuck.
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def T : * = W Unit (\\_. Void); \
+         def leaf : T = sup Unit (\\_. Void) () (\\v. absurd T v); \
+         def step_with_hole : path Unit \
+           (w_rect Unit (\\_. Void) (\\_. Unit) (\\a f ih. ((_ : Unit -> Unit) a)) leaf) \
+           () = id_path Unit (); \
+         def Bool : * = Unit or Unit; \
+         def step_bool : path Bool \
+           (w_rect Unit (\\_. Void) (\\_. Bool) \
+             (\\a f ih. unit_rect (\\_. Bool) (inl () : Bool) ((_ : Unit -> Unit) a)) leaf) \
+           (inl () : Bool) = id_path Bool (inl () : Bool);",
+    );
+}
+
+#[test]
+fn bare_type_mints_distinct_level_vars_on_scope() {
+    let mut checker = Checker::new();
+    let gmap = HashMap::new();
+    let mut locals = Vec::new();
+    let e = crate::parser::parse_expr("Type -> Type").expect("parse");
+    let c = checker.scope_in(&mut locals, &gmap, &e).expect("scope");
+    match c {
+        Core::Pi { dom, cod, .. } => match (*dom, *cod) {
+            (Core::Sort(Sort::Type(Level::Var(a))), Core::Sort(Sort::Type(Level::Var(b)))) => {
+                assert_ne!(a, b, "two bare Type occurrences must mint distinct level vars");
+            }
+            other => panic!("expected two fresh level vars, got {other:?}"),
+        },
+        other => panic!("expected Pi, got {other:?}"),
+    }
+}

@@ -1,0 +1,15 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check formatting and lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run test suite
+        run: cargo test --release --locked

@@ -25,8 +25,8 @@
 //!            `Type0`, `Type1`, ... are concrete levels)
 //! ```
 
-use crate::core::Sort;
-use crate::levels::{Level, fresh_level_var};
+use crate::core::ir::Prim;
+use crate::levels::{Level, Sort};
 use crate::lexer::{Span, Tok, TokKind};
 use std::fmt;
 
@@ -54,29 +54,15 @@ pub enum SExpr {
     Var { name: String, span: Span },
     Wild { span: Span },
     Sort { sort: Sort, span: Span },
-    /// Empty type (no constructors).
-    Void { span: Span },
-    /// Vacuous eliminator `absurd : (A:*) -> Void -> A` (primitive constant).
-    Absurd { span: Span },
-    /// One-element type (`Unit : *`).
-    Unit { span: Span },
-    /// Its sole value `()`.
-    Pt { span: Span },
-    /// Unit eliminator `unit_rect : (P:(Unit -> *)) -> P () -> (u:Unit) -> P u`.
-    UnitRect { span: Span },
-    /// Well-founded trees `W : (A:*) -> (B:(A -> *)) -> *` (primitive).
-    W { span: Span },
-    /// Introduction `sup : (A:*) -> (B:(A->*)) -> (a:A) -> (f:(B a) -> W A B)
-    /// -> W A B` (all args explicit, like other eliminators).
-    Sup { span: Span },
-    /// Eliminator `w_rect : (A:*) -> (B:(A->*)) -> (P:(W A B -> *))
-    /// -> (s:(a:A) -> (f:(B a) -> W A B) -> ((b:B a) -> P (f b))
-    /// -> P (sup A B a f)) -> (w:W A B) -> P w`.
-    WRect { span: Span },
-    Pi { param: String, #[allow(dead_code)] param_span: Span, dom: Box<SExpr>, cod: Box<SExpr>, span: Span },
+    /// Bare `Type` (ambiguous level: resolved to a fresh `Level::Var` per
+    /// occurrence during scope checking, keeping parsing 100% pure).
+    TypeWild { span: Span },
+    /// Zero-arity primitive constant (`Void`, `absurd`, `Unit`, `()`, `W`, eliminators, axioms).
+    Prim { prim: Prim, span: Span },
+    Pi { param: String, param_span: Span, dom: Box<SExpr>, cod: Box<SExpr>, span: Span },
     Arrow { dom: Box<SExpr>, cod: Box<SExpr>, span: Span },
     /// Dependent pair type `(x : A) and B`.
-    Sigma { param: String, #[allow(dead_code)] param_span: Span, dom: Box<SExpr>, cod: Box<SExpr>, span: Span },
+    Sigma { param: String, param_span: Span, dom: Box<SExpr>, cod: Box<SExpr>, span: Span },
     /// Non-dependent pair type `A and B` (`and` binds tighter than `->`).
     And { dom: Box<SExpr>, cod: Box<SExpr>, span: Span },
     /// Binary tuple `(a, b)`: pair value only (use `and` for product types).
@@ -85,31 +71,18 @@ pub enum SExpr {
     /// parses as `(fst f) x`).
     Fst { arg: Box<SExpr>, span: Span },
     Snd { arg: Box<SExpr>, span: Span },
-    /// Dependent eliminator `sig_rect : (A:*) -> (B:A->*) -> (P:SigmaAB->*)
-    /// -> ((a:A) -> (b:B a) -> P (a,b)) -> (p:SigmaAB) -> P p` (primitive
-    /// constant; applies like any function, all args explicit).
-    SigRect { span: Span },
     /// Non-dependent sum type `A or B` (`or` binds loosest, right assoc).
     Or { dom: Box<SExpr>, cod: Box<SExpr>, span: Span },
     /// Left / right injection (`inl` takes one `simple`, like `fst`).
     Inl { arg: Box<SExpr>, span: Span },
     Inr { arg: Box<SExpr>, span: Span },
-    /// Sum eliminator `either_rect : (A:*) -> (B:*) -> (P:(A or B -> *))
-    /// -> ((a:A) -> P (inl a)) -> ((b:B) -> P (inr b)) -> (e:A or B) -> P e`.
-    EitherRect { span: Span },
     /// Quotient type former (`Quot` takes two `simple`s: carrier, relation).
     Quotient { dom: Box<SExpr>, rel: Box<SExpr>, span: Span },
     /// Quotient introduction (`quot_mk` takes one `simple`, like `inl`).
     QuotMk { arg: Box<SExpr>, span: Span },
-    /// Quotient eliminator `quot_lift` (primitive constant).
-    QuotLift { span: Span },
-    /// Dependent quotient eliminator `quot_ind` (primitive constant).
-    QuotInd { span: Span },
-    /// Soundness axiom `quot_sound` (primitive constant).
-    QuotSound { span: Span },
     Lam { params: Vec<(String, Span)>, body: Box<SExpr>, span: Span },
     App { fun: Box<SExpr>, arg: Box<SExpr>, span: Span },
-    Let { name: String, #[allow(dead_code)] name_span: Span, ann: Option<Box<SExpr>>, val: Box<SExpr>, body: Box<SExpr>, span: Span },
+    Let { name: String, name_span: Span, ann: Option<Box<SExpr>>, val: Box<SExpr>, body: Box<SExpr>, span: Span },
     Ann { term: Box<SExpr>, ty: Box<SExpr>, span: Span },
 }
 
@@ -117,17 +90,14 @@ impl SExpr {
     pub fn span(&self) -> Span {
         match self {
             SExpr::Var { span, .. } | SExpr::Wild { span } | SExpr::Sort { span, .. }
-            | SExpr::Void { span } | SExpr::Absurd { span }
-            | SExpr::Unit { span } | SExpr::Pt { span } | SExpr::UnitRect { span }
-            | SExpr::W { span } | SExpr::Sup { span } | SExpr::WRect { span }
+            | SExpr::TypeWild { span }
+            | SExpr::Prim { span, .. }
             | SExpr::Pi { span, .. } | SExpr::Arrow { span, .. }
             | SExpr::Sigma { span, .. } | SExpr::And { span, .. } | SExpr::Tuple { span, .. }
-            | SExpr::Fst { span, .. } | SExpr::Snd { span, .. } | SExpr::SigRect { span }
+            | SExpr::Fst { span, .. } | SExpr::Snd { span, .. }
             | SExpr::Or { span, .. } | SExpr::Inl { span, .. } | SExpr::Inr { span, .. }
-            | SExpr::EitherRect { span }
             | SExpr::Quotient { span, .. } | SExpr::QuotMk { span, .. }
-            | SExpr::QuotLift { span } | SExpr::QuotInd { span } | SExpr::QuotSound { span } => *span,
-            SExpr::Lam { span, .. }
+            | SExpr::Lam { span, .. }
             | SExpr::App { span, .. } | SExpr::Let { span, .. } | SExpr::Ann { span, .. } => *span,
         }
     }
@@ -136,7 +106,6 @@ impl SExpr {
 #[derive(Debug, Clone)]
 pub struct SDecl {
     pub name: String,
-    #[allow(dead_code)]
     pub name_span: Span,
     /// Telescope binders in order (`def f (x:A) (y:B) ...`), each with its
     /// type expression. Empty for the plain `def f : T = v` form.
@@ -147,7 +116,6 @@ pub struct SDecl {
     /// closed over the body.
     pub ret: Option<SExpr>,
     pub body: SExpr,
-    #[allow(dead_code)]
     pub span: Span,
 }
 
@@ -482,20 +450,37 @@ impl<'a> Parser<'a> {
         let mut fun = self.parse_simple(d + 1)?;
         loop {
             // An argument starts a `simple`; arrows/colons/etc. end the chain.
-            let starts_simple = match self.peek_kind() {
-                Some(TokKind::Ident) | Some(TokKind::Underscore) | Some(TokKind::LParen)
-                | Some(TokKind::Backslash) | Some(TokKind::Fun) => true,
-                Some(TokKind::Star) | Some(TokKind::Type) | Some(TokKind::TypeLevel(_))
-                | Some(TokKind::Void) | Some(TokKind::Absurd)
-                | Some(TokKind::Unit) | Some(TokKind::UnitRect)
-                | Some(TokKind::W) | Some(TokKind::Sup) | Some(TokKind::WRect)
-                | Some(TokKind::Fst) | Some(TokKind::Snd)
-                | Some(TokKind::SigRect) | Some(TokKind::Inl) | Some(TokKind::Inr)
-                | Some(TokKind::EitherRect)
-                | Some(TokKind::Quot) | Some(TokKind::QuotMk)
-                | Some(TokKind::QuotLift) | Some(TokKind::QuotInd) | Some(TokKind::QuotSound) => true,
-                _ => false,
-            };
+            let starts_simple = matches!(
+                self.peek_kind(),
+                Some(
+                    TokKind::Ident
+                        | TokKind::Underscore
+                        | TokKind::LParen
+                        | TokKind::Backslash
+                        | TokKind::Fun
+                        | TokKind::Star
+                        | TokKind::Type
+                        | TokKind::TypeLevel(_)
+                        | TokKind::Void
+                        | TokKind::Absurd
+                        | TokKind::Unit
+                        | TokKind::UnitRect
+                        | TokKind::W
+                        | TokKind::Sup
+                        | TokKind::WRect
+                        | TokKind::Fst
+                        | TokKind::Snd
+                        | TokKind::SigRect
+                        | TokKind::Inl
+                        | TokKind::Inr
+                        | TokKind::EitherRect
+                        | TokKind::Quot
+                        | TokKind::QuotMk
+                        | TokKind::QuotLift
+                        | TokKind::QuotInd
+                        | TokKind::QuotSound
+                )
+            );
             if !starts_simple {
                 break;
             }
@@ -523,12 +508,9 @@ impl<'a> Parser<'a> {
             }
             Some(t) if matches!(t.kind, TokKind::Type) => {
                 self.next();
-                // Ambiguous level: fresh variable per occurrence (typical
-                // ambiguity — generalized per definition in `check.rs`).
-                Ok(SExpr::Sort {
-                    sort: Sort::Type(Level::Var(fresh_level_var())),
-                    span: t.span,
-                })
+                // Ambiguous level: fresh variable minted per occurrence during
+                // scoping (typical ambiguity — keeps parsing pure).
+                Ok(SExpr::TypeWild { span: t.span })
             }
             Some(t) if matches!(t.kind, TokKind::TypeLevel(_)) => {
                 let n = match t.kind {
@@ -538,37 +520,38 @@ impl<'a> Parser<'a> {
                 self.next();
                 Ok(SExpr::Sort { sort: Sort::Type(Level::Const(n)), span: t.span })
             }
-            Some(t) if matches!(t.kind, TokKind::Void) => {
+            Some(t) if matches!(
+                t.kind,
+                TokKind::Void
+                    | TokKind::Absurd
+                    | TokKind::Unit
+                    | TokKind::UnitRect
+                    | TokKind::W
+                    | TokKind::Sup
+                    | TokKind::WRect
+                    | TokKind::SigRect
+                    | TokKind::EitherRect
+                    | TokKind::QuotLift
+                    | TokKind::QuotInd
+                    | TokKind::QuotSound
+            ) => {
+                let prim = match t.kind {
+                    TokKind::Void => Prim::Void,
+                    TokKind::Absurd => Prim::Absurd,
+                    TokKind::Unit => Prim::Unit,
+                    TokKind::UnitRect => Prim::UnitRect,
+                    TokKind::W => Prim::W,
+                    TokKind::Sup => Prim::Sup,
+                    TokKind::WRect => Prim::WRect,
+                    TokKind::SigRect => Prim::SigRect,
+                    TokKind::EitherRect => Prim::EitherRect,
+                    TokKind::QuotLift => Prim::QuotLift,
+                    TokKind::QuotInd => Prim::QuotInd,
+                    TokKind::QuotSound => Prim::QuotSound,
+                    _ => unreachable!("guarded by matches"),
+                };
                 self.next();
-                Ok(SExpr::Void { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::Absurd) => {
-                self.next();
-                Ok(SExpr::Absurd { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::Unit) => {
-                self.next();
-                Ok(SExpr::Unit { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::UnitRect) => {
-                self.next();
-                Ok(SExpr::UnitRect { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::W) => {
-                self.next();
-                Ok(SExpr::W { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::Sup) => {
-                self.next();
-                Ok(SExpr::Sup { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::WRect) => {
-                self.next();
-                Ok(SExpr::WRect { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::SigRect) => {
-                self.next();
-                Ok(SExpr::SigRect { span: t.span })
+                Ok(SExpr::Prim { prim, span: t.span })
             }
             Some(t) if matches!(t.kind, TokKind::Inl | TokKind::Inr) => {
                 // Injection of one `simple`, like projections: `inl f x`
@@ -583,10 +566,6 @@ impl<'a> Parser<'a> {
                 } else {
                     Ok(SExpr::Inr { arg: Box::new(arg), span })
                 }
-            }
-            Some(t) if matches!(t.kind, TokKind::EitherRect) => {
-                self.next();
-                Ok(SExpr::EitherRect { span: t.span })
             }
             Some(t) if matches!(t.kind, TokKind::Quot) => {
                 // Former takes two `simple`s: carrier then relation.
@@ -606,18 +585,6 @@ impl<'a> Parser<'a> {
                 let arg = self.parse_simple(d + 1)?;
                 let span = Span::new(start, arg.span().end);
                 Ok(SExpr::QuotMk { arg: Box::new(arg), span })
-            }
-            Some(t) if matches!(t.kind, TokKind::QuotLift) => {
-                self.next();
-                Ok(SExpr::QuotLift { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::QuotInd) => {
-                self.next();
-                Ok(SExpr::QuotInd { span: t.span })
-            }
-            Some(t) if matches!(t.kind, TokKind::QuotSound) => {
-                self.next();
-                Ok(SExpr::QuotSound { span: t.span })
             }
             Some(t) if matches!(t.kind, TokKind::Fst | TokKind::Snd) => {
                 // Projection of one `simple`: `fst f x` is `(fst f) x`.
@@ -685,7 +652,7 @@ impl<'a> Parser<'a> {
         // `()` is the sole value of the `Unit` type.
         if self.check(&TokKind::RParen) {
             let r = self.next().expect("checked");
-            return Ok(SExpr::Pt { span: Span::new(lparen.span.start, r.span.end) });
+            return Ok(SExpr::Prim { prim: Prim::Pt, span: Span::new(lparen.span.start, r.span.end) });
         }
         let inner = self.parse_expr(d + 1)?;
         if self.check(&TokKind::Comma) {
@@ -732,7 +699,6 @@ pub fn parse_program(src: &str) -> Result<Vec<SDecl>, ParseError> {
 }
 
 /// Parse a single expression (for tests / REPL snippets).
-#[allow(dead_code)]
 pub fn parse_expr(src: &str) -> Result<SExpr, ParseError> {
     use crate::lexer::lex;
     match lex(src) {
@@ -777,20 +743,10 @@ mod tests {
 
     #[test]
     fn level_sorts_parse() {
-        // `*` is the bottom; bare `Type` is ambiguous (fresh var each
-        // occurrence); `Type<n>` is concrete; `#` is gone.
-        assert!(matches!(pe("*"), SExpr::Sort { .. }));
-        if let SExpr::Sort { sort, .. } = pe("Type") {
-            assert!(matches!(sort, Sort::Type(Level::Var(_))));
-        } else {
-            panic!("bare Type must parse as a sort");
-        }
-        // Two occurrences mint distinct variables (typical ambiguity).
-        if let (SExpr::Sort { sort: s1, .. }, SExpr::Sort { sort: s2, .. }) =
-            (pe("Type"), pe("Type"))
-        {
-            assert_ne!(s1, s2);
-        }
+        // `*` is the bottom; bare `Type` parses as `TypeWild` (fresh level var
+        // minted during scoping); `Type<n>` is concrete; `#` is gone.
+        assert!(matches!(pe("*"), SExpr::Sort { sort: Sort::Star, .. }));
+        assert!(matches!(pe("Type"), SExpr::TypeWild { .. }));
         if let SExpr::Sort { sort, .. } = pe("Type2") {
             assert_eq!(sort, Sort::Type(Level::Const(2)));
         } else {
@@ -824,9 +780,9 @@ mod tests {
 
     #[test]
     fn unit_parses() {
-        assert!(matches!(pe("Unit"), SExpr::Unit { .. }));
-        assert!(matches!(pe("()"), SExpr::Pt { .. }));
-        assert!(matches!(pe("unit_rect"), SExpr::UnitRect { .. }));
+        assert!(matches!(pe("Unit"), SExpr::Prim { prim: Prim::Unit, .. }));
+        assert!(matches!(pe("()"), SExpr::Prim { prim: Prim::Pt, .. }));
+        assert!(matches!(pe("unit_rect"), SExpr::Prim { prim: Prim::UnitRect, .. }));
         assert!(matches!(pe("unit_rect P b ()"), SExpr::App { .. }));
         // Still reserved: neither can be bound or redefined.
         assert!(parse_program("def Unit : * = *;").is_err());
@@ -836,9 +792,9 @@ mod tests {
 
     #[test]
     fn w_parses() {
-        assert!(matches!(pe("W"), SExpr::W { .. }));
-        assert!(matches!(pe("sup"), SExpr::Sup { .. }));
-        assert!(matches!(pe("w_rect"), SExpr::WRect { .. }));
+        assert!(matches!(pe("W"), SExpr::Prim { prim: Prim::W, .. }));
+        assert!(matches!(pe("sup"), SExpr::Prim { prim: Prim::Sup, .. }));
+        assert!(matches!(pe("w_rect"), SExpr::Prim { prim: Prim::WRect, .. }));
         assert!(matches!(pe("w_rect A B P s w"), SExpr::App { .. }));
         // Reserved: none can be bound or redefined.
         assert!(parse_program("def W : * = *;").is_err());
@@ -849,8 +805,8 @@ mod tests {
 
     #[test]
     fn void_absurd_parse() {
-        assert!(matches!(pe("Void"), SExpr::Void { .. }));
-        assert!(matches!(pe("absurd"), SExpr::Absurd { .. }));
+        assert!(matches!(pe("Void"), SExpr::Prim { prim: Prim::Void, .. }));
+        assert!(matches!(pe("absurd"), SExpr::Prim { prim: Prim::Absurd, .. }));
         assert!(matches!(pe("absurd *"), SExpr::App { .. }));
         // Neither can be bound or redefined: both are keywords, not idents.
         assert!(parse_program("def Void : * = *;").is_err());
@@ -911,7 +867,7 @@ mod tests {
     fn empty_parens_are_unit_value() {
         // `()` used to be rejected (no Unit type); now it is `Unit`'s value.
         // (Longer empty-ish forms still fail: `(,)` needs operands.)
-        assert!(matches!(pe("()"), SExpr::Pt { .. }));
+        assert!(matches!(pe("()"), SExpr::Prim { prim: Prim::Pt, .. }));
         assert!(parse_expr("(,)").is_err());
     }
 
@@ -1037,7 +993,7 @@ mod tests {
             pe("quot_lift A R B f h q"),
             SExpr::App { .. }
         ));
-        assert!(matches!(pe("quot_ind"), SExpr::QuotInd { .. }));
+        assert!(matches!(pe("quot_ind"), SExpr::Prim { prim: Prim::QuotInd, .. }));
         assert!(matches!(pe("quot_sound A R a b h"), SExpr::App { .. }));
     }
 

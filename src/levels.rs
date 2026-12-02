@@ -13,13 +13,12 @@
 //! - Constraints are difference constraints (`Le`/`Lt`) over `i64` ranks.
 //!   Satisfiability = no negative cycle (Bellman-Ford with all-zero init, so
 //!   disconnected components are covered too) plus the `>= 0` floor for vars.
-//! - `fresh_level_var` is a process-wide atomic counter: parse order and
-//!   elaboration order are both deterministic for fixed input, so ids are
-//!   deterministic too. Tests must never assert specific ids.
+//! - `LevelSupply` is an explicit per-checker counter (no process-global
+//!   mutable state), so parallel test runs and independent `Checker` instances
+//!   are completely isolated and deterministic.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A universe level: concrete `Const(n)` (`Type0`, `Type1`, ...) or an
 /// inference variable `Var(a)` (surface `Type`, typical ambiguity).
@@ -27,6 +26,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum Level {
     Const(u32),
     Var(u32),
+}
+
+/// The sorts. `Star` (`*`) is the impredicative bottom; `Type(l)` is level
+/// `l` of a predicative-in-the-large hierarchy (`Type0`, `Type1`, ... and
+/// inference variables from bare surface `Type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Star,
+    Type(Level),
+}
+
+impl fmt::Display for Sort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Sort::Star => write!(f, "*"),
+            Sort::Type(Level::Const(0)) => write!(f, "Type0"),
+            Sort::Type(Level::Const(n)) => write!(f, "Type{n}"),
+            Sort::Type(Level::Var(a)) => write!(f, "Type(?{a})"),
+        }
+    }
 }
 
 /// Relation between levels: `<=` (cumulativity, formation bounds) or `<`
@@ -70,7 +89,32 @@ impl fmt::Display for Level {
     }
 }
 
-static LEVEL_SUPPLY: AtomicU64 = AtomicU64::new(0);
+/// Deterministic, per-checker supply of fresh universe level variable ids.
+#[derive(Debug, Clone, Default)]
+pub struct LevelSupply {
+    next: u32,
+}
+
+impl LevelSupply {
+    pub fn new() -> Self {
+        Self { next: 0 }
+    }
+
+    /// Mint a fresh level variable id, failing loudly rather than wrapping if
+    /// the `u32` supply is ever exhausted.
+    pub fn fresh(&mut self) -> u32 {
+        let id = self.next;
+        self.next = id
+            .checked_add(1)
+            .expect("universe level variable supply exhausted");
+        id
+    }
+
+    /// Mint a fresh `Level::Var(id)`.
+    pub fn fresh_level(&mut self) -> Level {
+        Level::Var(self.fresh())
+    }
+}
 
 /// Substitute levels through one side of a constraint.
 fn subst_side(l: Level, m: &HashMap<u32, Level>) -> Level {
@@ -83,15 +127,6 @@ fn subst_side(l: Level, m: &HashMap<u32, Level>) -> Level {
 /// Substitute universe levels through a constraint (scheme instantiation).
 pub fn subst_level_constraint(c: &Constraint, m: &HashMap<u32, Level>) -> Constraint {
     Constraint::new(subst_side(c.lhs, m), c.rel, subst_side(c.rhs, m))
-}
-
-/// Mint a fresh level variable id. Deterministic for fixed input (single
-/// elaboration order); ids carry no meaning across runs — never assert them.
-/// Fails loudly rather than wrapping if the u32 supply is ever exhausted.
-pub fn fresh_level_var() -> u32 {
-    let id = LEVEL_SUPPLY.fetch_add(1, Ordering::SeqCst);
-    assert!(id <= u32::MAX as u64, "universe level variable supply exhausted");
-    id as u32
 }
 
 /// Check a set of constraints for satisfiability. `Ok(())` means some

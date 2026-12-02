@@ -68,6 +68,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install target
         run: rustup target add ${{ matrix.target }}
+      - name: Test
+        run: cargo test --release --locked --target ${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke test (sigma example must check)

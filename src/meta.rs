@@ -14,29 +14,14 @@
 //! core binders / the pending value-binder carry no absolute level. All
 //! traversals are total and structural; depth is bounded by the value.
 
-use crate::core::{Closure, Core, Value};
+use crate::core::ir::{Closure, Core, MetaLookup, Value, DEPTH_LIMIT};
 
 /// Whether a value mentions any metavariable (used to route conversion
 /// around `conv`, which only decides closed problems).
 pub fn contains_meta(v: &Value) -> bool {
     match v {
         Value::Meta { .. } => true,
-        Value::Var(_)
-        | Value::Global(_, _)
-        | Value::QuotLift
-        | Value::QuotInd
-        | Value::QuotSound
-        | Value::Sort(_)
-        | Value::Void
-        | Value::Absurd
-        | Value::SigRect
-        | Value::EitherRect
-        | Value::Unit
-        | Value::Pt
-        | Value::UnitRect
-        | Value::W
-        | Value::Sup
-        | Value::WRect => false,
+        Value::Var(_) | Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => false,
         Value::App(f, a)
         | Value::Pair(f, a)
         | Value::Either(f, a)
@@ -55,25 +40,10 @@ fn contains_meta_closure(c: &Closure) -> bool {
     c.env.iter().any(contains_meta) || contains_meta_core(&c.term)
 }
 
-fn contains_meta_core(t: &Core) -> bool {
+pub fn contains_meta_core(t: &Core) -> bool {
     match t {
         Core::Hole { .. } => true,
-        Core::Bound(_)
-        | Core::Global(_, _)
-        | Core::QuotLift
-        | Core::QuotInd
-        | Core::QuotSound
-        | Core::Sort(_)
-        | Core::Void
-        | Core::Absurd
-        | Core::SigRect
-        | Core::EitherRect
-        | Core::Unit
-        | Core::Pt
-        | Core::UnitRect
-        | Core::W
-        | Core::Sup
-        | Core::WRect => false,
+        Core::Bound(_) | Core::Global(_, _) | Core::Sort(_) | Core::Prim(_) => false,
         Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
             contains_meta_core(dom) || contains_meta_core(cod)
         }
@@ -105,22 +75,7 @@ pub fn occurs_meta(id: u32, v: &Value) -> bool {
         Value::Meta { id: j, spine, .. } => {
             *j == id || spine.iter().any(|e| occurs_meta(id, e))
         }
-        Value::Var(_)
-        | Value::Global(_, _)
-        | Value::QuotLift
-        | Value::QuotInd
-        | Value::QuotSound
-        | Value::Sort(_)
-        | Value::Void
-        | Value::Absurd
-        | Value::SigRect
-        | Value::EitherRect
-        | Value::Unit
-        | Value::Pt
-        | Value::UnitRect
-        | Value::W
-        | Value::Sup
-        | Value::WRect => false,
+        Value::Var(_) | Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => false,
         Value::App(f, a)
         | Value::Pair(f, a)
         | Value::Either(f, a)
@@ -144,22 +99,7 @@ fn occurs_meta_core(id: u32, t: &Core) -> bool {
         Core::Hole { id: j, spine, .. } => {
             *j == id || spine.as_ref().is_some_and(|sp| sp.iter().any(|e| occurs_meta_core(id, e)))
         }
-        Core::Bound(_)
-        | Core::Global(_, _)
-        | Core::QuotLift
-        | Core::QuotInd
-        | Core::QuotSound
-        | Core::Sort(_)
-        | Core::Void
-        | Core::Absurd
-        | Core::SigRect
-        | Core::EitherRect
-        | Core::Unit
-        | Core::Pt
-        | Core::UnitRect
-        | Core::W
-        | Core::Sup
-        | Core::WRect => false,
+        Core::Bound(_) | Core::Global(_, _) | Core::Sort(_) | Core::Prim(_) => false,
         Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
             occurs_meta_core(id, dom) || occurs_meta_core(id, cod)
         }
@@ -191,21 +131,7 @@ fn occurs_meta_core(id: u32, t: &Core) -> bool {
 pub fn free_levels_value(v: &Value, out: &mut Vec<usize>) {
     match v {
         Value::Var(l) => out.push(*l),
-        Value::Global(_, _)
-        | Value::QuotLift
-        | Value::QuotInd
-        | Value::QuotSound
-        | Value::Sort(_)
-        | Value::Void
-        | Value::Absurd
-        | Value::SigRect
-        | Value::EitherRect
-        | Value::Unit
-        | Value::Pt
-        | Value::UnitRect
-        | Value::W
-        | Value::Sup
-        | Value::WRect => {}
+        Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => {}
         Value::App(f, a)
         | Value::Pair(f, a)
         | Value::Either(f, a)
@@ -265,21 +191,7 @@ fn free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
                 }
             }
         }
-        Core::Global(_, _)
-        | Core::QuotLift
-        | Core::QuotInd
-        | Core::QuotSound
-        | Core::Sort(_)
-        | Core::Void
-        | Core::Absurd
-        | Core::SigRect
-        | Core::EitherRect
-        | Core::Unit
-        | Core::Pt
-        | Core::UnitRect
-        | Core::W
-        | Core::Sup
-        | Core::WRect => {}
+        Core::Global(_, _) | Core::Sort(_) | Core::Prim(_) => {}
         Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
             free_levels_core(dom, env, c, out);
             free_levels_core(cod, env, c + 1, out);
@@ -305,6 +217,95 @@ fn free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
             free_levels_core(val, env, c, out);
             free_levels_core(body, env, c + 1, out);
         }
+    }
+}
+
+/// Whether a value contains any metavariable that remains unsolved after
+/// following assignments in `metas`.
+pub fn has_unsolved_meta(v: &Value, metas: MetaLookup<'_>) -> bool {
+    has_unsolved_meta_in(v, metas, 0)
+}
+
+fn has_unsolved_meta_in(v: &Value, metas: MetaLookup<'_>, depth: u32) -> bool {
+    if depth > DEPTH_LIMIT {
+        return true;
+    }
+    match v {
+        Value::Meta { id, spine, .. } => match metas(*id, spine) {
+            Some(resolved) => has_unsolved_meta_in(&resolved, metas, depth + 1),
+            None => true,
+        },
+        Value::App(f, a)
+        | Value::Pair(f, a)
+        | Value::Either(f, a)
+        | Value::Quotient(f, a) => {
+            has_unsolved_meta_in(f, metas, depth + 1) || has_unsolved_meta_in(a, metas, depth + 1)
+        }
+        Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
+            has_unsolved_meta_in(dom, metas, depth + 1)
+                || has_unsolved_meta_closure(cod, metas, depth + 1)
+        }
+        Value::Lam { body, .. } => has_unsolved_meta_closure(body, metas, depth + 1),
+        Value::Inl(a) | Value::Inr(a) | Value::Fst(a) | Value::Snd(a) | Value::QuotMk(a) => {
+            has_unsolved_meta_in(a, metas, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn has_unsolved_meta_closure(c: &Closure, metas: MetaLookup<'_>, depth: u32) -> bool {
+    if depth > DEPTH_LIMIT {
+        return true;
+    }
+    c.env.iter().any(|e| has_unsolved_meta_in(e, metas, depth + 1))
+        || has_unsolved_meta_core(&c.term, c.env.len() + 1, metas, depth + 1)
+}
+
+fn has_unsolved_meta_core(t: &Core, env_len: usize, metas: MetaLookup<'_>, depth: u32) -> bool {
+    if depth > DEPTH_LIMIT {
+        return true;
+    }
+    match t {
+        Core::Hole { id, spine, .. } => {
+            let sp_len = match spine {
+                Some(sp) => {
+                    if sp.iter().any(|e| has_unsolved_meta_core(e, env_len, metas, depth + 1)) {
+                        return true;
+                    }
+                    sp.len()
+                }
+                None => env_len,
+            };
+            let dummy: Vec<Value> = (0..sp_len).map(Value::Var).collect();
+            match metas(*id, &dummy) {
+                Some(resolved) => has_unsolved_meta_in(&resolved, metas, depth + 1),
+                None => true,
+            }
+        }
+        Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
+            has_unsolved_meta_core(dom, env_len, metas, depth + 1)
+                || has_unsolved_meta_core(cod, env_len + 1, metas, depth + 1)
+        }
+        Core::Pair(a, b)
+        | Core::Either(a, b)
+        | Core::App(a, b)
+        | Core::Quotient(a, b)
+        | Core::Ann(a, b) => {
+            has_unsolved_meta_core(a, env_len, metas, depth + 1)
+                || has_unsolved_meta_core(b, env_len, metas, depth + 1)
+        }
+        Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
+            has_unsolved_meta_core(a, env_len, metas, depth + 1)
+        }
+        Core::Lam { body, .. } => has_unsolved_meta_core(body, env_len + 1, metas, depth + 1),
+        Core::Let { ann, val, body, .. } => {
+            ann.as_ref().is_some_and(|a| {
+                !matches!(a.as_ref(), Core::Hole { .. })
+                    && has_unsolved_meta_core(a, env_len, metas, depth + 1)
+            }) || has_unsolved_meta_core(val, env_len, metas, depth + 1)
+                || has_unsolved_meta_core(body, env_len + 1, metas, depth + 1)
+        }
+        _ => false,
     }
 }
 

@@ -24,7 +24,6 @@ impl Span {
         Self { start: at, end: at }
     }
     /// Human-readable `line:col-line:col` for error messages.
-    #[allow(dead_code)]
     pub fn display(&self, src: &str) -> String {
         let (l1, c1) = line_col(src, self.start);
         let (l2, c2) = line_col(src, self.end);
