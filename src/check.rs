@@ -152,7 +152,7 @@
 //! and `Type5` alike (pinned by tests below); conflicting requirements never
 //! meet across uses. Primitives are schematic for free (fresh variables per
 //! `infer` call, no retained constraints).
-use crate::core::{pretty_core, pretty_value, conv, eval, whnf, subst_level_value, level_vars_value, level_vars_constraint, Closure, Core, Env, EvalError, GlobalDef, GlobalVals, Sort, Value, FUEL_LIMIT, DEPTH_LIMIT};
+use crate::core::{pretty_core, pretty_value, conv_m, eval, eval_m, quote_m, whnf_m, subst_level_value, subst_vars_value, level_vars_value, level_vars_constraint, Closure, Core, Env, EvalError, GlobalDef, GlobalVals, Sort, Value, FUEL_LIMIT, DEPTH_LIMIT};
 use crate::levels::{subst_level_constraint, Constraint, Level, Rel, check_satisfiable, fresh_level_var};
 use crate::meta::{contains_meta, occurs_meta, free_levels_value};
 use crate::lexer::{Span, line_col};
@@ -463,8 +463,8 @@ impl Scheme {
 /// Typing context: parallel stacks for types and values of locals.
 #[derive(Debug, Clone, Default)]
 struct Ctx {
-    types: Env,  // types of levels
-    values: Env, // values of levels
+    types: Vec<Option<Value>>, // types of levels (`None` only for untyped padding)
+    values: Env,               // values of levels
 }
 
 impl Ctx {
@@ -472,7 +472,11 @@ impl Ctx {
         self.types.len()
     }
     fn push(&mut self, ty: Value, val: Value) {
-        self.types.push(ty);
+        self.types.push(Some(ty));
+        self.values.push(val);
+    }
+    fn push_untyped(&mut self, val: Value) {
+        self.types.push(None);
         self.values.push(val);
     }
     fn pop(&mut self) {
@@ -480,7 +484,7 @@ impl Ctx {
         self.values.pop();
     }
     fn conv_types(&self, level: usize) -> Vec<Option<Value>> {
-        let mut types: Vec<Option<Value>> = self.types.iter().cloned().map(Some).collect();
+        let mut types: Vec<Option<Value>> = self.types.iter().take(level).cloned().collect();
         while types.len() < level {
             types.push(None);
         }
@@ -515,10 +519,9 @@ pub struct Checker {
     /// e.g. inside a failed-early definition).
     metas: RefCell<Vec<Option<MetaEntry>>>,
     /// Deferred conversion problems involving metas (flex-flex pairs and
-    /// non-pattern flex-rigid pairs). Revisited whenever an assignment lands
-    /// and drained at each successful def end; leftovers with unassigned
-    /// metas become typed-hole errors, never recorded facts.
-    postponed: RefCell<Vec<(Value, Value)>>,
+    /// non-pattern flex-rigid pairs), stored alongside the checking context
+    /// so draining preserves binder types and scope.
+    postponed: RefCell<Vec<(Ctx, Value, Value)>>,
     /// Fresh-hole supply for elaboration-generated holes (determined
     /// eta-expansion introduces inner holes). Never reset or rolled back:
     /// uniqueness is forever, like `wild_counter`.
@@ -555,6 +558,15 @@ fn combine_unify(a: UOut, b: UOut) -> UOut {
     }
 }
 
+/// A solved metavariable's template: `params` records the de Bruijn levels
+/// from the Miller-pattern spine at solving time; instantiating at `spine`
+/// substitutes `Var(params[j]) -> spine[j]` into `body`.
+#[derive(Debug, Clone)]
+struct MetaSolution {
+    params: Vec<usize>,
+    body: Value,
+}
+
 /// One elaborated `_` hole: at most one metavariable per surface hole per
 /// definition (re-encounters — e.g. quote-then-infer roundtrips — resolve the
 /// same id; see `ensure_meta`).
@@ -567,13 +579,10 @@ struct MetaEntry {
     /// span is reported).
     ty: Option<Value>,
     /// Minimum context length across encounters. Solutions may only mention
-    /// levels below this (contexts grow append-only, so those levels mean
-    /// the same thing in every encounter — the context-independence that
-    /// makes one assignment sound for all occurrences).
+    /// pattern positions below this.
     origin_len: usize,
-    /// The solution, if assigned (always a fully-checked-against-context
-    /// value: Miller-pattern spine, occurs-checked, level-bounded).
-    assigned: Option<Value>,
+    /// The solution, if assigned (always a spine-parameterized template).
+    assigned: Option<MetaSolution>,
 }
 
 impl Checker {
@@ -596,6 +605,92 @@ impl Checker {
 
     pub fn has_errors(&self) -> bool {
         self.failed.iter().any(|f| *f)
+    }
+
+    fn resolve_meta(&self, id: u32, spine: &[Value]) -> Option<Value> {
+        self.resolve_meta_in(id, spine, 0)
+    }
+
+    fn resolve_meta_in(&self, id: u32, spine: &[Value], depth: u32) -> Option<Value> {
+        if depth > DEPTH_LIMIT {
+            return None;
+        }
+        let sol = {
+            let metas = self.metas.borrow();
+            metas.get(id as usize).and_then(|o| o.as_ref()).and_then(|e| e.assigned.clone())
+        }?;
+        let inst = self.instantiate_meta_sol(&sol, spine)?;
+        match inst {
+            Value::Meta { id: next_id, span, spine: next_spine } => {
+                Some(
+                    self.resolve_meta_in(next_id, &next_spine, depth + 1)
+                        .unwrap_or(Value::Meta { id: next_id, span, spine: next_spine }),
+                )
+            }
+            other => Some(other),
+        }
+    }
+
+    fn instantiate_meta_sol(&self, sol: &MetaSolution, spine: &[Value]) -> Option<Value> {
+        if sol.params.len() == spine.len() {
+            let mut map = HashMap::new();
+            for (&p, v) in sol.params.iter().zip(spine.iter()) {
+                map.insert(p, v.clone());
+            }
+            return Some(subst_vars_value(&sol.body, &map));
+        }
+        let mut ls = Vec::new();
+        free_levels_value(&sol.body, &mut ls);
+        if ls.is_empty() {
+            return Some(sol.body.clone());
+        }
+        let mut map = HashMap::new();
+        for l in ls {
+            let pos = sol.params.iter().position(|&p| p == l)?;
+            let v = spine.get(pos)?;
+            map.insert(l, v.clone());
+        }
+        Some(subst_vars_value(&sol.body, &map))
+    }
+
+    fn eval(&self, term: &Core, env: &Env) -> Result<Value, EvalError> {
+        eval_m(term, env, &self.gvals, &|id, sp| self.resolve_meta(id, sp))
+    }
+
+    fn whnf(&self, v: &Value, fuel: &mut u32) -> Result<Value, EvalError> {
+        whnf_m(v, &self.gvals, &|id, sp| self.resolve_meta(id, sp), fuel)
+    }
+
+    fn quote(&self, level: usize, v: &Value, fuel: &mut u32) -> Result<Core, EvalError> {
+        quote_m(level, v, &self.gvals, &|id, sp| self.resolve_meta(id, sp), fuel, 0)
+    }
+
+    fn conv(
+        &self,
+        level: usize,
+        a: &Value,
+        b: &Value,
+        var_types: &mut Vec<Option<Value>>,
+        fuel: &mut u32,
+        ucs: &mut Vec<Constraint>,
+        allow_pmct: bool,
+    ) -> Result<bool, EvalError> {
+        conv_m(
+            level,
+            a,
+            b,
+            var_types,
+            &self.gvals,
+            &|id, sp| self.resolve_meta(id, sp),
+            fuel,
+            0,
+            ucs,
+            allow_pmct,
+        )
+    }
+
+    fn apply_closure(&self, c: &Closure, arg: Value) -> Result<Value, EvalError> {
+        c.apply_m(arg, &self.gvals, &|id, sp| self.resolve_meta(id, sp))
     }
 
     pub fn report(&self) -> String {
@@ -845,7 +940,7 @@ impl Checker {
                 // fail the def loudly, never record a fabricated value.
                 let ty_v = match &ty_core {
                     Core::Hole { .. } => ty_val.clone(),
-                    _ => match eval(&ty_core, &empty2, &self.gvals) {
+                    _ => match self.eval(&ty_core, &empty2) {
                         Ok(v) => v,
                         Err(e) => {
                             self.urollback(ckpt);
@@ -854,7 +949,7 @@ impl Checker {
                         }
                     },
                 };
-                let val_v = match eval(&val_core, &empty2, &self.gvals) {
+                let val_v = match self.eval(&val_core, &empty2) {
                     Ok(v) => v,
                     Err(e) => {
                         self.urollback(ckpt);
@@ -1019,7 +1114,7 @@ impl Checker {
             }
         };
         let mut fuel_body = FUEL_LIMIT;
-        match whnf(&body_ty, &self.gvals, &mut fuel_body) {
+        match self.whnf(&body_ty, &mut fuel_body) {
             Ok(Value::Sort(_)) => {}
             Ok(other) => {
                 self.urollback(ckpt);
@@ -1043,7 +1138,7 @@ impl Checker {
         // Quote the inferred type back under the telescope (same de Bruijn
         // convention as the scoped body: level `l` is `Bound(N - 1 - l)`).
         let mut fuel_q = FUEL_LIMIT;
-        let body_ty_c = match crate::core::quote(ctx.len(), &body_ty, &self.gvals, &mut fuel_q, 0) {
+        let body_ty_c = match self.quote(ctx.len(), &body_ty, &mut fuel_q) {
             Ok(c) => c,
             Err(e) => {
                 self.urollback(ckpt);
@@ -1067,7 +1162,7 @@ impl Checker {
             lam_core = Core::Lam { name: display_name(&internal), body: Box::new(lam_core) };
         }
         let empty: Env = Vec::new();
-        let ty_v = match eval(&ty_core, &empty, &self.gvals) {
+        let ty_v = match self.eval(&ty_core, &empty) {
             Ok(v) => v,
             Err(e) => {
                 self.urollback(ckpt);
@@ -1136,7 +1231,7 @@ impl Checker {
         // use); its level variables ride the same scheme (collected from the
         // type above — the value mentions no new ones by construction, since
         // it is the type's own body re-scoped).
-        let lam_v = match eval(&lam_core, &empty, &self.gvals) {
+        let lam_v = match self.eval(&lam_core, &empty) {
             Ok(v) => v,
             Err(e) => {
                 self.urollback(ckpt);
@@ -1198,15 +1293,15 @@ impl Checker {
         match ty {
             Core::Let { ann, val, body, .. } => {
                 let ann_v: Value = match ann {
-                    Some(a) => {
+                    Some(a) if !matches!(a.as_ref(), Core::Hole { .. }) => {
                         let av = self.check_ty(a, ctx)?;
                         self.is_type_value(&av, ctx)?;
                         self.check(val, &av, ctx)?;
                         av
                     }
-                    None => self.infer(val, ctx)?,
+                    _ => self.infer(val, ctx)?,
                 };
-                let val_v = eval(val, &ctx.values, &self.gvals)?;
+                let val_v = self.eval(val, &ctx.values)?;
                 let mut ctx2 = ctx.clone();
                 ctx2.push(ann_v, val_v);
                 self.check_ty(body, &ctx2)
@@ -1223,28 +1318,37 @@ impl Checker {
                 let fresh_ix = ctx2.len();
                 ctx2.push(dom_v, Value::Var(fresh_ix));
                 self.check_ty(cod, &ctx2)?;
-                eval(ty, &ctx.values, &self.gvals).map_err(CheckError::from)
+                self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
-            Core::Either(a, b) | Core::Quotient(a, b) => {
+            Core::Either(a, b) => {
                 self.check_ty(a, ctx)?;
                 self.check_ty(b, ctx)?;
-                eval(ty, &ctx.values, &self.gvals).map_err(CheckError::from)
+                self.eval(ty, &ctx.values).map_err(CheckError::from)
+            }
+            Core::Quotient(a, r) => {
+                // `a` is a type, whereas `r` is a term of type `a -> a -> Type _`.
+                // Check `r` directly on syntax BEFORE `eval`/`quote` can strip
+                // inner `Ann` or `Let` annotations.
+                let a_v = self.check_ty(a, ctx)?;
+                self.is_type_value(&a_v, ctx)?;
+                self.check_quot_rel(&a_v, r, ctx)?;
+                self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
             Core::Fst(_) | Core::Snd(_) => {
                 self.infer(ty, ctx)?;
-                eval(ty, &ctx.values, &self.gvals).map_err(CheckError::from)
+                self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
             Core::App(_, _) => {
                 self.infer(ty, ctx)?;
-                eval(ty, &ctx.values, &self.gvals).map_err(CheckError::from)
+                self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
-            _ => eval(ty, &ctx.values, &self.gvals).map_err(CheckError::from),
+            _ => self.eval(ty, &ctx.values).map_err(CheckError::from),
         }
     }
 
     fn infer_sort_value(&self, v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let w = whnf(v, &self.gvals, &mut fuel)?;
+        let w = self.whnf(v, &mut fuel)?;
         match w {
             // Axioms: `* : Type0`; `Type(n) : Type(n+1)`; `Type(?a)` gets a
             // fresh successor with `?a < ?m` (no symbolic successors).
@@ -1262,59 +1366,42 @@ impl Checker {
             // `Unit : *` (one-element type, small).
             Value::Unit => Ok(Sort::Star),
             Value::Pi { dom, cod, .. } => {
-                // Formation: the domain's sort and the codomain's sort feed
-                // `pi_sort` (impredicative into `*`, predicative `max`
-                // otherwise — see the rule above).
                 let sdom = self.infer_sort_value(&dom, ctx)?;
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
                 let fresh_val = Value::Var(fresh_ix);
                 ctx2.push((*dom).clone(), fresh_val.clone());
-                let cod_v = cod.apply(fresh_val, &self.gvals)?;
+                let cod_v = self.apply_closure(&cod, fresh_val)?;
                 let scod = self.infer_sort_value(&cod_v, &ctx2)?;
                 Ok(self.pi_sort(&sdom, &scod))
             }
             Value::Sigma { dom, cod, .. } => {
-                // PREDICATIVE formation (the cautious choice — see the header
-                // notes): Sigma lives at the LARGER of its parts (fresh
-                // variable with bounds when variables are involved).
                 let i = self.infer_sort_value(&dom, ctx)?;
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
                 let fresh_val = Value::Var(fresh_ix);
                 ctx2.push((*dom).clone(), fresh_val.clone());
-                let cod_v = cod.apply(fresh_val, &self.gvals)?;
+                let cod_v = self.apply_closure(&cod, fresh_val)?;
                 let j = self.infer_sort_value(&cod_v, &ctx2)?;
                 Ok(self.predicative_max(&i, &j))
             }
             Value::Either(a, b) => {
-                // Predicative, like Sigma: the larger side wins. (An
-                // impredicative sum with case analysis projecting the content
-                // out is the same paradox lever as impredicative Sigma.)
                 let i = self.infer_sort_value(&a, ctx)?;
                 let j = self.infer_sort_value(&b, ctx)?;
                 Ok(self.predicative_max(&i, &j))
             }
             Value::Quotient(a, r) => {
-                // Predicative, like sums: the quotient lives at the max of
-                // its carrier's level and its relation's codomain level
-                // (`quotient_cod_sort` validates the `A -> A -> Type _`
-                // shape along the way — uniform for lambdas and neutrals).
                 let i = self.infer_sort_value(&a, ctx)?;
                 let j = self.quotient_cod_sort(&r, &a, ctx)?;
                 Ok(self.predicative_max(&i, &j))
             }
             Value::Var(_) | Value::Global(_, _) | Value::App(_, _)
             | Value::Meta { .. } => {
-                // Neutral type: quote back to core and infer; its type must
-                // be a sort (lets in types work: `eval` unfolded them above).
-                // (A `Meta` quotes to its hole, whose elaboration resolves
-                // the same id.)
                 let mut fuel2 = FUEL_LIMIT;
-                let c = crate::core::quote(ctx.len(), &w, &self.gvals, &mut fuel2, 0)?;
+                let c = self.quote(ctx.len(), &w, &mut fuel2)?;
                 let tty = self.infer(&c, ctx)?;
                 let mut fuel3 = FUEL_LIMIT;
-                match whnf(&tty, &self.gvals, &mut fuel3)? {
+                match self.whnf(&tty, &mut fuel3)? {
                     Value::Sort(s) => Ok(s),
                     other => Err(CheckError::new(format!(
                         "expected a type (in `*` or a `Type` level), got {} : {}",
@@ -1327,10 +1414,6 @@ impl Checker {
                 "term {} is a function, not a type",
                 pretty_value(v, ctx.len(), &self.gvals, &self.gnames),
             ))),
-            // Introductions and projections are terms, never types (`inl`/`inr`/
-            // `()`/`quot_mk`/`(a, b)`/`fst`/`snd` values can only appear in
-            // type positions via unfolding, which `whnf` handles before this
-            // match — reaching here means stuck; use `and` for product types).
             Value::Inl(_) | Value::Inr(_) | Value::Pt | Value::QuotMk(_)
             | Value::Pair(_, _) | Value::Fst(_) | Value::Snd(_) => Err(CheckError::new(format!(
                 "term {} is a value, not a type",
@@ -1340,12 +1423,8 @@ impl Checker {
     }
 
     fn is_type_value(&self, v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
-        // Annotation positions accept types-in-sorts AND sorts themselves:
-        // any sort literal annotates the types in it (this grants no type to
-        // the sort — values checked against it still go through `infer_sort`,
-        // which axioms each sort upward).
         let mut fuel = FUEL_LIMIT;
-        if let Ok(Value::Sort(s)) = whnf(v, &self.gvals, &mut fuel) {
+        if let Ok(Value::Sort(s)) = self.whnf(v, &mut fuel) {
             return Ok(s);
         }
         self.infer_sort_value(v, ctx)
@@ -1450,52 +1529,54 @@ impl Checker {
         }
     }
 
-    /// Validate a quotient relation and return its codomain level: `R` must
-    /// check against `A -> A -> Type _` (lambdas via introduction, neutrals
-    /// via inference+conversion), and the level is the sort of `R x y` for
-    /// fresh `x y : A`. No index shifting anywhere: the nested Pi is built
-    /// from values (level-stable) with the inner domain quoted one level
-    /// longer (quoting the same value longer shifts indices correctly).
-    fn quotient_cod_sort(&self, r_v: &Value, a_v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
-        // Shape: `R : A -> A -> (some type)`.
-        let mut ctx2 = ctx.clone();
-        let x1 = Value::Var(ctx2.len());
-        ctx2.push(a_v.clone(), x1);
-        let mut fq = FUEL_LIMIT;
-        let a_c = crate::core::quote(ctx2.len(), a_v, &self.gvals, &mut fq, 0)?;
-        let rel_ty = Value::Pi {
+    fn quot_rel_type(&self, a_v: &Value) -> Value {
+        Value::Pi {
             name: "_".to_string(),
             dom: Box::new(a_v.clone()),
             cod: Closure::new(
-                ctx.values.clone(),
+                vec![a_v.clone()],
                 Core::Pi {
                     name: "_".to_string(),
-                    dom: Box::new(a_c),
+                    dom: Box::new(Core::Bound(1)),
                     cod: Box::new(fresh_sort()),
                 },
             ),
-        };
-        let mut fq2 = FUEL_LIMIT;
-        // Scoped for the EXTENDED context (quoting the same value longer
-        // shifts indices correctly — off-by-push trap), and checked there.
-        let r_c = crate::core::quote(ctx2.len(), r_v, &self.gvals, &mut fq2, 0)?;
-        self.check(&r_c, &rel_ty, &ctx2).map_err(|e| {
+        }
+    }
+
+    /// Syntactic check of a quotient relation `R` against `A -> A -> Type _`
+    /// before evaluation/quoting can strip `Ann`/`Let`.
+    fn check_quot_rel(&self, a_v: &Value, r_core: &Core, ctx: &Ctx) -> Result<(), CheckError> {
+        let rel_ty = self.quot_rel_type(a_v);
+        self.check(r_core, &rel_ty, ctx).map_err(|e| {
+            CheckError::new(format!(
+                "quotient relation must be a binary family on the carrier (R : A -> A -> Type _): {e}"
+            ))
+        })
+    }
+
+    /// Validate a quotient relation and return its codomain level: `R` must
+    /// check against `A -> A -> Type _` (lambdas via introduction, neutrals
+    /// via inference+conversion), and the level is the sort of `R x y` for
+    /// fresh `x y : A`.
+    fn quotient_cod_sort(&self, r_v: &Value, a_v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
+        let rel_ty = self.quot_rel_type(a_v);
+        let mut fq = FUEL_LIMIT;
+        let r_c = self.quote(ctx.len(), r_v, &mut fq)?;
+        self.check(&r_c, &rel_ty, ctx).map_err(|e| {
             CheckError::new(format!(
                 "quotient relation must be a binary family on the carrier (R : A -> A -> Type _): {e}"
             ))
         })?;
-        // Level: sort of `R x y` (beta-reduces now for lambdas, stuck neutral
-        // otherwise — either way a type, whose sort is the relation's level).
-        let rapp1 = Core::app(r_c, Core::Bound(0));
-        let rx1 = eval(&rapp1, &ctx2.values, &self.gvals)?;
-        let mut ctx3 = ctx2.clone();
-        let x2 = Value::Var(ctx3.len());
-        ctx3.push(a_v.clone(), x2);
-        let mut fq3 = FUEL_LIMIT;
-        let rx1c = crate::core::quote(ctx3.len(), &rx1, &self.gvals, &mut fq3, 0)?;
-        let rapp2 = Core::app(rx1c, Core::Bound(0));
-        let rxy = eval(&rapp2, &ctx3.values, &self.gvals)?;
-        self.infer_sort_value(&rxy, &ctx3)
+        // Level: sort of `R x y` for fresh `x1, x2 : A`.
+        let mut ctx2 = ctx.clone();
+        let x1 = Value::Var(ctx2.len());
+        ctx2.push(a_v.clone(), x1.clone());
+        let x2 = Value::Var(ctx2.len());
+        ctx2.push(a_v.clone(), x2.clone());
+        let app = Core::app(Core::app(Core::Bound(2), Core::Bound(1)), Core::Bound(0));
+        let rxy = self.eval(&app, &vec![r_v.clone(), x1, x2])?;
+        self.infer_sort_value(&rxy, &ctx2)
     }
 
     // -- inference ----------------------------------------------------------
@@ -1506,7 +1587,9 @@ impl Checker {
                 if *ix >= ctx.len() {
                     return Err(CheckError::new(format!("stuck de Bruijn index {ix}")));
                 }
-                Ok(ctx.types[ctx.len() - 1 - ix].clone())
+                ctx.types[ctx.len() - 1 - ix]
+                    .clone()
+                    .ok_or_else(|| CheckError::new(format!("untyped variable at de Bruijn index {ix}")))
             }
             Core::Global(g, inst) => {
                 if self.failed.get(*g).copied().unwrap_or(true) {
@@ -1642,17 +1725,17 @@ impl Checker {
                     return Ok(ty);
                 }
                 let mut fuel = FUEL_LIMIT;
-                let w = whnf(&fty, &self.gvals, &mut fuel)?;
+                let w = self.whnf(&fty, &mut fuel)?;
                 match w {
                     Value::Pi { dom, cod, .. } => {
                         let checker = self;
                         checker.check(a, &dom, ctx)?;
-                        let av = eval(a, &ctx.values, &self.gvals)?;
-                        let cod_v = cod.apply(av, &self.gvals)?;
+                        let av = self.eval(a, &ctx.values)?;
+                        let cod_v = self.apply_closure(&cod, av)?;
                         // WHNF immediately so dependent codomains like
                         // `motive x` beta-reduce before use.
                         let mut fuel2 = FUEL_LIMIT;
-                        Ok(whnf(&cod_v, &self.gvals, &mut fuel2)?)
+                        Ok(self.whnf(&cod_v, &mut fuel2)?)
                     }
                     other => Err(CheckError::new(format!(
                         "head {} has non-function type {} (in application {})",
@@ -1665,23 +1748,18 @@ impl Checker {
             Core::Let { name: _, ann, val, body } => {
                 let mut ctx2 = ctx.clone();
                 // `let x : A = v in b`: check `A`, check `v` against it.
-                // `let x = v in b`: infer `v`'s type and use it.
-        let ann_v: Value = match ann {
-            Some(a) => {
-                let av = self.check_ty(a, ctx)?;
-                self.is_type_value(&av, ctx)?;
-                self.check(val, &av, ctx)?;
-                av
-            }
-            None => self.infer(val, ctx)?,
-        };
-                let val_v = eval(val, &ctx.values, &self.gvals)?;
+                // `let x = v in b` / `let x : _ = v in b`: infer `v`'s type.
+                let ann_v: Value = match ann {
+                    Some(a) if !matches!(a.as_ref(), Core::Hole { .. }) => {
+                        let av = self.check_ty(a, ctx)?;
+                        self.is_type_value(&av, ctx)?;
+                        self.check(val, &av, ctx)?;
+                        av
+                    }
+                    _ => self.infer(val, ctx)?,
+                };
+                let val_v = self.eval(val, &ctx.values)?;
                 ctx2.push(ann_v, val_v);
-                // Body is checked under one more binder; infer it with
-                // shifted core? `body` is already under the binder (indices).
-                // Evaluate types with ctx2 values. For inference we need a
-                // `&Core` that sees the extended context: `body` does (its
-                // free `Bound(0)` is our new var). So infer directly.
                 self.infer_under(body, &ctx2)
             }
             Core::Ann(e, t) => {
@@ -1732,7 +1810,7 @@ impl Checker {
         }
         let pty = self.infer(p, ctx)?;
         let mut fuel = FUEL_LIMIT;
-        match whnf(&pty, &self.gvals, &mut fuel)? {
+        match self.whnf(&pty, &mut fuel)? {
             Value::Sigma { dom, .. } => Ok((*dom).clone()),
             other => Err(CheckError::new(format!(
                 "fst expects a pair value; {} has type {}",
@@ -1752,14 +1830,13 @@ impl Checker {
         }
         let pty = self.infer(p, ctx)?;
         let mut fuel = FUEL_LIMIT;
-        match whnf(&pty, &self.gvals, &mut fuel)? {
+        match self.whnf(&pty, &mut fuel)? {
             Value::Sigma { cod, .. } => {
-                let fst_v = eval(
+                let fst_v = self.eval(
                     &Core::Fst(Box::new(p.clone())),
                     &ctx.values,
-                    &self.gvals,
                 )?;
-                cod.apply(fst_v, &self.gvals).map_err(CheckError::from)
+                self.apply_closure(&cod, fst_v).map_err(CheckError::from)
             }
             other => Err(CheckError::new(format!(
                 "snd expects a pair value; {} has type {}",
@@ -1776,15 +1853,15 @@ impl Checker {
     /// `A` was already validated by the inner application; `B` is checked
     /// here against `(A -> Type(?b))` so its actual codomain bounds `?b`.
     fn infer_w_app(&self, f: &Core, b_core: &Core, ctx: &Ctx) -> Result<Option<Value>, CheckError> {
-        let fv = eval(f, &ctx.values, &self.gvals)?;
+        let fv = self.eval(f, &ctx.values)?;
         let mut fuel = FUEL_LIMIT;
-        let hw = whnf(&fv, &self.gvals, &mut fuel)?;
+        let hw = self.whnf(&fv, &mut fuel)?;
         // Exactly one collected argument (`A`); head must be bare `W`
         // (possibly global-aliased — unfolded above).
         let a_val = match hw {
             Value::App(head, a) => {
                 let mut hf = FUEL_LIMIT;
-                match whnf(&head, &self.gvals, &mut hf)? {
+                match self.whnf(&head, &mut hf)? {
                     Value::W => *a,
                     _ => return Ok(None),
                 }
@@ -1801,13 +1878,13 @@ impl Checker {
         self.check(b_core, &pi_b, ctx)?;
         // `B`'s actual codomain level at a fresh point (closure-apply for
         // lambdas, stuck application otherwise — both sort-fine).
-        let b_val = eval(b_core, &ctx.values, &self.gvals)?;
+        let b_val = self.eval(b_core, &ctx.values)?;
         let mut ctx2 = ctx.clone();
         let fresh_ix = ctx2.len();
         let fresh = Value::Var(fresh_ix);
         ctx2.push(a_val, fresh.clone());
         let b_app = match b_val {
-            Value::Lam { body, .. } => body.apply(fresh, &self.gvals)?,
+            Value::Lam { body, .. } => self.apply_closure(&body, fresh)?,
             neutral => Value::App(Box::new(neutral), Box::new(fresh)),
         };
         let sort_b = self.infer_sort_value(&b_app, &ctx2)?;
@@ -1861,7 +1938,7 @@ impl Checker {
     /// first contact. Re-encounters shrink `origin_len` (sound solution
     /// scope) and unify differing recorded types (one unknown, one type).
     fn ensure_meta(&self, id: u32, span: Span, ty: Option<Value>, origin_len: usize, ctx: &Ctx) -> Result<(), CheckError> {
-        let mut newly_typed: Option<(Value, Value)> = None;
+        let mut newly_typed: Option<(Value, MetaSolution)> = None;
         {
             let mut metas = self.metas.borrow_mut();
             while metas.len() <= id as usize {
@@ -1895,9 +1972,14 @@ impl Checker {
             if occurs_meta(id, &new) {
                 return Err(CheckError::new("hole `_` used at inconsistent types".to_string()));
             }
-            let z = self.zonk_value(&solved)?;
+            let ctx_spine: Vec<Value> = (0..ctx.len()).map(Value::Var).collect();
+            let inst = self
+                .instantiate_meta_sol(&solved, &ctx_spine)
+                .ok_or_else(|| CheckError::new("hole solution cannot be re-checked in current context".to_string()))?;
+            let z = self.zonk_value(&inst)?;
             let mut fuel_q = FUEL_LIMIT;
-            let core = crate::core::quote(ctx.len(), &z, &self.gvals, &mut fuel_q, 0)
+            let core = self
+                .quote(ctx.len(), &z, &mut fuel_q)
                 .map_err(|e| CheckError::new(format!("hole solution cannot be re-checked: {e}")))?;
             return self
                 .check(&core, &new, ctx)
@@ -1932,21 +2014,25 @@ impl Checker {
         }
     }
 
-    /// One unification step between elaborated values. Both sides are zonked
-    /// (assignments followed) and weak-head normalized first. Flex-rigid
-    /// pairs over a Miller-pattern spine assign; flex-flex pairs and
-    /// non-pattern flex-rigid pairs postpone (revisited after progress and
-    /// drained at def end); rigid pairs whose heads match decompose
-    /// structurally, mirroring `conv` but recursing into `unify_inner` so
-    /// nested unknowns still solve. Rigid head mismatch is a real mismatch
-    /// (no assignment can change rigid heads). Sorts and atoms delegate to
-    /// `conv`, which never sees a meta here (pre-scanned below).
+    /// Normalize and zonk a value until it is no longer an assigned `Meta` at head.
+    fn zonk_whnf(&self, v: &Value, fuel: &mut u32) -> Result<Value, CheckError> {
+        let mut cur = self.zonk_value(v)?;
+        loop {
+            cur = self.whnf(&cur, fuel)?;
+            let z = self.zonk_value(&cur)?;
+            if matches!(&z, Value::Meta { id, .. } if self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()).is_some_and(|e| e.assigned.is_some())) {
+                cur = z;
+                continue;
+            }
+            return self.whnf(&z, fuel).map_err(CheckError::from);
+        }
+    }
+
+    /// One unification step between elaborated values.
     fn unify_inner(&self, a: &Value, b: &Value, ctx: &Ctx, level: usize) -> Result<UOut, CheckError> {
-        let za = self.zonk_value(a)?;
-        let zb = self.zonk_value(b)?;
         let mut fuel = FUEL_LIMIT;
-        let wa = whnf(&za, &self.gvals, &mut fuel)?;
-        let wb = whnf(&zb, &self.gvals, &mut fuel)?;
+        let wa = self.zonk_whnf(a, &mut fuel)?;
+        let wb = self.zonk_whnf(b, &mut fuel)?;
         // Flex cases (at least one side a stuck unknown after zonk+whnf).
         match (&wa, &wb) {
             (Value::Meta { id, span, spine }, other) if !matches!(other, Value::Meta { .. }) => {
@@ -1955,164 +2041,159 @@ impl Checker {
             (other, Value::Meta { id, span, spine }) if !matches!(other, Value::Meta { .. }) => {
                 return self.solve_meta(*id, *span, spine, other, ctx);
             }
-            (Value::Meta { id: i1, .. }, Value::Meta { id: i2, .. }) => {
-                // Same unknown on both sides: equal regardless of spine
-                // (one assignment, valid in every occurrence context by the
-                // level bound — see `assign_meta`). Distinct unknowns never
-                // alias: postpone (each solves independently or errors).
+            (Value::Meta { id: i1, spine: s1, .. }, Value::Meta { id: i2, spine: s2, .. }) => {
+                // Same unknown: equal only if every occurrence position below
+                // `origin_len` agrees across both spines; otherwise postpone
+                // until solved (constant solutions may still succeed).
                 if i1 == i2 {
-                    return Ok(UOut::Eq);
+                    let origin = self.meta_origin(*i1);
+                    let prefix = origin.min(s1.len());
+                    if s1.len() == s2.len() && origin <= s1.len() {
+                        let ucons_snapshot = self.ucons.borrow().len();
+                        let mut all_eq = true;
+                        for (x, y) in s1[..prefix].iter().zip(s2[..prefix].iter()) {
+                            if contains_meta(x) || contains_meta(y) {
+                                all_eq = false;
+                                break;
+                            }
+                            let mut fuel_s = FUEL_LIMIT;
+                            let mut ucs = self.ucons.borrow_mut();
+                            let mut var_types = ctx.conv_types(level);
+                            if !self.conv(level, x, y, &mut var_types, &mut fuel_s, &mut ucs, true)? {
+                                all_eq = false;
+                                break;
+                            }
+                        }
+                        if all_eq {
+                            return Ok(UOut::Eq);
+                        }
+                        self.ucons.borrow_mut().truncate(ucons_snapshot);
+                    }
                 }
-                self.postpone(za, zb);
+                self.postpone(ctx, wa, wb);
                 return Ok(UOut::Defer);
             }
             _ => {}
         }
-        // Rigid pairs: bail to postponement if unknowns hide inside (their
-        // assignment may decide the outcome later); otherwise `conv` decides.
+        // Rigid pairs: bail to postponement if unknowns hide inside; otherwise `conv` decides.
         if contains_meta(&wa) || contains_meta(&wb) {
             return self.unify_rigid(&wa, &wb, ctx, level);
         }
         let mut fuel2 = FUEL_LIMIT;
         let mut ucs = self.ucons.borrow_mut();
         let mut var_types = ctx.conv_types(level);
-        match conv(level, &wa, &wb, &mut var_types, &self.gvals, &mut fuel2, 0, &mut ucs, true) {
+        match self.conv(level, &wa, &wb, &mut var_types, &mut fuel2, &mut ucs, true) {
             Ok(true) => Ok(UOut::Eq),
             Ok(false) => Ok(UOut::Mismatch),
             Err(e) => Err(CheckError::from(e)),
         }
     }
 
-    /// Rigid-vs-rigid unification with unknowns nested inside: decompose the
-    /// common constructors (recursing into `unify_inner`, so nested unknowns
-    /// still solve) and postpone anything subtle (eta, match, mixed heads
-    /// that `conv` already rejects... — no: mismatched rigid heads are a
-    /// real mismatch, since no assignment changes rigid heads).
+    /// Rigid-vs-rigid unification with unknowns nested inside.
     fn unify_rigid(&self, a: &Value, b: &Value, ctx: &Ctx, level: usize) -> Result<UOut, CheckError> {
         match (a, b) {
             (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
-                let dom = self.seq_unify(&[
-                    (d1.as_ref(), d2.as_ref()),
-                ], ctx, level)?;
+                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), ctx, level)?;
                 if dom == UOut::Mismatch {
                     return Ok(UOut::Mismatch);
                 }
+                let mut ctx2 = ctx.clone();
+                while ctx2.len() < level {
+                    let lv = ctx2.len();
+                    ctx2.push_untyped(Value::Var(lv));
+                }
                 let fresh = Value::Var(level);
-                let v1 = c1.apply(fresh.clone(), &self.gvals)?;
-                let v2 = c2.apply(fresh, &self.gvals)?;
-                let cod = self.seq_unify(&[(&v1, &v2)], ctx, level + 1)?;
+                ctx2.push((**d1).clone(), fresh.clone());
+                let v1 = self.apply_closure(c1, fresh.clone())?;
+                let v2 = self.apply_closure(c2, fresh)?;
+                let cod = self.unify_inner(&v1, &v2, &ctx2, level + 1)?;
                 Ok(combine_unify(dom, cod))
             }
             (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
-                let dom = self.seq_unify(&[
-                    (d1.as_ref(), d2.as_ref()),
-                ], ctx, level)?;
+                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), ctx, level)?;
                 if dom == UOut::Mismatch {
                     return Ok(UOut::Mismatch);
                 }
+                let mut ctx2 = ctx.clone();
+                while ctx2.len() < level {
+                    let lv = ctx2.len();
+                    ctx2.push_untyped(Value::Var(lv));
+                }
                 let fresh = Value::Var(level);
-                let v1 = c1.apply(fresh.clone(), &self.gvals)?;
-                let v2 = c2.apply(fresh, &self.gvals)?;
-                let cod = self.seq_unify(&[(&v1, &v2)], ctx, level + 1)?;
+                ctx2.push((**d1).clone(), fresh.clone());
+                let v1 = self.apply_closure(c1, fresh.clone())?;
+                let v2 = self.apply_closure(c2, fresh)?;
+                let cod = self.unify_inner(&v1, &v2, &ctx2, level + 1)?;
                 Ok(combine_unify(dom, cod))
             }
             (Value::App(f1, a1), Value::App(f2, a2))
             | (Value::Pair(f1, a1), Value::Pair(f2, a2))
             | (Value::Either(f1, a1), Value::Either(f2, a2))
             | (Value::Quotient(f1, a1), Value::Quotient(f2, a2)) => {
-                self.seq_unify(&[(f1.as_ref(), f2.as_ref()), (a1.as_ref(), a2.as_ref())], ctx, level)
+                // Only unify the second component once the first succeeds (`Eq`);
+                // if the first defers, the two sides are not yet known to share
+                // a domain/type, so postpone the whole pair.
+                match self.unify_inner(f1.as_ref(), f2.as_ref(), ctx, level)? {
+                    UOut::Mismatch => Ok(UOut::Mismatch),
+                    UOut::Defer => {
+                        self.postpone(ctx, a.clone(), b.clone());
+                        Ok(UOut::Defer)
+                    }
+                    UOut::Eq => self.unify_inner(a1.as_ref(), a2.as_ref(), ctx, level),
+                }
             }
             (Value::Inl(a1), Value::Inl(a2))
             | (Value::Inr(a1), Value::Inr(a2))
             | (Value::Fst(a1), Value::Fst(a2))
             | (Value::Snd(a1), Value::Snd(a2))
             | (Value::QuotMk(a1), Value::QuotMk(a2)) => {
-                self.seq_unify(&[(a1.as_ref(), a2.as_ref())], ctx, level)
+                self.unify_inner(a1.as_ref(), a2.as_ref(), ctx, level)
             }
-            // Sorts, variables, globals: meta-free here by construction
-            // (the pre-scan routed anything meta-bearing above), so `conv`
-            // decides directly — same constraints as always.
             (Value::Sort(_), Value::Sort(_))
             | (Value::Var(_), Value::Var(_))
             | (Value::Global(_, _), Value::Global(_, _)) => {
                 let mut fuel = FUEL_LIMIT;
                 let mut ucs = self.ucons.borrow_mut();
                 let mut var_types = ctx.conv_types(level);
-                match conv(level, a, b, &mut var_types, &self.gvals, &mut fuel, 0, &mut ucs, true) {
+                match self.conv(level, a, b, &mut var_types, &mut fuel, &mut ucs, true) {
                     Ok(true) => Ok(UOut::Eq),
                     Ok(false) => Ok(UOut::Mismatch),
                     Err(e) => Err(CheckError::from(e)),
                 }
             }
-            // Unit eta, mirroring `conv` exactly (same approximation class:
-            // `()` converts with neutrals, which may be Unit-typed — metas
-            // among them; anything already decided stays decided).
-            (Value::Pt, other) | (other, Value::Pt) => match other {
-                Value::Var(_)
-                | Value::Global(_, _)
-                | Value::App(_, _)
-                | Value::Fst(_)
-                | Value::Snd(_)
-                | Value::Meta { .. } => Ok(UOut::Eq),
-                _ => {
-                    self.postpone(a.clone(), b.clone());
-                    Ok(UOut::Defer)
+            // `Pt` vs a neutral that may still contain metas: postpone rather
+            // than silently accepting `() == ?F x` without constraining `?F`.
+            (Value::Pt, other) | (other, Value::Pt) => {
+                if !contains_meta(other)
+                    && matches!(
+                        other,
+                        Value::Var(_)
+                            | Value::Global(_, _)
+                            | Value::App(_, _)
+                            | Value::Fst(_)
+                            | Value::Snd(_)
+                    )
+                {
+                    return Ok(UOut::Eq);
                 }
-            },
-            // Anything else (eta shapes, matches, mixed rigid heads): postpone.
-            // A later assignment can still decide these — even head mismatch,
-            // since assigning a head-position meta redexes (e.g. `?m x` with
-            // `?m := \_. *`). If nothing ever assigns, the unsolved-hole
-            // sweep fails the def.
+                self.postpone(ctx, a.clone(), b.clone());
+                Ok(UOut::Defer)
+            }
             _ => {
-                self.postpone(a.clone(), b.clone());
+                self.postpone(ctx, a.clone(), b.clone());
                 Ok(UOut::Defer)
             }
         }
     }
 
-    /// Unify a sequence of pairs left to right: `Mismatch` or fuel errors
-    /// abort immediately; `Defer` is sticky (the whole sequence defers —
-    /// later pairs still run, so one pass makes maximal progress).
-    fn seq_unify(&self, pairs: &[(&Value, &Value)], ctx: &Ctx, level: usize) -> Result<UOut, CheckError> {
-        let mut out = UOut::Eq;
-        for (x, y) in pairs {
-            match self.unify_inner(x, y, ctx, level)? {
-                UOut::Mismatch => return Ok(UOut::Mismatch),
-                UOut::Defer => out = UOut::Defer,
-                UOut::Eq => {}
-            }
-        }
-        Ok(out)
+    /// Record a deferred equation alongside its checking context.
+    fn postpone(&self, ctx: &Ctx, a: Value, b: Value) {
+        self.postponed.borrow_mut().push((ctx.clone(), a, b));
     }
 
-    /// Record a deferred equation for the drain (duplicates tolerated: the
-    /// drain stops on no-progress, so reposts only cost fuel, bounded below).
-    fn postpone(&self, a: Value, b: Value) {
-        self.postponed.borrow_mut().push((a, b));
-    }
-
-    /// Attempt `?id[spine] := rhs` (Miller pattern fragment). Assigns on
-    /// success (`Eq`); anything shape-uncertain postpones (`Defer`); only
-    /// permanent failures (occurs violation, out-of-scope levels, solution
-    /// ill-typed against the hole's recorded type) mismatch.
-    /// The spine must be distinct bound variables; the right-hand side must
-    /// be free of `?id` (occurs-checked through assigned metas) and mention
-    /// only levels below the meta's origin (contexts grow append-only, so
-    /// those levels mean the same in every occurrence — the assignment is
-    /// valid wherever the hole occurs). Finally the solution must CHECK
-    /// against the recorded type: assigning without that proves false
-    /// universe judgments (`g _ *` with `?m : Type0` assigned `Type0`,
-    /// i.e. `Type0 : Type0`).
+    /// Attempt `?id[spine] := rhs` (Miller pattern fragment).
     fn solve_meta(&self, id: u32, span: Span, spine: &[Value], rhs: &Value, ctx: &Ctx) -> Result<UOut, CheckError> {
-        // Lazily register unknowns first met inside unification (e.g. a hole
-        // evaluated into an annotation before elaboration contacted its
-        // core): no known type yet, origin is the current context.
         self.ensure_meta(id, span, None, ctx.len(), ctx)?;
-        // The spine must be distinct bound variables (pattern fragment);
-        // anything else (projections, applications, duplicate or closed
-        // entries) postpones — a later assignment inside the spine may still
-        // turn it into a pattern.
         let mut seen = Vec::new();
         for e in spine {
             match e {
@@ -2123,32 +2204,26 @@ impl Checker {
                         span,
                         spine: spine.to_vec(),
                     })?, self.zonk_value(rhs)?);
-                    self.postpone(a, b);
+                    self.postpone(ctx, a, b);
                     return Ok(UOut::Defer);
                 }
             }
         }
         let zrhs = self.zonk_value(rhs)?;
-        // Occurs check (through assignments — zonked above, so any `?id`
-        // inside is a genuine cycle, never a shadow of another unknown).
         if occurs_meta(id, &zrhs) {
             return Ok(UOut::Mismatch);
         }
-        // Scope check: every free level of the solution must predate the
-        // meta's oldest occurrence.
+        // Scope check: every free level in `zrhs` must appear in `spine` at
+        // an index below `origin_len`.
         let origin = self.meta_origin(id);
         let mut levels = Vec::new();
         free_levels_value(&zrhs, &mut levels);
-        if levels.iter().any(|l| *l >= origin) {
-            return Ok(UOut::Mismatch);
+        for &l in &levels {
+            let valid = seen.iter().position(|&p| p == l).is_some_and(|pos| pos < origin);
+            if !valid {
+                return Ok(UOut::Mismatch);
+            }
         }
-        // Type check: the solution must check against the hole's recorded
-        // type (if it has one — lazily-registered unknowns met only inside
-        // unification may not). Quoting needs a context covering every free
-        // level; when this one does not (the drain re-unifies with an empty
-        // context), the assignment cannot be validated here — postpone the
-        // equation instead of assigning blindly (the drain retries; an
-        // unassigned hole still fails the def at the unsolved sweep).
         let ty = self.metas.borrow().get(id as usize).and_then(|o| o.as_ref()).and_then(|e| e.ty.clone());
         if let Some(ty) = ty {
             let zty = self.zonk_value(&ty)?;
@@ -2159,38 +2234,36 @@ impl Checker {
             free_levels_value(&zty, &mut tlevels);
             if levels.iter().chain(tlevels.iter()).any(|l| *l >= ctx.len()) {
                 let a = self.zonk_value(&Value::Meta { id, span, spine: spine.to_vec() })?;
-                self.postpone(a, zrhs);
+                self.postpone(ctx, a, zrhs);
                 return Ok(UOut::Defer);
             }
+            let ckpt = self.ucheckpoint();
             let mut fuel_q = FUEL_LIMIT;
-            match crate::core::quote(ctx.len(), &zrhs, &self.gvals, &mut fuel_q, 0) {
+            match self.quote(ctx.len(), &zrhs, &mut fuel_q) {
                 Ok(core) => {
                     if self.check(&core, &zty, ctx).is_err() {
+                        self.urollback(ckpt);
                         return Ok(UOut::Mismatch);
                     }
                 }
-                Err(_) => return Ok(UOut::Mismatch),
+                Err(_) => {
+                    self.urollback(ckpt);
+                    return Ok(UOut::Mismatch);
+                }
             }
         }
-        self.assign_meta(id, zrhs);
+        self.assign_meta(id, MetaSolution { params: seen, body: zrhs });
         Ok(UOut::Eq)
     }
 
-    /// Record an assignment (the id is unassigned: zonking routes assigned
-    /// ids to their solutions before anyone solves, so reassignment cannot
-    /// happen — and the occurs check keeps every chain acyclic, which is
-    /// what makes `zonk_value` terminate).
-    fn assign_meta(&self, id: u32, v: Value) {
+    fn assign_meta(&self, id: u32, sol: MetaSolution) {
         if let Some(e) = self.metas.borrow_mut().get_mut(id as usize).and_then(|o| o.as_mut()) {
             debug_assert!(e.assigned.is_none(), "reassignment of hole {id}");
-            e.assigned = Some(v);
+            e.assigned = Some(sol);
         }
     }
 
-    /// Follow assignments (depth-capped like `quote`/`conv`). Closure
-    /// *terms* keep their `Hole` cores — evaluation resolves those to fresh
-    /// `Meta` values on use, which zonk then follows; substituting solutions
-    /// into cores would need quoting at unknown levels.
+    /// Follow assignments (depth-capped like `quote`/`conv`).
     fn zonk_value(&self, v: &Value) -> Result<Value, EvalError> {
         self.zonk_value_in(v, 0)
     }
@@ -2201,16 +2274,17 @@ impl Checker {
         }
         match v {
             Value::Meta { id, span, spine } => {
+                let mut s2 = Vec::with_capacity(spine.len());
+                for e in spine {
+                    s2.push(self.zonk_value_in(e, depth + 1)?);
+                }
                 let solved = self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()).and_then(|e| e.assigned.clone());
                 match solved {
-                    Some(s) => self.zonk_value_in(&s, depth + 1),
-                    None => {
-                        let mut s2 = Vec::with_capacity(spine.len());
-                        for e in spine {
-                            s2.push(self.zonk_value_in(e, depth + 1)?);
-                        }
-                        Ok(Value::Meta { id: *id, span: *span, spine: s2 })
-                    }
+                    Some(sol) => match self.instantiate_meta_sol(&sol, &s2) {
+                        Some(inst) => self.zonk_value_in(&inst, depth + 1),
+                        None => Ok(Value::Meta { id: *id, span: *span, spine: s2 }),
+                    },
+                    None => Ok(Value::Meta { id: *id, span: *span, spine: s2 }),
                 }
             }
             Value::Pi { name, dom, cod } => Ok(Value::Pi {
@@ -2252,29 +2326,102 @@ impl Checker {
         }
     }
 
-    fn zonk_closure(&self, c: &Closure, depth: u32) -> Result<Closure, EvalError> {
-        Ok(Closure {
-            env: c.env.iter().map(|e| self.zonk_value_in(e, depth)).collect::<Result<Vec<_>, _>>()?,
-            term: c.term.clone(),
-        })
-    }
-
-    /// Safety net: does an *unassigned* unknown occur in a value about to be
-    /// recorded? Assigned metas and their `Hole` cores are benign (uses
-    /// resolve through the store); anything unassigned here means the sweep
-    /// missed it — a soundness bug, never user error.
-    fn meta_leak(&self, v: &Value) -> bool {
-        match v {
-            Value::Meta { id, spine, .. } => {
-                match self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()) {
-                    // Assigned: uses resolve through the store; the spine may
-                    // still mention unknowns — check it.
-                    Some(e) if e.assigned.is_some() => spine.iter().any(|e| self.meta_leak(e)),
-                    // Unassigned or unknown: the sweep should have failed the
-                    // def already — reaching record is the bug.
-                    _ => true,
+    fn zonk_core_in(&self, t: &Core, depth: usize) -> Result<Core, EvalError> {
+        match t {
+            Core::Hole { id, span } => {
+                let solved = self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()).and_then(|e| e.assigned.clone());
+                let Some(sol) = solved else {
+                    return Ok(Core::Hole { id: *id, span: *span });
+                };
+                let zbody = self.zonk_value(&sol.body)?;
+                if contains_meta(&zbody) {
+                    return Ok(Core::Hole { id: *id, span: *span });
+                }
+                let mut fuel = FUEL_LIMIT;
+                if sol.params.len() == depth {
+                    let mut map = HashMap::new();
+                    for (j, &p) in sol.params.iter().enumerate() {
+                        map.insert(p, Value::Var(j));
+                    }
+                    let remapped = subst_vars_value(&zbody, &map);
+                    self.quote(depth, &remapped, &mut fuel)
+                } else {
+                    let mut ls = Vec::new();
+                    free_levels_value(&zbody, &mut ls);
+                    if ls.is_empty() {
+                        self.quote(0, &zbody, &mut fuel)
+                    } else {
+                        Err(EvalError { msg: format!("hole {id} depth mismatch during zonking (expected {}, got {depth})", sol.params.len()) })
+                    }
                 }
             }
+            Core::Pi { name, dom, cod } => Ok(Core::Pi {
+                name: name.clone(),
+                dom: Box::new(self.zonk_core_in(dom, depth)?),
+                cod: Box::new(self.zonk_core_in(cod, depth + 1)?),
+            }),
+            Core::Sigma { name, dom, cod } => Ok(Core::Sigma {
+                name: name.clone(),
+                dom: Box::new(self.zonk_core_in(dom, depth)?),
+                cod: Box::new(self.zonk_core_in(cod, depth + 1)?),
+            }),
+            Core::Lam { name, body } => Ok(Core::Lam {
+                name: name.clone(),
+                body: Box::new(self.zonk_core_in(body, depth + 1)?),
+            }),
+            Core::Pair(a, b) => Ok(Core::Pair(
+                Box::new(self.zonk_core_in(a, depth)?),
+                Box::new(self.zonk_core_in(b, depth)?),
+            )),
+            Core::Either(a, b) => Ok(Core::Either(
+                Box::new(self.zonk_core_in(a, depth)?),
+                Box::new(self.zonk_core_in(b, depth)?),
+            )),
+            Core::App(f, a) => Ok(Core::App(
+                Box::new(self.zonk_core_in(f, depth)?),
+                Box::new(self.zonk_core_in(a, depth)?),
+            )),
+            Core::Quotient(a, r) => Ok(Core::Quotient(
+                Box::new(self.zonk_core_in(a, depth)?),
+                Box::new(self.zonk_core_in(r, depth)?),
+            )),
+            Core::Ann(e, ty) => Ok(Core::Ann(
+                Box::new(self.zonk_core_in(e, depth)?),
+                Box::new(self.zonk_core_in(ty, depth)?),
+            )),
+            Core::Inl(a) => Ok(Core::Inl(Box::new(self.zonk_core_in(a, depth)?))),
+            Core::Inr(a) => Ok(Core::Inr(Box::new(self.zonk_core_in(a, depth)?))),
+            Core::Fst(p) => Ok(Core::Fst(Box::new(self.zonk_core_in(p, depth)?))),
+            Core::Snd(p) => Ok(Core::Snd(Box::new(self.zonk_core_in(p, depth)?))),
+            Core::QuotMk(a) => Ok(Core::QuotMk(Box::new(self.zonk_core_in(a, depth)?))),
+            Core::Let { name, ann, val, body } => {
+                let ann2 = match ann {
+                    Some(a) if matches!(a.as_ref(), Core::Hole { .. }) => None,
+                    Some(a) => Some(Box::new(self.zonk_core_in(a, depth)?)),
+                    None => None,
+                };
+                Ok(Core::Let {
+                    name: name.clone(),
+                    ann: ann2,
+                    val: Box::new(self.zonk_core_in(val, depth)?),
+                    body: Box::new(self.zonk_core_in(body, depth + 1)?),
+                })
+            }
+            _ => Ok(t.clone()),
+        }
+    }
+
+    fn zonk_closure(&self, c: &Closure, depth: u32) -> Result<Closure, EvalError> {
+        let env: Vec<Value> = c.env.iter().map(|e| self.zonk_value_in(e, depth)).collect::<Result<Vec<_>, _>>()?;
+        let term = self.zonk_core_in(&c.term, env.len())?;
+        Ok(Closure { env, term: Box::new(term) })
+    }
+
+    /// Safety net: does any *unsolved* unknown (or unzonked `Hole` core)
+    /// occur in a value about to be recorded?
+    fn meta_leak(&self, v: &Value) -> bool {
+        match v {
+            Value::Meta { .. } => true,
             Value::Var(_)
             | Value::Global(_, _)
             | Value::QuotLift
@@ -2311,13 +2458,7 @@ impl Checker {
 
     fn meta_leak_core(&self, t: &Core) -> bool {
         match t {
-            // Assigned holes re-elaborate on use — benign.
-            Core::Hole { id, .. } => self
-                .metas
-                .borrow()
-                .get(*id as usize)
-                .and_then(|o| o.as_ref())
-                .is_none_or(|e| e.assigned.is_none()),
+            Core::Hole { .. } => true,
             Core::Bound(_)
             | Core::Global(_, _)
             | Core::QuotLift
@@ -2365,38 +2506,28 @@ impl Checker {
         ls.into_iter().max().map(|l| l + 1).unwrap_or(0)
     }
 
-    /// Re-run postponed equations until no assignment lands (each pass that
-    /// assigns makes progress; passes are bounded by the number of holes,
-    /// since no id is ever assigned twice). A surviving `Mismatch` is a
-    /// real type error, reported zonked. Leftovers with unassigned metas are
-    /// NOT errors here — the unsolved-hole sweep reports those (with spans).
+    /// Re-run postponed equations until no assignment lands.
     fn drain_postponed(&self) -> Result<(), CheckError> {
         loop {
             let before = self.assigned_count();
             let mut kept = Vec::new();
             let mut failed: Option<CheckError> = None;
-            // Snapshot the queue (solving borrows the store; draining it
-            // inline would double-borrow).
             let queue = std::mem::take(&mut *self.postponed.borrow_mut());
-            // A throwaway empty context: postponed pairs carry absolute
-            // levels in their spines, so no context is needed (freshness
-            // comes from `above`, not `ctx.len()`).
-            let ctx = Ctx::default();
-            for (a, b) in queue {
-                let level = self.above(&a, &b);
-                match self.unify_inner(&a, &b, &ctx, level) {
+            for (pctx, a, b) in queue {
+                let level = pctx.len().max(self.above(&a, &b));
+                match self.unify_inner(&a, &b, &pctx, level) {
                     Ok(UOut::Eq) => {}
-                    Ok(UOut::Defer) => kept.push((a, b)),
+                    Ok(UOut::Defer) => kept.push((pctx, a, b)),
                     Ok(UOut::Mismatch) => {
                         let za = self.zonk_value(&a)?;
                         let zb = self.zonk_value(&b)?;
-                        let lv = self.above(&za, &zb);
+                        let lv = pctx.len().max(self.above(&za, &zb));
                         failed = Some(CheckError::new(format!(
                             "deferred equation failed: {} :! {}",
                             pretty_value(&za, lv, &self.gvals, &self.gnames),
                             pretty_value(&zb, lv, &self.gvals, &self.gnames),
                         )));
-                        kept.push((a, b));
+                        kept.push((pctx, a, b));
                         break;
                     }
                     Err(e) => {
@@ -2456,27 +2587,20 @@ impl Checker {
 
     /// Elaborate a `_` hole against a known expected type: fill it when the
     /// type determines the term (functions eta-expand, `()` inhabits `Unit`),
-    /// otherwise record an unsolved metavariable and succeed — the
-    /// end-of-def drain reports it if nothing ever solves it. Re-encounters
-    /// of an already-assigned hole verify against the solution instead.
+    /// otherwise record an unsolved metavariable and succeed.
     fn check_hole(&self, id: u32, span: Span, expected: &Value, ctx: &Ctx) -> Result<(), CheckError> {
-        // Assigned already (e.g. solved earlier, re-met through a
-        // quote-then-infer roundtrip): the solution must fit here too.
         let assigned = self.metas.borrow().get(id as usize).and_then(|o| o.as_ref()).is_some_and(|e| e.assigned.is_some());
         if assigned {
             return self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx);
         }
         let mut fuel = FUEL_LIMIT;
-        let exp = whnf(expected, &self.gvals, &mut fuel)?;
+        let exp = self.whnf(expected, &mut fuel)?;
         match &exp {
             Value::Pi { dom, cod, .. } => {
-                // Determined by eta: the solution is a lambda; its body is a
-                // fresh hole checked against the codomain (which solves,
-                // defers, or errors exactly like any other hole).
                 let mut ctx2 = ctx.clone();
                 let fresh = Value::Var(ctx2.len());
                 ctx2.push((**dom).clone(), fresh.clone());
-                let cod_v = cod.apply(fresh, &self.gvals)?;
+                let cod_v = self.apply_closure(cod, fresh)?;
                 let inner = self.fresh_hole();
                 let inner_core = Core::Hole { id: inner, span };
                 self.ensure_meta(inner, span, Some(cod_v.clone()), ctx2.len(), &ctx2)?;
@@ -2486,19 +2610,17 @@ impl Checker {
                     body: Closure::new(ctx.values.clone(), inner_core),
                 };
                 self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx)?;
-                self.assign_meta(id, lam);
+                let params: Vec<usize> = (0..ctx.len()).collect();
+                self.assign_meta(id, MetaSolution { params, body: lam });
                 Ok(())
             }
             Value::Unit => {
-                // Determined: `()` is the canonical inhabitant (definitional
-                // uniqueness does the rest — neutrals convert with it).
                 self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx)?;
-                self.assign_meta(id, Value::Pt);
+                let params: Vec<usize> = (0..ctx.len()).collect();
+                self.assign_meta(id, MetaSolution { params, body: Value::Pt });
                 Ok(())
             }
             _ => {
-                // Nothing determines the term: defer. If no equation ever
-                // solves it, the drain reports the hole with this type.
                 self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx)?;
                 Ok(())
             }
@@ -2550,14 +2672,14 @@ impl Checker {
         // Lambdas against Pi (introduce a fresh var).
         if let Core::Lam { name: _, body } = val {
             let mut fuel = FUEL_LIMIT;
-            let w = whnf(expected, &self.gvals, &mut fuel)?;
+            let w = self.whnf(expected, &mut fuel)?;
             match w {
                 Value::Pi { dom, cod, .. } => {
                     let mut ctx2 = ctx.clone();
                     let fresh_ix = ctx2.len();
                     let fresh = Value::Var(fresh_ix);
                     ctx2.push((*dom).clone(), fresh.clone());
-                    let cod_v = cod.apply(fresh, &self.gvals)?;
+                    let cod_v = self.apply_closure(&cod, fresh)?;
                     // `body` is under one binder; check it in ctx2.
                     return self.check(body, &cod_v, &ctx2);
                 }
@@ -2586,43 +2708,20 @@ impl Checker {
         if let Core::QuotMk(a) = val {
             return self.check_quot_mk(a, expected, ctx);
         }
-        // Neutral values (app/var/global/projections/eliminators/`()`/match):
-        // infer + convert. This runs even when the application would reduce
-        // to an intro form, so argument checking is never skipped
-        // (soundness-critical). (`()` infers unambiguously, so it joins the
-        // neutrals; ambiguous intros like pairs/sums keep their dispatch.)
         match val {
             Core::App(_, _) | Core::Bound(_) | Core::Global(_, _)
             | Core::Fst(_) | Core::Snd(_) | Core::EitherRect | Core::Pt => {
                 let inferred = self.infer(val, ctx)?;
-                // Formation positions (`expected` is a sort) care about the
-                // denotation, not the inferred type — but the cheap decision
-                // runs first and the fallback only on failure, so formation
-                // checking never pays twice. When the fallback runs, any
-                // constraints the failed comparison recorded are rolled back
-                // (a failed comparison must leave no trace); assignments it
-                // made stay (they are verified solutions, like everywhere).
                 let ucons_snapshot = self.ucons.borrow().len();
                 let postponed_snapshot = self.postponed.borrow().len();
                 match self.expect_conv(&inferred, expected, ctx, val) {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        // Formation fallback: an applied family denotes a
-                        // type even when its inferred type is a sort
-                        // (`bigalias Void : Type(?f)` denotes `Void : *`), so
-                        // validate well-formedness instead of converting
-                        // (conversion of a type against a sort always fails).
-                        // Non-sort expectations keep infer+convert (a type is
-                        // not a term of a non-sort type: `Nat : Nat` stays
-                        // rejected). Holes stay with unification: inferred
-                        // metas, or hole cores inside `val` (whose recorded
-                        // types — not solutions — drive re-inference), skip
-                        // the fallback so solving behavior is unchanged.
                         let mut fuel_inf = FUEL_LIMIT;
                         let inferred_is_sort =
-                            matches!(whnf(&inferred, &self.gvals, &mut fuel_inf)?, Value::Sort(_));
+                            matches!(self.whnf(&inferred, &mut fuel_inf)?, Value::Sort(_));
                         let mut fuel_exp = FUEL_LIMIT;
-                        match whnf(expected, &self.gvals, &mut fuel_exp)? {
+                        match self.whnf(expected, &mut fuel_exp)? {
                             Value::Sort(s)
                                 if !contains_meta(&inferred)
                                     && (!inferred_is_sort || !self.meta_leak_core(val)) =>
@@ -2648,13 +2747,9 @@ impl Checker {
             _ => {}
         }
         let mut fuel = FUEL_LIMIT;
-        let exp = whnf(expected, &self.gvals, &mut fuel)?;
+        let exp = self.whnf(expected, &mut fuel)?;
         match &exp {
             Value::Sort(s) => {
-                // Expected a sort: `val` must be a well-formed type, and fit
-                // by cumulativity (`*` fits anywhere; levels go up, recorded
-                // when variables are involved). In particular `*` itself fits
-                // in `Type0`, never in `*`.
                 let actual = self.infer_sort(val, ctx)?;
                 self.require_sort_le(&actual, s).map_err(|_| {
                     CheckError::new(format!(
@@ -2666,7 +2761,6 @@ impl Checker {
                 })
             }
             _ => {
-                // Default: infer + convert.
                 let inferred = self.infer(val, ctx).map_err(|e| {
                     CheckError::new(format!(
                         "{} :! {} ({e})",
@@ -2680,83 +2774,53 @@ impl Checker {
     }
 
     fn expect_conv(&self, inferred: &Value, expected: &Value, ctx: &Ctx, val: &Core) -> Result<(), CheckError> {
-        // See through assigned holes first: the fast paths below match on
-        // shape (sorts, Pis), and an assigned-but-unzonked metavariable
-        // would otherwise skip them and land in unification — where
-        // conversion (equality, correctly) rejects what subsumption accepts
-        // (`id _ Unit : Type0` must behave like the explicit `id * Unit`).
-        // Zoning is assignment-following only (never solves), so hole
-        // behavior is unchanged; unassigned holes still go to `unify`.
         let zi = self.zonk_value(inferred).unwrap_or_else(|_| inferred.clone());
         let ze = self.zonk_value(expected).unwrap_or_else(|_| expected.clone());
         let (inferred, expected) = (&zi, &ze);
-        // Cumulativity (single direction: inferred-actual lifts into
-        // expected): `*` fits anywhere for free; concrete levels compare
-        // directly; variables record `<=`. (`Type` never fits in `*`.)
         if let (Value::Sort(a), Value::Sort(b)) = (whnfed(inferred, self), whnfed(expected, self)) {
             if self.require_sort_le(&a, &b).is_ok() {
                 return Ok(());
             }
         }
-        // Subsumption for functions (contravariant domains, covariant
-        // codomains): a small-motive eliminator step checks against a
-        // level-general required type, while a small proof never passes as a
-        // large one (contravariance demands `Type0 <= *`, which fails).
-        // Anything undecided here (metas, non-Pi shapes) falls through to
-        // unification below, so hole behavior is unchanged.
         let ucons_snapshot = self.ucons.borrow().len();
         match self.subsumes(inferred, expected, ctx) {
             Ok(true) => return Ok(()),
             Ok(false) => self.ucons.borrow_mut().truncate(ucons_snapshot),
             Err(e) => return Err(e),
         }
-        // Unification (holes-aware): solves, defers, or mismatches. Plain
-        // `conv` runs only inside, on meta-free pairs.
         self.unify(inferred, expected, ctx, val)
     }
 
-    /// Subsumption `inferred <= expected` (does the inferred type fit where
-    /// the expected is required?). Sorts subsume by `require_sort_le`; Pi
-    /// types subsume contravariantly in the domain and covariantly in the
-    /// codomain; anything else (including any metavariable — holes always go
-    /// through unification) is undecided (`false`: fall through to `unify`).
-    /// Never fails closed on its own: `false` just means "ask unification".
     fn subsumes(&self, inferred: &Value, expected: &Value, ctx: &Ctx) -> Result<bool, CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let wi = whnf(inferred, &self.gvals, &mut fuel)?;
+        let wi = self.whnf(inferred, &mut fuel)?;
         let mut fuel2 = FUEL_LIMIT;
-        let we = whnf(expected, &self.gvals, &mut fuel2)?;
+        let we = self.whnf(expected, &mut fuel2)?;
         match (wi, we) {
             (Value::Sort(a), Value::Sort(b)) => Ok(self.require_sort_le(&a, &b).is_ok()),
             (
                 Value::Pi { dom: d1, cod: c1, .. },
                 Value::Pi { dom: d2, cod: c2, .. },
             ) => {
-                // Contravariant domain: the required domain must fit the
-                // inferred one (flipped subsumption).
                 if !self.subsumes(&d2, &d1, ctx)? {
                     return Ok(false);
                 }
-                // Covariant codomain under a fresh point.
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
                 let fresh = Value::Var(fresh_ix);
                 ctx2.push((*d1).clone(), fresh.clone());
-                let v1 = c1.apply(fresh.clone(), &self.gvals)?;
-                let v2 = c2.apply(fresh, &self.gvals)?;
+                let v1 = self.apply_closure(&c1, fresh.clone())?;
+                let v2 = self.apply_closure(&c2, fresh)?;
                 self.subsumes(&v1, &v2, &ctx2)
             }
             (wi, we) => {
-                // Atomic shapes subsume by equality (same verdict conversion
-                // gives — unknown-free only; anything with a hole stays with
-                // unification so solving behavior is unchanged).
                 if contains_meta(&wi) || contains_meta(&we) {
                     return Ok(false);
                 }
                 let mut fuel3 = FUEL_LIMIT;
                 let mut ucs = self.ucons.borrow_mut();
                 let mut var_types = ctx.conv_types(ctx.len());
-                match conv(ctx.len(), &wi, &we, &mut var_types, &self.gvals, &mut fuel3, 0, &mut ucs, true) {
+                match self.conv(ctx.len(), &wi, &we, &mut var_types, &mut fuel3, &mut ucs, true) {
                     Ok(b) => Ok(b),
                     Err(e) => Err(CheckError::from(e)),
                 }
@@ -2764,10 +2828,6 @@ impl Checker {
         }
     }
 
-    /// Check a pair `(a, b)` against an expected Sigma type (components
-    /// against dom/cod, second sees first via the binder). Anything else
-    /// falls back to inference, which rejects `(a, b)` as ambiguous
-    /// (values only — use `and` for product types).
     fn check_pair(
         &self,
         a: &Core,
@@ -2776,18 +2836,16 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<(), CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let exp = whnf(expected, &self.gvals, &mut fuel)?;
+        let exp = self.whnf(expected, &mut fuel)?;
         match &exp {
             Value::Sigma { dom, cod, .. } => {
                 let (dom, cod) = (dom.clone(), cod.clone());
                 self.check(a, &dom, ctx)?;
-                let av = eval(a, &ctx.values, &self.gvals)?;
-                let tail = cod.apply(av, &self.gvals)?;
+                let av = self.eval(a, &ctx.values)?;
+                let tail = self.apply_closure(&cod, av)?;
                 self.check(b, &tail, ctx)
             }
             _ => {
-                // Anything else: pairs only elaborate against Sigma. Surface
-                // the ambiguity error from inference (it always errors).
                 let pair = Core::Pair(Box::new(a.clone()), Box::new(b.clone()));
                 match self.infer(&pair, ctx) {
                     Err(e) => Err(e),
@@ -2802,10 +2860,6 @@ impl Checker {
         }
     }
 
-    /// Check an injection `inl a` / `inr b` against an expected type: the
-    /// payload against the matching side of a whnf-unfolded `Either`.
-    /// Anything else falls back to inference, which rejects bare
-    /// injections as ambiguous.
     fn check_inject(
         &self,
         payload: &Core,
@@ -2814,11 +2868,10 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<(), CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let exp = whnf(expected, &self.gvals, &mut fuel)?;
+        let exp = self.whnf(expected, &mut fuel)?;
         match &exp {
             Value::Either(l, r) => {
                 let side = if is_left { l } else { r };
-                // `side: &Box<Value>` coerces to `&Value` for checking.
                 self.check(payload, side, ctx)
             }
             _ => {
@@ -2843,8 +2896,6 @@ impl Checker {
         }
     }
 
-    /// Check `quot_mk a` against an expected type: it must unfold to a
-    /// quotient, and the payload checks against the carrier.
     fn check_quot_mk(
         &self,
         payload: &Core,
@@ -2852,10 +2903,9 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<(), CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let exp = whnf(expected, &self.gvals, &mut fuel)?;
+        let exp = self.whnf(expected, &mut fuel)?;
         match &exp {
             Value::Quotient(dom, _) => {
-                // `dom: &Box<Value>` coerces to `&Value` for checking.
                 self.check(payload, dom, ctx)
             }
             _ => {
@@ -2885,15 +2935,15 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<(), CheckError> {
         let ann_v: Value = match ann {
-            Some(a) => {
+            Some(a) if !matches!(a.as_ref(), Core::Hole { .. }) => {
                 let av = self.check_ty(a, ctx)?;
                 self.is_type_value(&av, ctx)?;
                 self.check(val, &av, ctx)?;
                 av
             }
-            None => self.infer(val, ctx)?,
+            _ => self.infer(val, ctx)?,
         };
-        let val_v = eval(val, &ctx.values, &self.gvals)?;
+        let val_v = self.eval(val, &ctx.values)?;
         let mut ctx2 = ctx.clone();
         ctx2.push(ann_v, val_v);
         match expected {
@@ -2914,7 +2964,7 @@ impl Checker {
 
 fn whnfed(v: &Value, c: &Checker) -> Value {
     let mut fuel = FUEL_LIMIT;
-    whnf(v, &c.gvals, &mut fuel).unwrap_or_else(|_| v.clone())
+    c.whnf(v, &mut fuel).unwrap_or_else(|_| v.clone())
 }
 
 /// Fresh ambiguous sort core (`Type(?a)`, typical ambiguity). Every call mints
@@ -3478,6 +3528,7 @@ fn snippet(src: &str, span: Span) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::conv;
 
     fn ok(src: &str) -> Checker {
         let c = check_program(src).expect("parse failed");
@@ -3842,17 +3893,18 @@ mod tests {
     fn assigned_hole_rechecks_against_expected_type() {
         let c = Checker::new();
         let ctx = Ctx::default();
+        let sol = |body| MetaSolution { params: vec![], body };
         c.ensure_meta(0, Span::empty(0), Some(Value::Unit), 0, &ctx).unwrap();
-        c.assign_meta(0, Value::Pt);
+        c.assign_meta(0, sol(Value::Pt));
         c.check_hole(0, Span::empty(0), &Value::Unit, &ctx).unwrap();
         c.ensure_meta(1, Span::empty(0), Some(Value::Unit), 0, &ctx).unwrap();
-        c.assign_meta(1, Value::Pt);
+        c.assign_meta(1, sol(Value::Pt));
         assert!(c.check_hole(1, Span::empty(0), &Value::Void, &ctx).is_err());
         c.ensure_meta(2, Span::empty(0), None, 0, &ctx).unwrap();
-        c.assign_meta(2, Value::Pt);
+        c.assign_meta(2, sol(Value::Pt));
         c.ensure_meta(2, Span::empty(0), Some(Value::Unit), 0, &ctx).unwrap();
         c.ensure_meta(3, Span::empty(0), None, 0, &ctx).unwrap();
-        c.assign_meta(3, Value::Pt);
+        c.assign_meta(3, sol(Value::Pt));
         assert!(c.ensure_meta(3, Span::empty(0), Some(Value::Void), 0, &ctx).is_err());
     }
 
@@ -3959,9 +4011,9 @@ mod tests {
         c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
         let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
         let m1 = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
-        c.assign_meta(0, m1.clone());
+        c.assign_meta(0, MetaSolution { params: vec![], body: m1.clone() });
         assert_eq!(format!("{:?}", c.zonk_value(&m0).unwrap()), format!("{m1:?}"));
-        c.assign_meta(1, Value::Pt);
+        c.assign_meta(1, MetaSolution { params: vec![], body: Value::Pt });
         assert_eq!(c.zonk_value(&m0).unwrap(), Value::Pt);
     }
 
@@ -4619,6 +4671,127 @@ mod tests {
         // Lambdas as components need annotations (bidirectional limit).
         fails("def t : (v:Void) -> Void = \\v. fst ((\\w. w), (absurd Void v)) (absurd Void v);");
         ok("def t : (v:Void) -> Void = \\v. fst (((\\w. w) : Void -> Void), (absurd Void v)) (absurd Void v);");
+    }
+
+    #[test]
+    fn pmct_eta_preserves_extra_args() {
+        // Exploit #1 regression: `pmct_eta_normalize` must apply `args[2..]`
+        // when normalising an over-applied PMCT witness `p P x a2 ...`.
+        fails(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def Bool : * = Unit or Unit; \
+             def T_false : Bool -> * = \\b. either_rect Unit Unit (\\_. *) (\\_. Unit) (\\_. Void) b; \
+             def eq_fn : (p:(P:(Unit -> *)) -> P () -> P ()) -> path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)) (p (\\_. Bool -> Bool) (\\b. b) (inr () : Bool)) = \
+                 \\p. id_path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)); \
+             def boom : Void = eq_fn (\\P x. x) T_false ();",
+        );
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def Bool : * = Unit or Unit; \
+             def good : (p:(P:(Unit -> *)) -> P () -> P ()) -> path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)) (inl () : Bool) = \
+                 \\p. id_path Bool (inl () : Bool);",
+        );
+        fails(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def Bool : * = Unit or Unit; \
+             def bad : (p:(P:(Unit -> *)) -> P () -> P ()) -> path Bool (p (\\_. Bool -> Bool) (\\b. b) (inl () : Bool)) (inr () : Bool) = \
+                 \\p. id_path Bool (inr () : Bool);",
+        );
+    }
+
+    #[test]
+    fn hole_spine_capture_and_closure_zonk_rejected() {
+        // Exploit #2 regression: solving `?m[x] := x` abstracts `params` and
+        // applies occurrence spines instead of substituting raw levels.
+        fails(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def boom : Void = \
+               (let k : * -> * = \\x. _ in \
+                let eq : (z:*) -> path * (k z) z = \\z. id_path * z in \
+                ((\\a. (id_path * (k Void) : path * a (k Void))) : (a:*) -> path * a (k Void)) Unit) \
+               (\\X. X) ();",
+        );
+        // Solved internal holes inside nested closures must reduce cleanly at
+        // distinct arguments without variable capture.
+        ok(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def ok_inst : Unit = \
+               (let inner : * -> * = \\w. _ in \
+                let k : * -> * = \\z. inner z in \
+                let eq : (z:*) -> path * (k z) z = \\z. id_path * z in \
+                (id_path * (k Unit) : path * (k Unit) Unit) (\\X. X) ());",
+        );
+        fails(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def boom : Void = \
+               (let inner : * -> * = \\w. _ in \
+                let k : * -> * = \\z. inner z in \
+                let eq : (z:*) -> path * (k z) z = \\z. id_path * z in \
+                (id_path * (k Void) : path * (k Void) Unit) (\\X. X) ());",
+        );
+    }
+
+    #[test]
+    fn w_rect_outer_binder_no_capture() {
+        // Exploit #3 regression: `w_rect_env_redex` must quote above all free
+        // levels in `w_f`/`w_p`/`w_s` rather than aliasing outer binders against
+        // `w_s.env` (`Void` at slot 0 must not capture outer variable `x`).
+        fails(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def Bool : * = Unit or Unit; \
+             def A : Type0 = Bool or *; \
+             def B : A -> * = \\a. either_rect Bool * (\\_. *) (\\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b) (\\_. Void) a; \
+             def WA : Type0 = W A B; \
+             def bad : Void = \
+               (((\\x. \
+                  let step : (a:A) -> (f:(B a -> WA)) -> ((b:B a) -> *) -> * = \
+                    (\\d a f ih. either_rect Bool * (\\a2. ((b:B a2) -> *) -> *) (\\b2 ih2. either_rect Unit Unit (\\b3. ((u:B (inl b3)) -> *) -> *) (\\_ _. Unit) (\\_ ih3. ih3 ()) b2 ih2) (\\X _. X) a ih) Void in \
+                  (id_path * Void : path * (w_rect A B (\\_. *) step (sup A B (inl (inr ()) : A) (\\_. sup A B (inr x : A) (\\v. absurd WA v)))) x)) \
+                 : (x:*) -> path * Void x) Unit) \
+               (\\X. X) ();",
+        );
+        // W-iota under 2 outer binders with short `w_s.env` reduces cleanly to `x`
+        // (no stuck-level error and no variable capture).
+        ok(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def Bool : * = Unit or Unit; \
+             def A : Type0 = Bool or *; \
+             def B : A -> * = \\a. either_rect Bool * (\\_. *) (\\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b) (\\_. Void) a; \
+             def WA : Type0 = W A B; \
+             def good : (u:*) -> (x:*) -> path * (w_rect A B (\\_. *) (\\a f ih. either_rect Bool * (\\a2. ((b:B a2) -> *) -> *) (\\b2 ih2. either_rect Unit Unit (\\b3. ((u:B (inl b3)) -> *) -> *) (\\_ _. Unit) (\\_ ih3. ih3 ()) b2 ih2) (\\X _. X) a ih) (sup A B (inl (inr ()) : A) (\\_. sup A B (inr x : A) (\\v. absurd WA v)))) x = \
+               \\u x. id_path * x;",
+        );
+    }
+
+    #[test]
+    fn quot_relation_checks_ann_and_let() {
+        fails("def bad : Type0 = Quot Unit (\\x y. let z : Void = () in Unit);");
+        fails("def bad : Type0 = Quot Unit (\\x y. (Unit : Void));");
+    }
+
+    #[test]
+    fn let_wildcard_annotation_supported() {
+        ok("def u : Unit = let x : _ = () in x;");
+        ok("def id : (A:*) -> A -> A = \\A a. let x : _ = a in x;");
+        fails("def bad : Void = let x : _ = () in x;");
+    }
+
+    #[test]
+    fn unit_and_sigma_neutral_transitivity() {
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def u_trans : (x:Unit) -> (y:Unit) -> path Unit x y = \\x y. id_path Unit x; \
+             def s_trans : (x:(a:Unit) and Unit) -> (y:(a:Unit) and Unit) -> path ((a:Unit) and Unit) x y = \\x y. id_path ((a:Unit) and Unit) x;",
+        );
     }
 }
 

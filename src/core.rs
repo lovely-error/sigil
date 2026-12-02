@@ -166,6 +166,14 @@ pub struct Closure {
     pub term: Box<Core>,
 }
 
+/// Callback for resolving assigned metavariables on the fly during
+/// evaluation/whnf/conversion. Returns `None` if unsolved or unknown.
+pub type MetaLookup<'a> = &'a dyn Fn(u32, &[Value]) -> Option<Value>;
+
+pub fn no_metas(_id: u32, _spine: &[Value]) -> Option<Value> {
+    None
+}
+
 impl Closure {
     pub fn new(env: Env, term: Core) -> Self {
         Self { env, term: Box::new(term) }
@@ -173,13 +181,13 @@ impl Closure {
     /// Beta-step with fuel: every closure application consumes one unit, so
     /// diverging terms (e.g. `(\x. x x) (\x. x x)`) exhaust fuel instead of
     /// overflowing the host stack. Nested calls share the budget; each
-    /// top-level [`eval`]/[`Closure::apply`] call starts a fresh one, so one
+    /// top-level [`eval_m`]/[`Closure::apply_m`] call starts a fresh one, so one
     /// diverging subterm cannot starve unrelated checking.
-    pub fn apply(&self, arg: Value, globals: &GlobalVals) -> Result<Value, EvalError> {
+    pub fn apply_m(&self, arg: Value, globals: &GlobalVals, metas: MetaLookup<'_>) -> Result<Value, EvalError> {
         let mut fuel = FUEL_LIMIT;
-        self.apply_in(arg, globals, &mut fuel, EVAL_DEPTH_LIMIT)
+        self.apply_in(arg, globals, metas, &mut fuel, EVAL_DEPTH_LIMIT)
     }
-    fn apply_in(&self, arg: Value, globals: &GlobalVals, fuel: &mut u32, depth: u32) -> Result<Value, EvalError> {
+    fn apply_in(&self, arg: Value, globals: &GlobalVals, metas: MetaLookup<'_>, fuel: &mut u32, depth: u32) -> Result<Value, EvalError> {
         if *fuel == 0 {
             return Err(EvalError { msg: "evaluation fuel exhausted (possibly diverging term)".to_string() });
         }
@@ -189,7 +197,7 @@ impl Closure {
         *fuel -= 1;
         let mut env = self.env.clone();
         env.push(arg);
-        eval_in(&self.term, &env, globals, fuel, depth - 1)
+        eval_in(&self.term, &env, globals, metas, fuel, depth - 1)
     }
 }
 
@@ -340,11 +348,15 @@ fn lookup(env: &Env, ix: usize) -> Result<Value, EvalError> {
 }
 
 pub fn eval(term: &Core, env: &Env, globals: &GlobalVals) -> Result<Value, EvalError> {
-    let mut fuel = FUEL_LIMIT;
-    eval_in(term, env, globals, &mut fuel, EVAL_DEPTH_LIMIT)
+    eval_m(term, env, globals, &no_metas)
 }
 
-fn eval_in(term: &Core, env: &Env, globals: &GlobalVals, fuel: &mut u32, depth: u32) -> Result<Value, EvalError> {
+pub fn eval_m(term: &Core, env: &Env, globals: &GlobalVals, metas: MetaLookup<'_>) -> Result<Value, EvalError> {
+    let mut fuel = FUEL_LIMIT;
+    eval_in(term, env, globals, metas, &mut fuel, EVAL_DEPTH_LIMIT)
+}
+
+fn eval_in(term: &Core, env: &Env, globals: &GlobalVals, metas: MetaLookup<'_>, fuel: &mut u32, depth: u32) -> Result<Value, EvalError> {
     // Depth is threaded functionally (each nested call gets `depth - 1`),
     // so the cap cannot leak: exceeding it is always a clean error.
     if depth == 0 {
@@ -368,25 +380,25 @@ fn eval_in(term: &Core, env: &Env, globals: &GlobalVals, fuel: &mut u32, depth: 
         Core::WRect => Ok(Value::WRect),
         Core::Either(a, b) => {
             Ok(Value::Either(
-                Box::new(eval_in(a, env, globals, fuel, depth - 1)?),
-                Box::new(eval_in(b, env, globals, fuel, depth - 1)?),
+                Box::new(eval_in(a, env, globals, metas, fuel, depth - 1)?),
+                Box::new(eval_in(b, env, globals, metas, fuel, depth - 1)?),
             ))
         }
-        Core::Inl(a) => Ok(Value::Inl(Box::new(eval_in(a, env, globals, fuel, depth - 1)?))),
-        Core::Inr(b) => Ok(Value::Inr(Box::new(eval_in(b, env, globals, fuel, depth - 1)?))),
+        Core::Inl(a) => Ok(Value::Inl(Box::new(eval_in(a, env, globals, metas, fuel, depth - 1)?))),
+        Core::Inr(b) => Ok(Value::Inr(Box::new(eval_in(b, env, globals, metas, fuel, depth - 1)?))),
         Core::EitherRect => Ok(Value::EitherRect),
         Core::Quotient(a, r) => {
             Ok(Value::Quotient(
-                Box::new(eval_in(a, env, globals, fuel, depth - 1)?),
-                Box::new(eval_in(r, env, globals, fuel, depth - 1)?),
+                Box::new(eval_in(a, env, globals, metas, fuel, depth - 1)?),
+                Box::new(eval_in(r, env, globals, metas, fuel, depth - 1)?),
             ))
         }
-        Core::QuotMk(a) => Ok(Value::QuotMk(Box::new(eval_in(a, env, globals, fuel, depth - 1)?))),
+        Core::QuotMk(a) => Ok(Value::QuotMk(Box::new(eval_in(a, env, globals, metas, fuel, depth - 1)?))),
         Core::QuotLift => Ok(Value::QuotLift),
         Core::QuotInd => Ok(Value::QuotInd),
         Core::QuotSound => Ok(Value::QuotSound),
         Core::Pi { name, dom, cod } => {
-            let dom_v = eval_in(dom, env, globals, fuel, depth - 1)?;
+            let dom_v = eval_in(dom, env, globals, metas, fuel, depth - 1)?;
             Ok(Value::Pi {
                 name: name.clone(),
                 dom: Box::new(dom_v),
@@ -394,7 +406,7 @@ fn eval_in(term: &Core, env: &Env, globals: &GlobalVals, fuel: &mut u32, depth: 
             })
         }
         Core::Sigma { name, dom, cod } => {
-            let dom_v = eval_in(dom, env, globals, fuel, depth - 1)?;
+            let dom_v = eval_in(dom, env, globals, metas, fuel, depth - 1)?;
             Ok(Value::Sigma {
                 name: name.clone(),
                 dom: Box::new(dom_v),
@@ -403,19 +415,19 @@ fn eval_in(term: &Core, env: &Env, globals: &GlobalVals, fuel: &mut u32, depth: 
         }
         Core::Pair(a, b) => {
             Ok(Value::Pair(
-                Box::new(eval_in(a, env, globals, fuel, depth - 1)?),
-                Box::new(eval_in(b, env, globals, fuel, depth - 1)?),
+                Box::new(eval_in(a, env, globals, metas, fuel, depth - 1)?),
+                Box::new(eval_in(b, env, globals, metas, fuel, depth - 1)?),
             ))
         }
         Core::Fst(p) => {
             // Iota eagerly: project now when canonical, else stuck-neutral.
-            match eval_in(p, env, globals, fuel, depth - 1)? {
+            match eval_in(p, env, globals, metas, fuel, depth - 1)? {
                 Value::Pair(a, _) => Ok(*a),
                 v => Ok(Value::Fst(Box::new(v))),
             }
         }
         Core::Snd(p) => {
-            match eval_in(p, env, globals, fuel, depth - 1)? {
+            match eval_in(p, env, globals, metas, fuel, depth - 1)? {
                 Value::Pair(_, b) => Ok(*b),
                 v => Ok(Value::Snd(Box::new(v))),
             }
@@ -425,43 +437,48 @@ fn eval_in(term: &Core, env: &Env, globals: &GlobalVals, fuel: &mut u32, depth: 
             body: Closure::new(env.clone(), (**body).clone()),
         }),
         Core::App(f, a) => {
-            let fv = eval_in(f, env, globals, fuel, depth - 1)?;
-            let av = eval_in(a, env, globals, fuel, depth - 1)?;
+            let fv = eval_in(f, env, globals, metas, fuel, depth - 1)?;
+            let av = eval_in(a, env, globals, metas, fuel, depth - 1)?;
             // W-iota needs the environment (to build the IH closure), so it
             // fires here — where `env` exists — and never in `do_apply` /
             // `whnf`, which lack one (see `w_rect_env_redex`).
-            if let Some(v) = w_rect_env_redex(&fv, &av, env, globals, fuel, depth)? {
+            if let Some(v) = w_rect_env_redex(&fv, &av, env, globals, metas, fuel, depth)? {
                 return Ok(v);
             }
-            do_apply(fv, av, globals, fuel, depth - 1)
+            do_apply(fv, av, globals, metas, fuel, depth - 1)
         }
         Core::Let { val, body, .. } => {
-            let vv = eval_in(val, env, globals, fuel, depth - 1)?;
+            let vv = eval_in(val, env, globals, metas, fuel, depth - 1)?;
             let mut env2 = env.clone();
             env2.push(vv);
-            eval_in(body, &env2, globals, fuel, depth - 1)
+            eval_in(body, &env2, globals, metas, fuel, depth - 1)
         }
-        Core::Ann(e, _) => eval_in(e, env, globals, fuel, depth - 1),
-        // Holes evaluate to metas snapshotting the environment (never solved
-        // here — see `check.rs`; the snapshot makes Miller-pattern solving
-        // and the occurs check scope-correct).
-        Core::Hole { id, span } => Ok(Value::Meta { id: *id, span: *span, spine: env.clone() }),
+        Core::Ann(e, _) => eval_in(e, env, globals, metas, fuel, depth - 1),
+        // Holes resolve immediately if already assigned, otherwise evaluate to
+        // metas snapshotting the environment.
+        Core::Hole { id, span } => {
+            if let Some(resolved) = metas(*id, env) {
+                Ok(resolved)
+            } else {
+                Ok(Value::Meta { id: *id, span: *span, spine: env.clone() })
+            }
+        }
     }
 }
 
-fn do_apply(fun: Value, arg: Value, globals: &GlobalVals, fuel: &mut u32, depth: u32) -> Result<Value, EvalError> {
+fn do_apply(fun: Value, arg: Value, globals: &GlobalVals, metas: MetaLookup<'_>, fuel: &mut u32, depth: u32) -> Result<Value, EvalError> {
     if depth == 0 {
         return Err(EvalError { msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)".to_string() });
     }
     match fun {
-        Value::Lam { body, .. } => body.apply_in(arg, globals, fuel, depth - 1),
+        Value::Lam { body, .. } => body.apply_in(arg, globals, metas, fuel, depth - 1),
         // Delta: a global unfolding to a lambda applies too (instantiated).
         Value::Global(g, inst) => {
             // Only unfold one step here; `whnf` loops as needed. To avoid
             // infinite regress on (impossible) cyclic globals, unfold at
             // most once per `do_apply` and leave the rest to `whnf`.
             match unfold_global(g, &inst, globals) {
-                Some(Value::Lam { body, .. }) => body.apply_in(arg, globals, fuel, depth - 1),
+                Some(Value::Lam { body, .. }) => body.apply_in(arg, globals, metas, fuel, depth - 1),
                 _ => Ok(Value::App(
                     Box::new(Value::Global(g, inst.clone())),
                     Box::new(arg),
@@ -472,7 +489,7 @@ fn do_apply(fun: Value, arg: Value, globals: &GlobalVals, fuel: &mut u32, depth:
             // Eliminator iota (see `elim_redex`): complete redexes reduce
             // (`sig_rect` / `either_rect` / `unit_rect`); otherwise
             // stuck-neutral, exactly as before.
-            if let Some(v) = elim_redex(&fun, &arg, globals, fuel, depth)? {
+            if let Some(v) = elim_redex(&fun, &arg, globals, metas, fuel, depth)? {
                 return Ok(v);
             }
             Ok(Value::App(Box::new(fun), Box::new(arg)))
@@ -495,13 +512,14 @@ fn elim_redex(
     fun: &Value,
     arg: &Value,
     globals: &GlobalVals,
+    metas: MetaLookup<'_>,
     fuel: &mut u32,
     depth: u32,
 ) -> Result<Option<Value>, EvalError> {
     if depth == 0 {
         return Err(EvalError { msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)".to_string() });
     }
-    let mut head = whnf(fun, globals, fuel)?;
+    let mut head = whnf_in(fun, globals, metas, fuel, depth)?;
     let mut args: Vec<Value> = Vec::new();
     loop {
         match head {
@@ -529,11 +547,11 @@ fn elim_redex(
                 return Ok(None);
             }
             let f = args.pop().expect("sig_rect spine has four args");
-            match whnf(arg, globals, fuel)? {
+            match whnf_in(arg, globals, metas, fuel, depth)? {
                 Value::Pair(a, b) => {
                     spend(fuel)?;
-                    let fa = do_apply(f, *a, globals, fuel, depth - 1)?;
-                    Ok(Some(do_apply(fa, *b, globals, fuel, depth - 1)?))
+                    let fa = do_apply(f, *a, globals, metas, fuel, depth - 1)?;
+                    Ok(Some(do_apply(fa, *b, globals, metas, fuel, depth - 1)?))
                 }
                 _ => Ok(None),
             }
@@ -544,14 +562,14 @@ fn elim_redex(
             }
             let g = args.pop().expect("either_rect spine has five args");
             let f = args.pop().expect("either_rect spine has five args");
-            match whnf(arg, globals, fuel)? {
+            match whnf_in(arg, globals, metas, fuel, depth)? {
                 Value::Inl(a) => {
                     spend(fuel)?;
-                    Ok(Some(do_apply(f, *a, globals, fuel, depth - 1)?))
+                    Ok(Some(do_apply(f, *a, globals, metas, fuel, depth - 1)?))
                 }
                 Value::Inr(b) => {
                     spend(fuel)?;
-                    Ok(Some(do_apply(g, *b, globals, fuel, depth - 1)?))
+                    Ok(Some(do_apply(g, *b, globals, metas, fuel, depth - 1)?))
                 }
                 _ => Ok(None),
             }
@@ -561,7 +579,7 @@ fn elim_redex(
                 return Ok(None);
             }
             let b = args.pop().expect("unit_rect spine has two args");
-            match whnf(arg, globals, fuel)? {
+            match whnf_in(arg, globals, metas, fuel, depth)? {
                 Value::Pt => {
                     spend(fuel)?;
                     Ok(Some(b))
@@ -575,10 +593,10 @@ fn elim_redex(
             }
             let _h = args.pop().expect("quot_lift spine has five args");
             let f = args.pop().expect("quot_lift spine has five args");
-            match whnf(arg, globals, fuel)? {
+            match whnf_in(arg, globals, metas, fuel, depth)? {
                 Value::QuotMk(a) => {
                     spend(fuel)?;
-                    Ok(Some(do_apply(f, *a, globals, fuel, depth - 1)?))
+                    Ok(Some(do_apply(f, *a, globals, metas, fuel, depth - 1)?))
                 }
                 _ => Ok(None),
             }
@@ -589,10 +607,10 @@ fn elim_redex(
             }
             let _coh = args.pop().expect("quot_ind spine has five args");
             let f = args.pop().expect("quot_ind spine has five args");
-            match whnf(arg, globals, fuel)? {
+            match whnf_in(arg, globals, metas, fuel, depth)? {
                 Value::QuotMk(a) => {
                     spend(fuel)?;
-                    Ok(Some(do_apply(f, *a, globals, fuel, depth - 1)?))
+                    Ok(Some(do_apply(f, *a, globals, metas, fuel, depth - 1)?))
                 }
                 _ => Ok(None),
             }
@@ -635,6 +653,7 @@ fn w_rect_env_redex(
     arg: &Value,
     env: &Env,
     globals: &GlobalVals,
+    metas: MetaLookup<'_>,
     fuel: &mut u32,
     depth: u32,
 ) -> Result<Option<Value>, EvalError> {
@@ -642,7 +661,7 @@ fn w_rect_env_redex(
         return Err(EvalError { msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)".to_string() });
     }
     // Cheap syntactic filter: peel the App spine with no unfolding or fuel.
-    // Only `WRect`- or possibly-aliased `Global`-rooted spines proceed.
+    // Only `WRect`- or possibly-aliased `Global`/`Fst`/`Snd`/`Meta`-rooted spines proceed.
     let mut head: &Value = fun;
     loop {
         match head {
@@ -653,11 +672,11 @@ fn w_rect_env_redex(
         }
     }
     match head {
-        Value::WRect | Value::Global(_, _) => {}
+        Value::WRect | Value::Global(_, _) | Value::Fst(_) | Value::Snd(_) | Value::Meta { .. } => {}
         _ => return Ok(None),
     }
     // Full check with unfolding (fuel-bounded): re-peel the unfolded head.
-    let mut head_w = whnf(fun, globals, fuel)?;
+    let mut head_w = whnf_in(fun, globals, metas, fuel, depth)?;
     let mut args: Vec<Value> = Vec::new();
     loop {
         match head_w {
@@ -674,7 +693,7 @@ fn w_rect_env_redex(
         return Ok(None);
     }
     // Scrutinee canonical (unfolding for globals)?
-    let mut shead = whnf(arg, globals, fuel)?;
+    let mut shead = whnf_in(arg, globals, metas, fuel, depth)?;
     let mut sargs: Vec<Value> = Vec::new();
     loop {
         match shead {
@@ -700,25 +719,17 @@ fn w_rect_env_redex(
     if contains_meta(&w_a) || contains_meta(&w_b) || contains_meta(&w_p) || contains_meta(&w_s) || contains_meta(&f) {
         return Ok(None);
     }
-    // Quote components one level above the current environment: the IH core
-    // below binds `b`, and quoting at `level + 1` makes each `Var(l)` a
-    // `Bound` denoting level `l` past the new binder — with no explicit
-    // lift pass and no placeholder entry.
-    //
-    // The rebuilt closure is then evaluated in a *mirror* environment
-    // (`Var(i)` at position `i`), NOT in `env`: quoted indices denote
-    // absolute levels, so they resolve correctly only where entry `i`
-    // denotes level `i`. The live `env` is an evaluation chain (often
-    // holding closed entries at positions whose levels live elsewhere —
-    // e.g. `[WNat, wzero, wsucc, ...]`), so resolving quoted free variables
-    // against it silently rebinds them (a type lands in a term slot and
-    // re-inference fails downstream). Closed subvalues quote to
-    // self-contained cores and free variables quote to levels, so the
-    // mirror environment loses nothing: every quoted index resolves to the
-    // variable it names. (When `env` already mirrors levels, the mirror is
-    // identical to it, so closed-term behavior is unchanged.)
-    let level = env.len();
-    let mut qc = |v: &Value| quote(level + 1, v, globals, fuel, 0);
+    // Quote components one level above the highest free de Bruijn level (and
+    // at least `env.len()`): inside a closed closure evaluated under outer
+    // binders (from `eval` or `conv`/`quote`), `env.len()` can be smaller than
+    // the free `Var(l)` levels flowing in via arguments. Using `max_level + 1`
+    // ensures `quote_m` never clips or captures outer `Var(l)`s under `w_s`/`ih`.
+    let mut ls = Vec::new();
+    for v in [&w_a, &w_b, &w_p, &w_s, &f] {
+        free_levels_value(v, &mut ls);
+    }
+    let level = ls.into_iter().max().map(|l| l + 1).unwrap_or(0).max(env.len());
+    let mut qc = |v: &Value| quote_m(level + 1, v, globals, metas, fuel, 0);
     let ih_core = Core::Lam {
         name: "b".to_string(),
         body: Box::new(Core::app(
@@ -733,46 +744,59 @@ fn w_rect_env_redex(
     // entry: the binder's value arrives with the application, and the
     // quoted parts already account for exactly that one push).
     let mirror: Env = (0..level).map(Value::Var).collect();
-    let ih = eval_in(&ih_core, &mirror, globals, fuel, depth - 1)?;
+    let ih = eval_in(&ih_core, &mirror, globals, metas, fuel, depth - 1)?;
     // Reconstruct `s a f ih` by nested application.
     if *fuel == 0 {
         return Err(EvalError { msg: "evaluation fuel exhausted (possibly diverging term)".to_string() });
     }
     *fuel -= 1;
-    let sa = do_apply(w_s, a, globals, fuel, depth - 1)?;
-    let saf = do_apply(sa, f, globals, fuel, depth - 1)?;
-    Ok(Some(do_apply(saf, ih, globals, fuel, depth - 1)?))
+    let sa = do_apply(w_s, a, globals, metas, fuel, depth - 1)?;
+    let saf = do_apply(sa, f, globals, metas, fuel, depth - 1)?;
+    Ok(Some(do_apply(saf, ih, globals, metas, fuel, depth - 1)?))
 }
 
 /// Weak-head normal form with fuel. Unfolds `Global`s whose values are known
 /// and beta-reduces head redexes. Never fails on stuck terms; returns
 /// `EvalError` only when fuel runs out.
+#[cfg(test)]
 pub fn whnf(value: &Value, globals: &GlobalVals, fuel: &mut u32) -> Result<Value, EvalError> {
+    whnf_m(value, globals, &no_metas, fuel)
+}
+
+pub fn whnf_m(value: &Value, globals: &GlobalVals, metas: MetaLookup<'_>, fuel: &mut u32) -> Result<Value, EvalError> {
+    whnf_in(value, globals, metas, fuel, EVAL_DEPTH_LIMIT)
+}
+
+fn whnf_in(value: &Value, globals: &GlobalVals, metas: MetaLookup<'_>, fuel: &mut u32, depth: u32) -> Result<Value, EvalError> {
     let mut cur = value.clone();
     loop {
+        if depth == 0 {
+            return Err(EvalError { msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)".to_string() });
+        }
         if *fuel == 0 {
             return Err(EvalError { msg: "evaluation fuel exhausted (possibly diverging term)".to_string() });
         }
         *fuel -= 1;
         match cur {
+            Value::Meta { id, span, spine } => {
+                if let Some(resolved) = metas(id, &spine) {
+                    cur = resolved;
+                } else {
+                    return Ok(Value::Meta { id, span, spine });
+                }
+            }
             Value::App(f, a) => {
-                let head = whnf(&f, globals, fuel)?;
+                let head = whnf_in(&f, globals, metas, fuel, depth - 1)?;
                 match head {
                     Value::Lam { body, .. } => {
-                        cur = body.apply_in((*a).clone(), globals, fuel, EVAL_DEPTH_LIMIT)?;
+                        cur = body.apply_in((*a).clone(), globals, metas, fuel, depth - 1)?;
                     }
                     Value::Global(g, inst) => {
                         match unfold_global(g, &inst, globals) {
                             Some(Value::Lam { body, .. }) => {
-                                cur = body.apply_in((*a).clone(), globals, fuel, EVAL_DEPTH_LIMIT)?;
+                                cur = body.apply_in((*a).clone(), globals, metas, fuel, depth - 1)?;
                             }
-                            // Unfold non-lambda globals one step so that e.g.
-                            // `id T` where `id` is a defined function still
-                            // progresses if its value is an application chain.
-                            // If it stays stuck, rebuild the application.
                             Some(gv) => {
-                                // If unfolding made no progress (still the
-                                // same global+instance), stop.
                                 if matches!(&gv, Value::Global(g2, inst2) if *g2 == g && *inst2 == inst)
                                 {
                                     return Ok(Value::App(
@@ -780,18 +804,7 @@ pub fn whnf(value: &Value, globals: &GlobalVals, fuel: &mut u32) -> Result<Value
                                         a,
                                     ));
                                 }
-                                // Re-apply the unfolded head to the argument. (An
-                                // earlier revision compared the recombined
-                                // spine against the original application to
-                                // stop here, but that shape check is
-                                // unreachable: the head is already unfolded
-                                // (never the original global), and falling
-                                // through is correct regardless — each unfold
-                                // moves to an earlier definition (scope
-                                // forbids forward/self references), so this
-                                // loop cannot cycle; fuel bounds it anyway.)
-                                let recombined = do_apply(gv, (*a).clone(), globals, fuel, EVAL_DEPTH_LIMIT)
-                                    .map_err(|e| e)?;
+                                let recombined = do_apply(gv, (*a).clone(), globals, metas, fuel, depth - 1)?;
                                 cur = recombined;
                             }
                             None => {
@@ -802,19 +815,12 @@ pub fn whnf(value: &Value, globals: &GlobalVals, fuel: &mut u32) -> Result<Value
                             }
                         }
                     }
-                    // Nothing else applies: try eliminator iota (currently
-                    // only `sig_rect`; stuck otherwise). Routing through
-                    // `do_apply` is behavior-preserving for non-redexes (its
-                    // default arm rebuilds the application identically) and
-                    // lets redexes completed by unfolding still reduce.
-                    other => return do_apply(other, (*a).clone(), globals, fuel, EVAL_DEPTH_LIMIT),
+                    other => return do_apply(other, (*a).clone(), globals, metas, fuel, depth - 1),
                 }
             }
             Value::Global(g, inst) => {
                 match unfold_global(g, &inst, globals) {
                     Some(gv) => {
-                        // Self-loop guard (should be unreachable: scope check
-                        // forbids self/forward references, but be total).
                         if matches!(&gv, Value::Global(g2, inst2) if *g2 == g && *inst2 == inst)
                         {
                             return Ok(Value::Global(g, inst));
@@ -824,16 +830,14 @@ pub fn whnf(value: &Value, globals: &GlobalVals, fuel: &mut u32) -> Result<Value
                     _ => return Ok(Value::Global(g, inst)),
                 }
             }
-            // Iota for projections (completeness: scrutinees that only become
-            // canonical after unfolding).
             Value::Fst(p) => {
-                match whnf(&p, globals, fuel)? {
+                match whnf_in(&p, globals, metas, fuel, depth - 1)? {
                     Value::Pair(a, _) => cur = *a,
                     _ => return Ok(Value::Fst(p)),
                 }
             }
             Value::Snd(p) => {
-                match whnf(&p, globals, fuel)? {
+                match whnf_in(&p, globals, metas, fuel, depth - 1)? {
                     Value::Pair(_, b) => cur = *b,
                     _ => return Ok(Value::Snd(p)),
                 }
@@ -848,6 +852,10 @@ pub fn whnf(value: &Value, globals: &GlobalVals, fuel: &mut u32) -> Result<Value
 // ---------------------------------------------------------------------------
 
 pub fn quote(level: usize, value: &Value, globals: &GlobalVals, fuel: &mut u32, depth: u32) -> Result<Core, EvalError> {
+    quote_m(level, value, globals, &no_metas, fuel, depth)
+}
+
+pub fn quote_m(level: usize, value: &Value, globals: &GlobalVals, metas: MetaLookup<'_>, fuel: &mut u32, depth: u32) -> Result<Core, EvalError> {
     if depth > DEPTH_LIMIT {
         return Err(EvalError { msg: "quote depth limit exceeded".to_string() });
     }
@@ -855,7 +863,7 @@ pub fn quote(level: usize, value: &Value, globals: &GlobalVals, fuel: &mut u32, 
         return Err(EvalError { msg: "evaluation fuel exhausted while quoting".to_string() });
     }
     *fuel -= 1;
-    let w = whnf(value, globals, fuel)?;
+    let w = whnf_m(value, globals, metas, fuel)?;
     match w {
         Value::Var(l) => {
             if l >= level {
@@ -876,66 +884,66 @@ pub fn quote(level: usize, value: &Value, globals: &GlobalVals, fuel: &mut u32, 
         Value::Sup => Ok(Core::Sup),
         Value::WRect => Ok(Core::WRect),
         Value::Pi { name, dom, cod } => {
-            let dom_c = quote(level, &dom, globals, fuel, depth + 1)?;
+            let dom_c = quote_m(level, &dom, globals, metas, fuel, depth + 1)?;
             let fresh = Value::Var(level);
-            let cod_v = cod.apply_in(fresh, globals, fuel, EVAL_DEPTH_LIMIT)?;
-            let cod_c = quote(level + 1, &cod_v, globals, fuel, depth + 1)?;
+            let cod_v = cod.apply_in(fresh, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let cod_c = quote_m(level + 1, &cod_v, globals, metas, fuel, depth + 1)?;
             Ok(Core::Pi { name, dom: Box::new(dom_c), cod: Box::new(cod_c) })
         }
         Value::Sigma { name, dom, cod } => {
-            let dom_c = quote(level, &dom, globals, fuel, depth + 1)?;
+            let dom_c = quote_m(level, &dom, globals, metas, fuel, depth + 1)?;
             let fresh = Value::Var(level);
-            let cod_v = cod.apply_in(fresh, globals, fuel, EVAL_DEPTH_LIMIT)?;
-            let cod_c = quote(level + 1, &cod_v, globals, fuel, depth + 1)?;
+            let cod_v = cod.apply_in(fresh, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let cod_c = quote_m(level + 1, &cod_v, globals, metas, fuel, depth + 1)?;
             Ok(Core::Sigma { name, dom: Box::new(dom_c), cod: Box::new(cod_c) })
         }
         Value::Pair(a, b) => {
-            let ac = quote(level, &a, globals, fuel, depth + 1)?;
-            let bc = quote(level, &b, globals, fuel, depth + 1)?;
+            let ac = quote_m(level, &a, globals, metas, fuel, depth + 1)?;
+            let bc = quote_m(level, &b, globals, metas, fuel, depth + 1)?;
             Ok(Core::Pair(Box::new(ac), Box::new(bc)))
         }
         Value::Either(a, b) => {
-            let ac = quote(level, &a, globals, fuel, depth + 1)?;
-            let bc = quote(level, &b, globals, fuel, depth + 1)?;
+            let ac = quote_m(level, &a, globals, metas, fuel, depth + 1)?;
+            let bc = quote_m(level, &b, globals, metas, fuel, depth + 1)?;
             Ok(Core::Either(Box::new(ac), Box::new(bc)))
         }
         Value::Inl(a) => {
-            let ac = quote(level, &a, globals, fuel, depth + 1)?;
+            let ac = quote_m(level, &a, globals, metas, fuel, depth + 1)?;
             Ok(Core::Inl(Box::new(ac)))
         }
         Value::Inr(b) => {
-            let bc = quote(level, &b, globals, fuel, depth + 1)?;
+            let bc = quote_m(level, &b, globals, metas, fuel, depth + 1)?;
             Ok(Core::Inr(Box::new(bc)))
         }
         Value::Quotient(a, r) => {
-            let ac = quote(level, &a, globals, fuel, depth + 1)?;
-            let rc = quote(level, &r, globals, fuel, depth + 1)?;
+            let ac = quote_m(level, &a, globals, metas, fuel, depth + 1)?;
+            let rc = quote_m(level, &r, globals, metas, fuel, depth + 1)?;
             Ok(Core::Quotient(Box::new(ac), Box::new(rc)))
         }
         Value::QuotMk(a) => {
-            let ac = quote(level, &a, globals, fuel, depth + 1)?;
+            let ac = quote_m(level, &a, globals, metas, fuel, depth + 1)?;
             Ok(Core::QuotMk(Box::new(ac)))
         }
         Value::QuotLift => Ok(Core::QuotLift),
         Value::QuotInd => Ok(Core::QuotInd),
         Value::QuotSound => Ok(Core::QuotSound),
         Value::Fst(p) => {
-            let pc = quote(level, &p, globals, fuel, depth + 1)?;
+            let pc = quote_m(level, &p, globals, metas, fuel, depth + 1)?;
             Ok(Core::Fst(Box::new(pc)))
         }
         Value::Snd(p) => {
-            let pc = quote(level, &p, globals, fuel, depth + 1)?;
+            let pc = quote_m(level, &p, globals, metas, fuel, depth + 1)?;
             Ok(Core::Snd(Box::new(pc)))
         }
         Value::Lam { name, body } => {
             let fresh = Value::Var(level);
-            let b = body.apply_in(fresh, globals, fuel, EVAL_DEPTH_LIMIT)?;
-            let bc = quote(level + 1, &b, globals, fuel, depth + 1)?;
+            let b = body.apply_in(fresh, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let bc = quote_m(level + 1, &b, globals, metas, fuel, depth + 1)?;
             Ok(Core::Lam { name, body: Box::new(bc) })
         }
         Value::App(f, a) => {
-            let fc = quote(level, &f, globals, fuel, depth + 1)?;
-            let ac = quote(level, &a, globals, fuel, depth + 1)?;
+            let fc = quote_m(level, &f, globals, metas, fuel, depth + 1)?;
+            let ac = quote_m(level, &a, globals, metas, fuel, depth + 1)?;
             Ok(Core::app(fc, ac))
         }
         // Metas quote back to their hole (re-elaboration resolves the same
@@ -974,6 +982,7 @@ fn value_type(
     v: &Value,
     var_types: &[Option<Value>],
     globals: &GlobalVals,
+    metas: MetaLookup<'_>,
     fuel: &mut u32,
     depth: u32,
 ) -> Result<Option<Value>, EvalError> {
@@ -984,35 +993,35 @@ fn value_type(
         Value::Var(i) => Ok(var_types.get(*i).cloned().flatten()),
         Value::Global(g, inst) => Ok(globals.type_of(*g, inst)),
         Value::App(f, a) => {
-            let Some(ft) = value_type(f, var_types, globals, fuel, depth + 1)? else {
+            let Some(ft) = value_type(f, var_types, globals, metas, fuel, depth + 1)? else {
                 return Ok(None);
             };
-            let ft = whnf(&ft, globals, fuel)?;
+            let ft = whnf_m(&ft, globals, metas, fuel)?;
             match ft {
                 Value::Pi { cod, .. } =>
-                    Ok(Some(cod.apply_in((**a).clone(), globals, fuel, EVAL_DEPTH_LIMIT)?)),
+                    Ok(Some(cod.apply_in((**a).clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?)),
                 _ => Ok(None),
             }
         }
         Value::Fst(p) => {
-            let Some(pt) = value_type(p, var_types, globals, fuel, depth + 1)? else {
+            let Some(pt) = value_type(p, var_types, globals, metas, fuel, depth + 1)? else {
                 return Ok(None);
             };
-            let pt = whnf(&pt, globals, fuel)?;
+            let pt = whnf_m(&pt, globals, metas, fuel)?;
             match pt {
                 Value::Sigma { dom, .. } => Ok(Some((*dom).clone())),
                 _ => Ok(None),
             }
         }
         Value::Snd(p) => {
-            let Some(pt) = value_type(p, var_types, globals, fuel, depth + 1)? else {
+            let Some(pt) = value_type(p, var_types, globals, metas, fuel, depth + 1)? else {
                 return Ok(None);
             };
-            let pt = whnf(&pt, globals, fuel)?;
+            let pt = whnf_m(&pt, globals, metas, fuel)?;
             match pt {
                 Value::Sigma { cod, .. } => {
                     let fst = Value::Fst(Box::new(p.as_ref().clone()));
-                    Ok(Some(cod.apply_in(fst, globals, fuel, EVAL_DEPTH_LIMIT)?))
+                    Ok(Some(cod.apply_in(fst, globals, metas, fuel, EVAL_DEPTH_LIMIT)?))
                 }
                 _ => Ok(None),
             }
@@ -1026,6 +1035,7 @@ fn is_pmct_eta_type(
     level: usize,
     var_types: &[Option<Value>],
     globals: &GlobalVals,
+    metas: MetaLookup<'_>,
     fuel: &mut u32,
     depth: u32,
     ucs: &mut Vec<Constraint>,
@@ -1033,35 +1043,36 @@ fn is_pmct_eta_type(
     if depth > DEPTH_LIMIT || contains_meta(ty) {
         return Ok(false);
     }
-    let ty = whnf(ty, globals, fuel)?;
+    let ty = whnf_m(ty, globals, metas, fuel)?;
     if contains_meta(&ty) {
         return Ok(false);
     }
     let Value::Pi { dom: pdom, cod: outer_cod, .. } = ty else {
         return Ok(false);
     };
-    let pdom = whnf(&pdom, globals, fuel)?;
+    let pdom = whnf_m(&pdom, globals, metas, fuel)?;
     let Value::Pi { cod: pdom_cod, .. } = pdom else {
         return Ok(false);
     };
-    let sort = pdom_cod.apply_in(Value::Var(level), globals, fuel, EVAL_DEPTH_LIMIT)?;
-    let sort = whnf(&sort, globals, fuel)?;
+    let sort = pdom_cod.apply_in(Value::Var(level), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+    let sort = whnf_m(&sort, globals, metas, fuel)?;
     if !matches!(sort, Value::Sort(Sort::Star)) {
         return Ok(false);
     }
-    let body = outer_cod.apply_in(Value::Var(level), globals, fuel, EVAL_DEPTH_LIMIT)?;
-    let body = whnf(&body, globals, fuel)?;
+    let body = outer_cod.apply_in(Value::Var(level), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+    let body = whnf_m(&body, globals, metas, fuel)?;
     let Value::Pi { dom, cod: inner_cod, .. } = body else {
         return Ok(false);
     };
-    let Value::App(head, arg) = *dom else {
+    let dom = whnf_m(&dom, globals, metas, fuel)?;
+    let Value::App(head, arg) = dom else {
         return Ok(false);
     };
     if !matches!(head.as_ref(), Value::Var(i) if *i == level) {
         return Ok(false);
     }
-    let result = inner_cod.apply_in(Value::Var(level + 1), globals, fuel, EVAL_DEPTH_LIMIT)?;
-    let result = whnf(&result, globals, fuel)?;
+    let result = inner_cod.apply_in(Value::Var(level + 1), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+    let result = whnf_m(&result, globals, metas, fuel)?;
     let Value::App(head2, arg2) = result else {
         return Ok(false);
     };
@@ -1077,12 +1088,13 @@ fn is_pmct_eta_type(
     }
     let mut local_types = var_types.to_vec();
     let mut local_ucs = Vec::new();
-    let eq = conv(
+    let eq = conv_m(
         level,
         &arg,
         &arg2,
         &mut local_types,
         globals,
+        metas,
         fuel,
         depth + 1,
         &mut local_ucs,
@@ -1113,11 +1125,24 @@ fn may_be_pmct(v: &Value) -> bool {
     )
 }
 
+fn is_neutral_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Var(_)
+            | Value::Global(_, _)
+            | Value::App(_, _)
+            | Value::Fst(_)
+            | Value::Snd(_)
+            | Value::Meta { .. }
+    )
+}
+
 fn pmct_eta_normalize(
     v: &Value,
     level: usize,
     var_types: &[Option<Value>],
     globals: &GlobalVals,
+    metas: MetaLookup<'_>,
     fuel: &mut u32,
     depth: u32,
     ucs: &mut Vec<Constraint>,
@@ -1125,8 +1150,8 @@ fn pmct_eta_normalize(
     if depth > DEPTH_LIMIT {
         return Ok(v.clone());
     }
-    if let Some(ty) = value_type(v, var_types, globals, fuel, depth + 1)? {
-        if is_pmct_eta_type(&ty, level, var_types, globals, fuel, depth + 1, ucs)? {
+    if let Some(ty) = value_type(v, var_types, globals, metas, fuel, depth + 1)? {
+        if is_pmct_eta_type(&ty, level, var_types, globals, metas, fuel, depth + 1, ucs)? {
             return Ok(identity_value(2));
         }
     }
@@ -1139,35 +1164,50 @@ fn pmct_eta_normalize(
     if args.is_empty() {
         return Ok(v.clone());
     }
-    if let Some(ty) = value_type(head, var_types, globals, fuel, depth + 1)? {
-        if is_pmct_eta_type(&ty, level, var_types, globals, fuel, depth + 1, ucs)? {
+    if let Some(ty) = value_type(head, var_types, globals, metas, fuel, depth + 1)? {
+        if is_pmct_eta_type(&ty, level, var_types, globals, metas, fuel, depth + 1, ucs)? {
             args.reverse();
-            return Ok(match args.len() {
-                1 => identity_value(1),
-                _ => args[1].clone(),
-            });
+            return match args.len() {
+                1 => Ok(identity_value(1)),
+                _ => {
+                    // `p P x a2 ... ak` reduces `p P x` to `x` and applies
+                    // all remaining arguments `a2 ... ak`.
+                    let mut cur = args[1].clone();
+                    for extra in &args[2..] {
+                        cur = do_apply(cur, (*extra).clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+                    }
+                    Ok(cur)
+                }
+            };
         }
     }
     Ok(v.clone())
 }
 
 /// Type-directed definitional equality with beta/delta and eta for
-/// functions, pairs, Unit, and PMCT. Every caller supplies the ambient
-/// variable-type vector (`var_types`); there is no untyped entry point.
-/// Sorts compare
-/// by *universe equality*: identical sorts hold; distinct concrete levels
-/// fail; anything involving a level variable records both-direction `<=`
-/// constraints (equality — sound wherever conversion runs) and holds.
-/// (`* <= Type(_)` cumulativity proper is the checker's subsumption, not
-/// `conv`.) `ucs` collects the recorded constraints; callers must roll them
-/// back if conversion ultimately fails (see `check.rs` checkpointing), since
-/// a failed comparison must leave no trace.
+/// functions, pairs, Unit, and PMCT.
+#[cfg(test)]
 pub fn conv(
     level: usize,
     a: &Value,
     b: &Value,
     var_types: &mut Vec<Option<Value>>,
     globals: &GlobalVals,
+    fuel: &mut u32,
+    depth: u32,
+    ucs: &mut Vec<Constraint>,
+    allow_pmct: bool,
+) -> Result<bool, EvalError> {
+    conv_m(level, a, b, var_types, globals, &no_metas, fuel, depth, ucs, allow_pmct)
+}
+
+pub fn conv_m(
+    level: usize,
+    a: &Value,
+    b: &Value,
+    var_types: &mut Vec<Option<Value>>,
+    globals: &GlobalVals,
+    metas: MetaLookup<'_>,
     fuel: &mut u32,
     depth: u32,
     ucs: &mut Vec<Constraint>,
@@ -1192,218 +1232,277 @@ pub fn conv(
     let use_pmct = allow_pmct && (may_be_pmct(a) || may_be_pmct(b));
     // NB: share fuel across both whnfs (no clones of the budget).
     let (wa, wb) = if use_pmct {
-        let a0 = pmct_eta_normalize(a, level, var_types, globals, fuel, depth, ucs)?;
-        let b0 = pmct_eta_normalize(b, level, var_types, globals, fuel, depth, ucs)?;
-        let wa = whnf(&a0, globals, fuel)?;
-        let wb = whnf(&b0, globals, fuel)?;
-        let wa = pmct_eta_normalize(&wa, level, var_types, globals, fuel, depth, ucs)?;
-        let wb = pmct_eta_normalize(&wb, level, var_types, globals, fuel, depth, ucs)?;
-        let wa = whnf(&wa, globals, fuel)?;
-        let wb = whnf(&wb, globals, fuel)?;
+        let a0 = pmct_eta_normalize(a, level, var_types, globals, metas, fuel, depth, ucs)?;
+        let b0 = pmct_eta_normalize(b, level, var_types, globals, metas, fuel, depth, ucs)?;
+        let wa = whnf_m(&a0, globals, metas, fuel)?;
+        let wb = whnf_m(&b0, globals, metas, fuel)?;
+        let wa = pmct_eta_normalize(&wa, level, var_types, globals, metas, fuel, depth, ucs)?;
+        let wb = pmct_eta_normalize(&wb, level, var_types, globals, metas, fuel, depth, ucs)?;
+        let wa = whnf_m(&wa, globals, metas, fuel)?;
+        let wb = whnf_m(&wb, globals, metas, fuel)?;
         (wa, wb)
     } else {
-        (whnf(a, globals, fuel)?, whnf(b, globals, fuel)?)
+        (whnf_m(a, globals, metas, fuel)?, whnf_m(b, globals, metas, fuel)?)
     };
-    match (wa, wb) {
-        (Value::Sort(x), Value::Sort(y)) => Ok(conv_sort_eq(x, y, ucs)),
-        (Value::Void, Value::Void) => Ok(true),
-        (Value::Absurd, Value::Absurd) => Ok(true),
-        (Value::SigRect, Value::SigRect) => Ok(true),
-        (Value::EitherRect, Value::EitherRect) => Ok(true),
-        (Value::Unit, Value::Unit) => Ok(true),
-        (Value::Pt, Value::Pt) => Ok(true),
-        (Value::UnitRect, Value::UnitRect) => Ok(true),
-        (Value::W, Value::W) => Ok(true),
-        (Value::Sup, Value::Sup) => Ok(true),
-        (Value::WRect, Value::WRect) => Ok(true),
-        (Value::Var(x), Value::Var(y)) => Ok(x == y),
+    let structural = match (&wa, &wb) {
+        (Value::Sort(x), Value::Sort(y)) => conv_sort_eq(*x, *y, ucs),
+        (Value::Void, Value::Void) => true,
+        (Value::Absurd, Value::Absurd) => true,
+        (Value::SigRect, Value::SigRect) => true,
+        (Value::EitherRect, Value::EitherRect) => true,
+        (Value::Unit, Value::Unit) => true,
+        (Value::Pt, Value::Pt) => true,
+        (Value::UnitRect, Value::UnitRect) => true,
+        (Value::W, Value::W) => true,
+        (Value::Sup, Value::Sup) => true,
+        (Value::WRect, Value::WRect) => true,
+        (Value::Var(x), Value::Var(y)) => x == y,
         (Value::Global(x, xi), Value::Global(y, yi)) => {
-            // Same definition with universe-equal instances (pairwise
-            // equality, recording both-direction constraints on variables —
-            // same contract as sorts above).
             if x != y || xi.len() != yi.len() {
-                return Ok(false);
-            }
-            for (a, b) in xi.iter().zip(yi.iter()) {
-                match (a, b) {
-                    (Level::Const(m), Level::Const(n)) => {
-                        if m != n {
-                            return Ok(false);
+                false
+            } else {
+                let mut ok = true;
+                for (a, b) in xi.iter().zip(yi.iter()) {
+                    match (a, b) {
+                        (Level::Const(m), Level::Const(n)) => {
+                            if m != n {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ if a == b => {}
+                        _ => {
+                            ucs.push(Constraint::new(*a, Rel::Le, *b));
+                            ucs.push(Constraint::new(*b, Rel::Le, *a));
                         }
                     }
-                    _ if a == b => {}
-                    _ => {
-                        ucs.push(Constraint::new(*a, Rel::Le, *b));
-                        ucs.push(Constraint::new(*b, Rel::Le, *a));
-                    }
                 }
+                ok
             }
-            Ok(true)
         }
         (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
-            if !conv(level, &d1, &d2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
+            if !conv_m(level, d1, d2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)? {
+                false
+            } else {
+                let fresh = Value::Var(level);
+                let v1 = c1.apply_in(fresh.clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+                let v2 = c2.apply_in(fresh, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+                var_types.push(Some((**d1).clone()));
+                let r = conv_m(level + 1, &v1, &v2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct);
+                var_types.pop();
+                r?
             }
-            let fresh = Value::Var(level);
-            let v1 = c1.apply_in(fresh.clone(), globals, fuel, EVAL_DEPTH_LIMIT)?;
-            let v2 = c2.apply_in(fresh, globals, fuel, EVAL_DEPTH_LIMIT)?;
-            var_types.push(Some((*d1).clone()));
-            let r = conv(level + 1, &v1, &v2, var_types, globals, fuel, depth + 1, ucs, allow_pmct);
-            var_types.pop();
-            r
         }
         (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
-            if !conv(level, &d1, &d2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
+            if !conv_m(level, d1, d2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)? {
+                false
+            } else {
+                let fresh = Value::Var(level);
+                let v1 = c1.apply_in(fresh.clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+                let v2 = c2.apply_in(fresh, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+                var_types.push(Some((**d1).clone()));
+                let r = conv_m(level + 1, &v1, &v2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct);
+                var_types.pop();
+                r?
             }
-            let fresh = Value::Var(level);
-            let v1 = c1.apply_in(fresh.clone(), globals, fuel, EVAL_DEPTH_LIMIT)?;
-            let v2 = c2.apply_in(fresh, globals, fuel, EVAL_DEPTH_LIMIT)?;
-            var_types.push(Some((*d1).clone()));
-            let r = conv(level + 1, &v1, &v2, var_types, globals, fuel, depth + 1, ucs, allow_pmct);
-            var_types.pop();
-            r
         }
         (Value::Pair(a1, b1), Value::Pair(a2, b2)) => {
-            if !conv(level, &a1, &a2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
-            }
-            conv(level, &b1, &b2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, a1, a2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
+                && conv_m(level, b1, b2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
-        // Sigma eta (definitional `p ≡ (fst p, snd p)`, like function eta and
-        // Unit eta): a pair converts with a neutral iff the components convert
-        // with the projections (iota fires on the pair side through `whnf`).
-        // Only neutrals expand — canonicals of other types stay unequal.
-        // Like the etas above, this is sound for well-typed inputs (these
-        // shape arms do not consult types, so ill-typed comparisons can
-        // over-identify; the checker only converts elaborated, well-typed
-        // terms).
-        (Value::Pair(a, b), other)
-            if matches!(
-                other,
-                Value::Var(_)
-                    | Value::Global(_, _)
-                    | Value::App(_, _)
-                    | Value::Fst(_)
-                    | Value::Snd(_)
-                    | Value::Meta { .. }
-            ) =>
-        {
-            let fa = Value::Fst(Box::new(other.clone()));
-            if !conv(level, &a, &fa, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
+        (Value::Pair(a, b), other) if is_neutral_value(other) => {
+            let type_ok = match value_type(other, var_types, globals, metas, fuel, depth + 1)? {
+                Some(ty) => matches!(whnf_m(&ty, globals, metas, fuel)?, Value::Sigma { .. }),
+                None => true,
+            };
+            if !type_ok {
+                false
+            } else {
+                let fa = Value::Fst(Box::new((*other).clone()));
+                let fb = Value::Snd(Box::new((*other).clone()));
+                conv_m(level, a, &fa, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
+                    && conv_m(level, b, &fb, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
             }
-            let fb = Value::Snd(Box::new(other));
-            conv(level, &b, &fb, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
         }
-        (other, Value::Pair(a, b))
-            if matches!(
-                other,
-                Value::Var(_)
-                    | Value::Global(_, _)
-                    | Value::App(_, _)
-                    | Value::Fst(_)
-                    | Value::Snd(_)
-                    | Value::Meta { .. }
-            ) =>
-        {
-            let fa = Value::Fst(Box::new(other.clone()));
-            if !conv(level, &fa, &a, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
+        (other, Value::Pair(a, b)) if is_neutral_value(other) => {
+            let type_ok = match value_type(other, var_types, globals, metas, fuel, depth + 1)? {
+                Some(ty) => matches!(whnf_m(&ty, globals, metas, fuel)?, Value::Sigma { .. }),
+                None => true,
+            };
+            if !type_ok {
+                false
+            } else {
+                let fa = Value::Fst(Box::new((*other).clone()));
+                let fb = Value::Snd(Box::new((*other).clone()));
+                conv_m(level, &fa, a, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
+                    && conv_m(level, &fb, b, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
             }
-            let fb = Value::Snd(Box::new(other));
-            conv(level, &fb, &b, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
         }
         (Value::Either(a1, b1), Value::Either(a2, b2)) => {
-            if !conv(level, &a1, &a2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
-            }
-            conv(level, &b1, &b2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, a1, a2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
+                && conv_m(level, b1, b2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
         (Value::Inl(a1), Value::Inl(a2)) => {
-            conv(level, &a1, &a2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, a1, a2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
         (Value::Inr(b1), Value::Inr(b2)) => {
-            conv(level, &b1, &b2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, b1, b2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
         (Value::Quotient(a1, r1), Value::Quotient(a2, r2)) => {
-            if !conv(level, &a1, &a2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
-            }
-            conv(level, &r1, &r2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, a1, a2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
+                && conv_m(level, r1, r2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
         (Value::QuotMk(a1), Value::QuotMk(a2)) => {
-            conv(level, &a1, &a2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, a1, a2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
-        (Value::QuotLift, Value::QuotLift) => Ok(true),
-        (Value::QuotInd, Value::QuotInd) => Ok(true),
-        (Value::QuotSound, Value::QuotSound) => Ok(true),
+        (Value::QuotLift, Value::QuotLift) => true,
+        (Value::QuotInd, Value::QuotInd) => true,
+        (Value::QuotSound, Value::QuotSound) => true,
         (Value::Fst(p1), Value::Fst(p2)) => {
-            conv(level, &p1, &p2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, p1, p2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
         (Value::Snd(p1), Value::Snd(p2)) => {
-            conv(level, &p1, &p2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, p1, p2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
         (Value::Lam { body: b1, .. }, Value::Lam { body: b2, .. }) => {
             let fresh = Value::Var(level);
-            let v1 = b1.apply_in(fresh.clone(), globals, fuel, EVAL_DEPTH_LIMIT)?;
-            let v2 = b2.apply_in(fresh, globals, fuel, EVAL_DEPTH_LIMIT)?;
+            let v1 = b1.apply_in(fresh.clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let v2 = b2.apply_in(fresh, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
             var_types.push(None);
-            let r = conv(level + 1, &v1, &v2, var_types, globals, fuel, depth + 1, ucs, allow_pmct);
+            let r = conv_m(level + 1, &v1, &v2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct);
             var_types.pop();
-            r
+            r?
         }
-        // Eta: lambda vs anything.
         (Value::Lam { body, .. }, other) | (other, Value::Lam { body, .. }) => {
+            let dom_ty = match value_type(other, var_types, globals, metas, fuel, depth + 1)? {
+                Some(ty) => match whnf_m(&ty, globals, metas, fuel)? {
+                    Value::Pi { dom, .. } => Some(*dom),
+                    _ => None,
+                },
+                None => None,
+            };
             let fresh = Value::Var(level);
-            let v1 = body.apply_in(fresh.clone(), globals, fuel, EVAL_DEPTH_LIMIT)?;
-            let v2 = do_apply(other, fresh, globals, fuel, EVAL_DEPTH_LIMIT)?;
-            var_types.push(None);
-            let r = conv(level + 1, &v1, &v2, var_types, globals, fuel, depth + 1, ucs, allow_pmct);
+            let v1 = body.apply_in(fresh.clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let v2 = do_apply((*other).clone(), fresh, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            var_types.push(dom_ty);
+            let r = conv_m(level + 1, &v1, &v2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct);
             var_types.pop();
-            r
+            r?
         }
-        // Unit eta (definitional uniqueness of `()`): `Pt` converts with any
-        // non-canonical term (neutrals — which may be Unit-typed). Canonical
-        // introductions of other types, sorts, and type formers stay unequal
-        // (identical pairs matched above; everything else falls below).
-        // Like function eta, this is sound for well-typed inputs — these
-        // shape arms do not consult types, so comparing ill-typed terms can
-        // over-identify (same approximation class as
-        // cumulativity-in-conversion); the checker only ever converts
-        // elaborated, well-typed terms.
-        (Value::Pt, other) | (other, Value::Pt) => {
-            match other {
-                Value::Var(_)
-                | Value::Global(_, _)
-                | Value::App(_, _)
-                | Value::Fst(_)
-                | Value::Snd(_)
-                | Value::Meta { .. } => Ok(true),
-                _ => Ok(false),
+        (Value::Pt, other) | (other, Value::Pt) if is_neutral_value(other) => {
+            match value_type(other, var_types, globals, metas, fuel, depth + 1)? {
+                Some(ty) => matches!(whnf_m(&ty, globals, metas, fuel)?, Value::Unit),
+                None => true,
             }
         }
         (Value::App(f1, a1), Value::App(f2, a2)) => {
-            if !conv(level, &f1, &f2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                return Ok(false);
-            }
-            conv(level, &a1, &a2, var_types, globals, fuel, depth + 1, ucs, allow_pmct)
+            conv_m(level, f1, f2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
+                && conv_m(level, a1, a2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)?
         }
-        // Metas (defensive: the checker's unification pre-scans for metas and
-        // solves or postpones before calling `conv`, so these arms fire only
-        // for same-unknown congruence, which holds structurally). Same unknown
-        // with pairwise-convertible spines is equal (congruence); anything
-        // else stays unequal here (unification decides solvability).
         (Value::Meta { id: i1, spine: s1, .. }, Value::Meta { id: i2, spine: s2, .. }) => {
             if i1 != i2 || s1.len() != s2.len() {
+                false
+            } else {
+                let mut ok = true;
+                for (a, b) in s1.iter().zip(s2.iter()) {
+                    if !conv_m(level, a, b, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)? {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+        }
+        _ => false,
+    };
+    if structural {
+        return Ok(true);
+    }
+    // Type-directed transitivity for Unit-eta, Sigma-eta, Pi-eta, and PMCT on
+    // neutral pairs that already failed structural equality: resolve purely by
+    // type structure so `Fst(wa) == Fst(wb)` never cycles back into `wa == wb`.
+    if is_neutral_value(&wa) && is_neutral_value(&wb) {
+        if let (Some(ta), Some(tb)) = (
+            value_type(&wa, var_types, globals, metas, fuel, depth + 1)?,
+            value_type(&wb, var_types, globals, metas, fuel, depth + 1)?,
+        ) {
+            return neutral_eta_eq(
+                level, &wa, &wb, &ta, &tb, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct,
+            );
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn neutral_eta_eq(
+    level: usize,
+    a: &Value,
+    b: &Value,
+    ta: &Value,
+    tb: &Value,
+    var_types: &mut Vec<Option<Value>>,
+    globals: &GlobalVals,
+    metas: MetaLookup<'_>,
+    fuel: &mut u32,
+    depth: u32,
+    ucs: &mut Vec<Constraint>,
+    allow_pmct: bool,
+) -> Result<bool, EvalError> {
+    if depth > DEPTH_LIMIT {
+        return Ok(false);
+    }
+    let taw = whnf_m(ta, globals, metas, fuel)?;
+    let tbw = whnf_m(tb, globals, metas, fuel)?;
+    if allow_pmct
+        && is_pmct_eta_type(&taw, level, var_types, globals, metas, fuel, depth + 1, ucs)?
+        && is_pmct_eta_type(&tbw, level, var_types, globals, metas, fuel, depth + 1, ucs)?
+    {
+        return Ok(true);
+    }
+    match (&taw, &tbw) {
+        (Value::Unit, Value::Unit) => Ok(true),
+        (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
+            if !conv_m(level, d1, d2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)? {
                 return Ok(false);
             }
-            for (a, b) in s1.iter().zip(s2.iter()) {
-                if !conv(level, a, b, var_types, globals, fuel, depth + 1, ucs, allow_pmct)? {
-                    return Ok(false);
-                }
+            let fa = Value::Fst(Box::new(a.clone()));
+            let fb = Value::Fst(Box::new(b.clone()));
+            if !neutral_eta_eq(level, &fa, &fb, d1, d2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)? {
+                return Ok(false);
             }
-            Ok(true)
+            let ca = c1.apply_in(fa, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let cb = c2.apply_in(fb, globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let sa = Value::Snd(Box::new(a.clone()));
+            let sb = Value::Snd(Box::new(b.clone()));
+            neutral_eta_eq(level, &sa, &sb, &ca, &cb, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)
+        }
+        (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
+            if !conv_m(level, d1, d2, var_types, globals, metas, fuel, depth + 1, ucs, allow_pmct)? {
+                return Ok(false);
+            }
+            let fresh = Value::Var(level);
+            let ca = c1.apply_in(fresh.clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let cb = c2.apply_in(fresh.clone(), globals, metas, fuel, EVAL_DEPTH_LIMIT)?;
+            let aa = Value::App(Box::new(a.clone()), Box::new(fresh.clone()));
+            let ab = Value::App(Box::new(b.clone()), Box::new(fresh));
+            var_types.push(Some((**d1).clone()));
+            let r = neutral_eta_eq(
+                level + 1,
+                &aa,
+                &ab,
+                &ca,
+                &cb,
+                var_types,
+                globals,
+                metas,
+                fuel,
+                depth + 1,
+                ucs,
+                allow_pmct,
+            );
+            var_types.pop();
+            r
         }
         _ => Ok(false),
     }
@@ -1439,6 +1538,83 @@ impl PartialEq for Value {
 // ---------------------------------------------------------------------------
 // Level substitution + collection (universe polymorphism instantiation)
 // ---------------------------------------------------------------------------
+
+/// Substitute de Bruijn levels (`Value::Var(l)`) through a value.
+/// Closure environments are walked recursively; closure terms only use
+/// de Bruijn indices into their environments, so substitution is
+/// capture-avoiding by construction.
+pub fn subst_vars_value(v: &Value, m: &HashMap<usize, Value>) -> Value {
+    if m.is_empty() {
+        return v.clone();
+    }
+    match v {
+        Value::Var(l) => m.get(l).cloned().unwrap_or(Value::Var(*l)),
+        Value::Global(ix, inst) => Value::Global(*ix, inst.clone()),
+        Value::Sort(s) => Value::Sort(*s),
+        Value::Void
+        | Value::Absurd
+        | Value::SigRect
+        | Value::EitherRect
+        | Value::Unit
+        | Value::Pt
+        | Value::UnitRect
+        | Value::W
+        | Value::Sup
+        | Value::WRect
+        | Value::QuotLift
+        | Value::QuotInd
+        | Value::QuotSound => v.clone(),
+        Value::Pi { name, dom, cod } => Value::Pi {
+            name: name.clone(),
+            dom: Box::new(subst_vars_value(dom, m)),
+            cod: Closure {
+                env: cod.env.iter().map(|e| subst_vars_value(e, m)).collect(),
+                term: cod.term.clone(),
+            },
+        },
+        Value::Sigma { name, dom, cod } => Value::Sigma {
+            name: name.clone(),
+            dom: Box::new(subst_vars_value(dom, m)),
+            cod: Closure {
+                env: cod.env.iter().map(|e| subst_vars_value(e, m)).collect(),
+                term: cod.term.clone(),
+            },
+        },
+        Value::Lam { name, body } => Value::Lam {
+            name: name.clone(),
+            body: Closure {
+                env: body.env.iter().map(|e| subst_vars_value(e, m)).collect(),
+                term: body.term.clone(),
+            },
+        },
+        Value::Pair(a, b) => Value::Pair(
+            Box::new(subst_vars_value(a, m)),
+            Box::new(subst_vars_value(b, m)),
+        ),
+        Value::Fst(p) => Value::Fst(Box::new(subst_vars_value(p, m))),
+        Value::Snd(p) => Value::Snd(Box::new(subst_vars_value(p, m))),
+        Value::Either(a, b) => Value::Either(
+            Box::new(subst_vars_value(a, m)),
+            Box::new(subst_vars_value(b, m)),
+        ),
+        Value::Inl(a) => Value::Inl(Box::new(subst_vars_value(a, m))),
+        Value::Inr(b) => Value::Inr(Box::new(subst_vars_value(b, m))),
+        Value::Quotient(a, r) => Value::Quotient(
+            Box::new(subst_vars_value(a, m)),
+            Box::new(subst_vars_value(r, m)),
+        ),
+        Value::QuotMk(a) => Value::QuotMk(Box::new(subst_vars_value(a, m))),
+        Value::App(f, a) => Value::App(
+            Box::new(subst_vars_value(f, m)),
+            Box::new(subst_vars_value(a, m)),
+        ),
+        Value::Meta { id, span, spine } => Value::Meta {
+            id: *id,
+            span: *span,
+            spine: spine.iter().map(|e| subst_vars_value(e, m)).collect(),
+        },
+    }
+}
 
 /// Substitute universe levels through a sort (`Var` nodes only).
 pub fn subst_level_sort(s: &Sort, m: &HashMap<u32, Level>) -> Sort {
@@ -2106,15 +2282,15 @@ mod tests {
             s_lam.clone(),
         );
         let pv = eval(&partial, &empty, &globals).unwrap();
-        let r = w_rect_env_redex(&pv, &Value::Pt, &empty, &globals, &mut fuel, EVAL_DEPTH_LIMIT).unwrap();
+        let r = w_rect_env_redex(&pv, &Value::Pt, &empty, &globals, &no_metas, &mut fuel, EVAL_DEPTH_LIMIT).unwrap();
         assert!(r.is_none());
         // Neutral scrutinee (unknown global): stuck.
         let nv = eval(&partial, &empty, &globals).unwrap();
-        let r2 = w_rect_env_redex(&nv, &Value::Global(7, Vec::new()), &empty, &globals, &mut fuel, EVAL_DEPTH_LIMIT).unwrap();
+        let r2 = w_rect_env_redex(&nv, &Value::Global(7, Vec::new()), &empty, &globals, &no_metas, &mut fuel, EVAL_DEPTH_LIMIT).unwrap();
         assert!(r2.is_none());
         // Non-W head: stuck.
         let lamv = eval(&s_lam, &empty, &globals).unwrap();
-        let r3 = w_rect_env_redex(&lamv, &Value::Pt, &empty, &globals, &mut fuel, EVAL_DEPTH_LIMIT).unwrap();
+        let r3 = w_rect_env_redex(&lamv, &Value::Pt, &empty, &globals, &no_metas, &mut fuel, EVAL_DEPTH_LIMIT).unwrap();
         assert!(r3.is_none());
     }
 
@@ -2160,7 +2336,7 @@ mod tests {
         let funv = eval(&wre, &outer, &globals).unwrap();
         let argv = eval(&sup, &outer, &globals).unwrap();
         let env2: Env = vec![Value::Void, Value::Void];
-        let r = w_rect_env_redex(&funv, &argv, &env2, &globals, &mut fuel, EVAL_DEPTH_LIMIT)
+        let r = w_rect_env_redex(&funv, &argv, &env2, &globals, &no_metas, &mut fuel, EVAL_DEPTH_LIMIT)
             .unwrap()
             .expect("canonical sup target must fire iota");
         // Peel the rebuilt stuck spine `w_rect A B P s w`; the target `w`

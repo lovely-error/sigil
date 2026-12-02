@@ -30,11 +30,15 @@ still requires.
 ## Design-level anchors (why the calculus shape is safe)
 
 - **ECC shape, by construction.** `* : Type0` with `Type(n) : Type(n+1)`
-  (`infer_sort_value`, `src/check.rs:1261`) is Luo's ECC bottom `*`
-  (Prop-analogue) under a predicative hierarchy — a calculus with a known
-  set-theoretic model and consistency proof (Luo 1994). Extensions are
-  kept inside the predicative configurations that survive in prior art
-  (Coq's `sigT`/`sum`-in-`Type`).
+  (`infer_sort_value`, `src/check.rs`) is Luo's ECC bottom `*`
+  under a predicative hierarchy. However, because `*` is impredicative and
+  supports large elimination on `Unit or Unit : *` (via `either_rect`), a
+  classical set-theoretic model **does not** apply: impredicative `*` +
+  large boolean elimination refutes classical Excluded Middle (Reynolds'
+  theorem, demonstrated in `examples/hurkens_from_em.sig`). Consistency
+  instead requires a constructive realizability / $\omega$-set / PER model
+  (as in Luo 1994 inside a constructive metatheory, with `either`/`Sigma`/`W`
+  and `Quot` interpreted without classical choice or proof irrelevance on `*`).
 - **Stratification cannot collapse.** `Type(n) : Type(n)` is rejected
   directly ✗ (`examples/fail_levels.sig`, `fail_typetype.sig`,
   `fail_pi_level.sig`) and structurally: no symbolic `Succ`/`Max` nodes
@@ -263,7 +267,8 @@ Honest boundaries of the current assurance:
    (`src/core.rs:662-665`).
 4. **Mechanization** (months, definitive): embed the core in Lean or
    Isabelle — syntax, typing, small-step reduction, Progress, Subject
-   Reduction; then consistency by model. Given the ECC shape, the
-   shortest definitive route is a set-theoretic/ω-set model following
-   Luo, into which Sigma/sums/`W`/quotients extend standardly and
-   `quot_sound` is validated as the Lean-style axiom.
+   Reduction; then consistency by model. Given impredicative `*` plus large
+   elimination on `Unit or Unit : *` (which refutes classical EM), the
+   model must be a **constructive realizability / $\omega$-set / PER model**
+   (not a classical proof-irrelevant set-theoretic model), into which
+   Sigma/sums/`W`/quotients extend and `quot_sound` is validated.
