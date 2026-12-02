@@ -72,6 +72,7 @@ pub enum TokKind {
     QuotInd, // `quot_ind` (dependent quotient eliminator; fully reserved keyword)
     QuotSound, // `quot_sound` (soundness axiom; fully reserved keyword)
     Def,
+    Rewrite,
     Let,
     In,
     Fun,
@@ -228,6 +229,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok<'_>>, LexError> {
                     let kind = match word {
                         "_" => TokKind::Underscore,
                         "def" => TokKind::Def,
+                        "rewrite" => TokKind::Rewrite,
                         "let" => TokKind::Let,
                         "in" => TokKind::In,
                         "fun" => TokKind::Fun,

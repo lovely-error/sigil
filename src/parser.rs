@@ -3,7 +3,8 @@
 //! Grammar (all safe, total, with backtracking only for the
 //! `(x : A) -> B` vs `(e : T)` paren ambiguity):
 //! ```text
-//! program := decl* EOF
+//! program := item* EOF
+//! item    := decl | "rewrite" name ";"?
 //! decl    := "def" name ":" expr "=" expr ";"?
 //! expr    := let_expr | pi_expr
 //! let_expr:= "let" name (":" expr)? "=" expr "in" expr
@@ -101,6 +102,12 @@ impl SExpr {
             | SExpr::App { span, .. } | SExpr::Let { span, .. } | SExpr::Ann { span, .. } => *span,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum SItem {
+    Def(SDecl),
+    Rewrite { name: String, name_span: Span, span: Span },
 }
 
 #[derive(Debug, Clone)]
@@ -213,21 +220,36 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub fn parse_program(&mut self) -> Result<Vec<SDecl>, ParseError> {
-        let mut decls = Vec::new();
+    pub fn parse_program(&mut self) -> Result<Vec<SItem>, ParseError> {
+        let mut items = Vec::new();
         while !self.at_end() {
             // skip stray semicolons
             if self.check(&TokKind::Semi) {
                 self.next();
                 continue;
             }
-            decls.push(self.parse_decl()?);
+            if self.check(&TokKind::Rewrite) {
+                items.push(self.parse_rewrite()?);
+            } else {
+                items.push(SItem::Def(self.parse_decl()?));
+            }
             // optional `;` separator
             if self.check(&TokKind::Semi) {
                 self.next();
             }
         }
-        Ok(decls)
+        Ok(items)
+    }
+
+    fn parse_rewrite(&mut self) -> Result<SItem, ParseError> {
+        let rw_tok = self.expect(&TokKind::Rewrite, "'rewrite'")?;
+        let name_tok = self.expect_kind(|k| matches!(k, TokKind::Ident), "theorem name")?;
+        let span = Span::new(rw_tok.span.start, name_tok.span.end);
+        Ok(SItem::Rewrite {
+            name: name_tok.text.to_string(),
+            name_span: name_tok.span,
+            span,
+        })
     }
 
     fn parse_decl(&mut self) -> Result<SDecl, ParseError> {
@@ -687,7 +709,7 @@ impl<'a> Parser<'a> {
 }
 
 /// Parse a whole program from source text.
-pub fn parse_program(src: &str) -> Result<Vec<SDecl>, ParseError> {
+pub fn parse_program(src: &str) -> Result<Vec<SItem>, ParseError> {
     use crate::lexer::lex;
     match lex(src) {
         Ok(toks) => {
@@ -758,24 +780,40 @@ mod tests {
 
     #[test]
     fn telescope_parses() {
+        let first_def = |items: Vec<SItem>| match items.into_iter().next().unwrap() {
+            SItem::Def(d) => d,
+            other => panic!("expected Def, got {other:?}"),
+        };
         // Plain form: no telescope, return type present.
-        let ds = parse_program("def a : Type0 = *;").unwrap();
-        assert!(ds[0].params.is_empty());
-        assert!(ds[0].ret.is_some());
+        let d = first_def(parse_program("def a : Type0 = *;").unwrap());
+        assert!(d.params.is_empty());
+        assert!(d.ret.is_some());
         // Telescope with return type (sugar) and without (inference).
-        let ds = parse_program("def f (x : *) (y : *) : * = x;").unwrap();
-        assert_eq!(ds[0].params.len(), 2);
-        assert_eq!(ds[0].params[0].0, "x");
-        assert!(ds[0].ret.is_some());
-        let ds = parse_program("def f (x : *) = x;").unwrap();
-        assert_eq!(ds[0].params.len(), 1);
-        assert!(ds[0].ret.is_none());
+        let d = first_def(parse_program("def f (x : *) (y : *) : * = x;").unwrap());
+        assert_eq!(d.params.len(), 2);
+        assert_eq!(d.params[0].0, "x");
+        assert!(d.ret.is_some());
+        let d = first_def(parse_program("def f (x : *) = x;").unwrap());
+        assert_eq!(d.params.len(), 1);
+        assert!(d.ret.is_none());
         // Wildcard binders allowed, like everywhere else.
         assert!(parse_program("def f (_ : *) = *;").is_ok());
         // Bare `def f = v` stays rejected (written `def f : _ = v`).
         assert!(parse_program("def f = *;").is_err());
         // Unparenthesized binders are not a telescope.
         assert!(parse_program("def f x : * = x;").is_err());
+    }
+
+    #[test]
+    fn rewrite_parses() {
+        let items = parse_program("def a : * = Unit; rewrite a;").unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], SItem::Def(d) if d.name == "a"));
+        assert!(matches!(&items[1], SItem::Rewrite { name, .. } if name == "a"));
+        // Reserved: `rewrite` cannot be used as a def or binder name.
+        assert!(parse_program("def rewrite : * = *;").is_err());
+        assert!(parse_expr("\\rewrite. rewrite").is_err());
+        assert!(parse_program("rewrite;").is_err());
     }
 
     #[test]

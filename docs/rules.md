@@ -388,6 +388,35 @@ def pmct_beta : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) ->
   \T v p P x. id_path (P v) x;
 ```
 
+## Proof-gated rewrite rules (`rewrite <name>;`)
+
+- **Trigger**: top-level `rewrite <name>;` targeting an already-checked
+  closed `def` whose type has the quantified Leibniz shape
+  `∀x̄. (P : T -> *) -> P l -> P r`. Local hypotheses never become rules.
+- **Admission pipeline** (`src/check/rewrite.rs`, `src/core/rewrite.rs`):
+  1. **Proof & scheme gate**: `<name>` must be a checked global whose
+     normalized equation mentions no constrained universe level variables.
+  2. **Extract & full normalization**: peel `∀x̄`, recognize
+     `(P : T -> *) -> P l -> P r`, reject if `l ≡ r` already holds, and
+     quote both sides to full $\beta\delta\iota R$-normal form (unfolding
+     all transparent `def`s and eliminating $\delta$-overlaps).
+  3. **Pattern hygiene & LPO orientation**: try `nf(l) ⇝ nf(r)`, then
+     `nf(r) ⇝ nf(l)`. The LHS must be rooted at a non-variable stuck neutral
+     (`w_rect`, `either_rect`, `sig_rect`, `quot_lift`, `quot_ind`,
+     `unit_rect`, `absurd`, `quot_sound`, `fst`, `snd`, or a projection
+     application spine), contain no $\beta$/$\iota$-redexes, use every
+     quantified binder `x_i` **exactly once** (left-linear and exhaustive),
+     pass the higher-order arity guard, and strictly decrease under the
+     fixed LPO precedence.
+  4. **Confluence**: verify joinability (via typed `conv_at`) of all
+     $\iota$-critical pairs on eliminator scrutinee variables in the LHS and
+     all rule-vs-rule critical pairs (including proper self-overlaps).
+- **Computation**: `EvalCtx::whnf_in` (`src/core/eval.rs`) consults active
+  rules on stuck neutral terms (including under binders, which together with
+  typed $\Pi$-$\eta$ turns pointwise equalities into definitional function
+  equalities — `examples/rewrite.sig`). A rejected `rewrite` directive fails
+  checking while leaving `<name>` valid as a theorem.
+
 ## Derived data (no rules of their own)
 
 `Nat` is not primitive: it is derived on top of the rules above, two ways

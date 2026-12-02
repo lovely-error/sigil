@@ -8,6 +8,7 @@ use super::ir::{
     EVAL_DEPTH_LIMIT, FUEL_LIMIT,
 };
 use super::quote::quote_in;
+use super::rewrite::{try_match_rule, RewriteHead};
 use super::subst::subst_level_value;
 
 /// Shared evaluation environment (globals, metavariable resolver, fuel budget).
@@ -32,7 +33,7 @@ impl<'a> EvalCtx<'a> {
         Ok(())
     }
 
-    pub(super) fn apply_closure(
+    pub fn apply_closure(
         &mut self,
         closure: &Closure,
         arg: Value,
@@ -181,7 +182,7 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    pub(super) fn do_apply(
+    pub fn do_apply(
         &mut self,
         fun: Value,
         arg: Value,
@@ -428,6 +429,10 @@ impl<'a> EvalCtx<'a> {
                         other => {
                             if let Some(reduced) = self.try_do_apply(&other, &a, depth - 1)? {
                                 cur = reduced;
+                            } else if let Some(rewritten) =
+                                self.try_rewrite_app(&other, &a, depth - 1)?
+                            {
+                                cur = rewritten;
                             } else {
                                 return Ok(Value::App(Box::new(other), a));
                             }
@@ -445,11 +450,29 @@ impl<'a> EvalCtx<'a> {
                 },
                 Value::Fst(p) => match self.whnf_in(&p, depth - 1)? {
                     Value::Pair(a, _) => cur = *a,
-                    pw => return Ok(Value::Fst(Box::new(pw))),
+                    pw => {
+                        let node = Value::Fst(Box::new(pw));
+                        if let Some(rewritten) =
+                            self.try_rewrite_proj(RewriteHead::Fst, &node, depth - 1)?
+                        {
+                            cur = rewritten;
+                        } else {
+                            return Ok(node);
+                        }
+                    }
                 },
                 Value::Snd(p) => match self.whnf_in(&p, depth - 1)? {
                     Value::Pair(_, b) => cur = *b,
-                    pw => return Ok(Value::Snd(Box::new(pw))),
+                    pw => {
+                        let node = Value::Snd(Box::new(pw));
+                        if let Some(rewritten) =
+                            self.try_rewrite_proj(RewriteHead::Snd, &node, depth - 1)?
+                        {
+                            cur = rewritten;
+                        } else {
+                            return Ok(node);
+                        }
+                    }
                 },
                 _ => return Ok(cur),
             }
@@ -458,6 +481,115 @@ impl<'a> EvalCtx<'a> {
 
     pub fn whnf(&mut self, value: &Value) -> Result<Value, EvalError> {
         self.whnf_in(value, EVAL_DEPTH_LIMIT)
+    }
+
+    /// Consult active proof-gated rewrite rules on a stuck `Value::App(fun, arg)`.
+    /// Returns `Ok(Some(reduct))` when a rule matches (re-applying any trailing args).
+    fn try_rewrite_app(
+        &mut self,
+        fun: &Value,
+        arg: &Value,
+        depth: u32,
+    ) -> Result<Option<Value>, EvalError> {
+        let globals = self.globals;
+        if globals.rules.is_empty() {
+            return Ok(None);
+        }
+        if depth == 0 {
+            return Err(EvalError {
+                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                    .to_string(),
+            });
+        }
+        let mut base = fun;
+        let mut args: Vec<&Value> = vec![arg];
+        while let Value::App(f, a) = base {
+            args.push(a.as_ref());
+            base = f.as_ref();
+        }
+        args.reverse();
+
+        match base {
+            Value::Prim(p) => {
+                let ids = globals.rules.rules_for(RewriteHead::Prim(*p));
+                for &id in ids {
+                    let rule = &globals.rules.rules()[id];
+                    if rule.spine_arity == 0 || rule.spine_arity > args.len() {
+                        continue;
+                    }
+                    let mut prefix = base.clone();
+                    for a in &args[..rule.spine_arity] {
+                        prefix = Value::App(Box::new(prefix), Box::new((*a).clone()));
+                    }
+                    if let Some(mut reduced) = try_match_rule(rule, &prefix, self, depth)? {
+                        for extra in &args[rule.spine_arity..] {
+                            reduced = self.do_apply(reduced, (*extra).clone(), depth - 1)?;
+                        }
+                        return Ok(Some(reduced));
+                    }
+                }
+            }
+            Value::Fst(_) | Value::Snd(_) => {
+                let proj_head = if matches!(base, Value::Fst(_)) {
+                    RewriteHead::Fst
+                } else {
+                    RewriteHead::Snd
+                };
+                for &id in globals.rules.rules_for(proj_head) {
+                    let rule = &globals.rules.rules()[id];
+                    if let Some(mut reduced) = try_match_rule(rule, base, self, depth)? {
+                        for extra in &args {
+                            reduced = self.do_apply(reduced, (*extra).clone(), depth - 1)?;
+                        }
+                        return Ok(Some(reduced));
+                    }
+                }
+                for &id in globals.rules.rules_for(RewriteHead::ProjApp) {
+                    let rule = &globals.rules.rules()[id];
+                    if rule.spine_arity == 0 || rule.spine_arity > args.len() {
+                        continue;
+                    }
+                    let mut prefix = base.clone();
+                    for a in &args[..rule.spine_arity] {
+                        prefix = Value::App(Box::new(prefix), Box::new((*a).clone()));
+                    }
+                    if let Some(mut reduced) = try_match_rule(rule, &prefix, self, depth)? {
+                        for extra in &args[rule.spine_arity..] {
+                            reduced = self.do_apply(reduced, (*extra).clone(), depth - 1)?;
+                        }
+                        return Ok(Some(reduced));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// Consult active proof-gated rewrite rules on a stuck `Value::Fst` or `Value::Snd`.
+    fn try_rewrite_proj(
+        &mut self,
+        head: RewriteHead,
+        node: &Value,
+        depth: u32,
+    ) -> Result<Option<Value>, EvalError> {
+        let globals = self.globals;
+        if globals.rules.is_empty() {
+            return Ok(None);
+        }
+        if depth == 0 {
+            return Err(EvalError {
+                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                    .to_string(),
+            });
+        }
+        for &id in globals.rules.rules_for(head) {
+            let rule = &globals.rules.rules()[id];
+            if let Some(reduced) = try_match_rule(rule, node, self, depth)? {
+                return Ok(Some(reduced));
+            }
+        }
+        Ok(None)
     }
 }
 

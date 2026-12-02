@@ -1592,3 +1592,457 @@ fn bare_type_mints_distinct_level_vars_on_scope() {
         other => panic!("expected Pi, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Proof-gated rewrite rules (`rewrite <name>;`)
+// ---------------------------------------------------------------------------
+
+const RW_PRELUDE: &str = r#"
+def path : (T:*) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+def id_path : (T:*) -> (v:T) -> path T v v = \T v P h. h;
+def path_symm : (T:*) -> (a:T) -> (b:T) -> path T a b -> path T b a =
+  \T a b p. p (\i. path T i a) (id_path T a);
+def path_subst : (T:*) -> (a:T) -> (b:T) -> path T a b -> (M:(T -> *)) -> M a -> M b =
+  \T a b p M v. p M v;
+def Bool : * = Unit or Unit;
+def btrue : Bool = inl ();
+def bfalse : Bool = inr ();
+def bnot : Bool -> Bool = \b. either_rect Unit Unit (\_. Bool) (\_. bfalse) (\_. btrue) b;
+"#;
+
+#[test]
+fn rewrite_bnot_bnot_yields_definitional_funext() {
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bnot x)) x)
+                (\u. id_path Bool (inl u))
+                (\u. id_path Bool (inr u))
+                b;
+        rewrite bnot_bnot;
+        -- Pointwise definitional equality on open variable:
+        def open_eq : (b:Bool) -> path Bool (bnot (bnot b)) b = \b. id_path Bool b;
+        -- Definitional function equality via typed Pi-eta + rewrite under binder (no funext axiom):
+        def f : Bool -> Bool = \b. bnot (bnot b);
+        def g : Bool -> Bool = \b. b;
+        def fg_eq : path (Bool -> Bool) f g = id_path (Bool -> Bool) f;
+        -- Chained rewrites (`bnot (bnot (bnot (bnot b)))` -> `b`):
+        def quad_eq : (b:Bool) -> path Bool (bnot (bnot (bnot (bnot b)))) b = \b. id_path Bool b;
+        "#
+    );
+    let c = ok(&src);
+    assert_eq!(c.rewrite_rules().len(), 1);
+    assert_eq!(c.rewrite_rules()[0].proof_name, "bnot_bnot");
+}
+
+#[test]
+fn rewrite_auto_orients_reversed_equation() {
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def bnot_bnot_rev : (b:Bool) -> path Bool b (bnot (bnot b)) =
+          \b. either_rect Unit Unit (\x. path Bool x (bnot (bnot x)))
+                (\u. id_path Bool (inl u))
+                (\u. id_path Bool (inr u))
+                b;
+        rewrite bnot_bnot_rev;
+        def fg_eq : path (Bool -> Bool) (\b. bnot (bnot b)) (\b. b) =
+          id_path (Bool -> Bool) (\b. b);
+        "#
+    );
+    let c = ok(&src);
+    assert_eq!(c.rewrite_rules().len(), 1);
+}
+
+#[test]
+fn rewrite_w_id_eq_joins_w_rect_iota_cp() {
+    // Monomorphic W-type `WUnit := W Unit (\_. Unit)` keeps `w_id_eq` strictly left-linear
+    // (1 variable `w`) while exercising `w_rect` ι-critical-pair joinability via `w_id_eq` + Pi-eta.
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def PEq : (A:*) -> (B:*) -> ((A -> B) -> (A -> B) -> *) =
+          \A B f g. (x:A) -> path B (f x) (g x);
+        def ExtEqFun : (A:*) -> (B:*) -> * = \A B. Quot (A -> B) (PEq A B);
+        def ext_fun_app : (A:*) -> (B:*) -> ExtEqFun A B -> A -> B =
+          \A B q x. quot_lift (A -> B) (PEq A B) B (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:*) -> (B:*) -> (f:A -> B) -> (g:A -> B) -> ((x:A) -> path B (f x) (g x)) -> path (A -> B) f g =
+          \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B)
+            (quot_sound (A -> B) (PEq A B) f g p)
+            (\c. path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c))
+            (id_path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+        def WTree : * = W Bool (\_. Unit);
+        def w_id : WTree -> WTree =
+          \w. w_rect Bool (\_. Unit) (\_. WTree) (\a f ih. sup Bool (\_. Unit) a ih) w;
+        def w_id_eq : (w:WTree) -> path WTree (w_id w) w =
+          \w. w_rect Bool (\_. Unit) (\x. path WTree (w_id x) x)
+            (\a f ih. path_subst (Unit -> WTree) (\b. w_id (f b)) f
+              (fext Unit WTree (\b. w_id (f b)) f ih)
+              (\g. path WTree (sup Bool (\_. Unit) a (\b. w_id (f b))) (sup Bool (\_. Unit) a g))
+              (id_path WTree (sup Bool (\_. Unit) a (\b. w_id (f b)))))
+            w;
+        rewrite w_id_eq;
+        def w_id_fun_eq : path (WTree -> WTree) w_id (\w. w) =
+          id_path (WTree -> WTree) (\w. w);
+        "#
+    );
+    let c = ok(&src);
+    assert_eq!(c.rewrite_rules().len(), 1);
+}
+
+#[test]
+fn rewrite_quot_lift_id_joins_iota_cp() {
+    // Concrete quotient `Q := Quot Bool (\_ _. Unit)` keeps `ql_id_eq` strictly left-linear
+    // while exercising `quot_lift` ι-critical-pair joinability on `quot_mk a`.
+    let clean_src = format!(
+        r#"{RW_PRELUDE}
+        def PEq : (A:Type) -> (B:A -> *) -> ((f:(x:A) -> B x) -> (g:(x:A) -> B x) -> *) =
+          \A B f g. (x:A) -> path (B x) (f x) (g x);
+        def ExtEqFun : (A:Type) -> (B:A -> *) -> * = \A B. Quot ((x:A) -> B x) (PEq A B);
+        def ext_fun_app : (A:Type) -> (B:A -> *) -> ExtEqFun A B -> (x:A) -> B x =
+          \A B q x. quot_lift ((x:A) -> B x) (PEq A B) (B x) (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:Type) -> (B:A -> *) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x) -> ((x:A) -> path (B x) (f x) (g x)) -> path ((x:A) -> B x) f g =
+          \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B)
+            (quot_sound ((x:A) -> B x) (PEq A B) f g p)
+            (\c. path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c))
+            (id_path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+        def pmct_q1 : (T:*) -> (a:T) -> (b:T) -> path T a b -> (Q:T -> *) -> Q b -> Q a =
+          \T a b p1 Q qb. p1 (\t. Q t -> Q a) (\qa. qa) qb;
+        def pmct_eta_1 : (T:*) -> (v:T) -> (p:path T v v) -> path (path T v v) p (\P x. x) =
+          \T v p. id_path (path T v v) p;
+        def uip : (T:*) -> (a:T) -> (b:T) -> (p1:path T a b) -> (p2:path T a b) -> path (path T a b) p1 p2 =
+          \T a b p1 p2.
+            fext (T -> *) (\P. P a -> P b) p1 p2
+              (\P. fext (P a) (\_. P b) (p1 P) (p2 P)
+                (\x.
+                  let f1 : path T a a = \Q y. pmct_q1 T a b p1 Q (p1 Q y) in
+                  let f2 : path T b b = \Q y. p2 Q (pmct_q1 T a b p1 Q y) in
+                  let h_a : path (P a) (pmct_q1 T a b p1 P (p1 P x)) x =
+                    path_subst (path T a a) (\Q y. y) f1
+                      (path_symm (path T a a) f1 (\Q y. y) (pmct_eta_1 T a f1))
+                      (\g. path (P a) (g P x) x) (id_path (P a) x) in
+                  let h_b : path (P b) (p2 P (pmct_q1 T a b p1 P (p1 P x))) (p1 P x) =
+                    path_subst (path T b b) (\Q y. y) f2
+                      (path_symm (path T b b) f2 (\Q y. y) (pmct_eta_1 T b f2))
+                      (\g. path (P b) (g P (p1 P x)) (p1 P x)) (id_path (P b) (p1 P x)) in
+                  path_symm (P b) (p2 P x) (p1 P x)
+                    (path_subst (P a) (pmct_q1 T a b p1 P (p1 P x)) x h_a
+                      (\z. path (P b) (p2 P z) (p1 P x)) h_b)));
+        def Q : * = Quot Bool (\_ _. Unit);
+        def ql_id : Q -> Q =
+          \q. quot_lift Bool (\_ _. Unit) Q (\a. quot_mk a) (\a b r. quot_sound Bool (\_ _. Unit) a b r) q;
+        def ql_id_eq : (q:Q) -> path Q (ql_id q) q =
+          \q. quot_ind Bool (\_ _. Unit) (\x. path Q (ql_id x) x)
+            (\a. id_path Q (quot_mk a))
+            (\a b r. uip Q (quot_mk b) (quot_mk b)
+              (quot_sound Bool (\_ _. Unit) a b r (\x. path Q (ql_id x) x) (id_path Q (quot_mk a)))
+              (id_path Q (quot_mk b)))
+            q;
+        rewrite ql_id_eq;
+        def ql_id_fun : path (Q -> Q) ql_id (\q. q) =
+          id_path (Q -> Q) (\q. q);
+        "#
+    );
+    let c = ok(&clean_src);
+    assert_eq!(c.rewrite_rules().len(), 1);
+}
+
+#[test]
+fn rewrite_rejects_commutativity_and_keeps_theorem_valid() {
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def bor : Bool -> Bool -> Bool =
+          \a b. either_rect Unit Unit (\_. Bool) (\_. btrue) (\_. b) a;
+        def bor_comm : (a:Bool) -> (b:Bool) -> path Bool (bor a b) (bor b a) =
+          \a b. either_rect Unit Unit (\x. path Bool (bor x b) (bor b x))
+            (\_. either_rect Unit Unit (\y. path Bool btrue (bor y btrue))
+                   (\_. id_path Bool btrue) (\_. id_path Bool btrue) b)
+            (\_. either_rect Unit Unit (\y. path Bool y (bor y bfalse))
+                   (\_. id_path Bool btrue) (\_. id_path Bool bfalse) b)
+            a;
+        rewrite bor_comm;
+        -- Rejected theorem stays valid and usable as an ordinary theorem:
+        def still_usable : (x:Bool) -> (y:Bool) -> path Bool (bor x y) (bor y x) =
+          \x y. bor_comm x y;
+        "#
+    );
+    let c = fails(&src);
+    assert!(c.rewrite_rules().is_empty());
+    assert_eq!(c.rewrites.len(), 1);
+    assert!(matches!(
+        c.rewrites[0].outcome,
+        Err(RewriteReject::Unorientable {
+            fwd: crate::core::DirectionReject::NotDecreasing,
+            rev: crate::core::DirectionReject::NotDecreasing,
+        })
+    ));
+    // Verify `still_usable` checked OK!
+    assert!(c.decls.last().unwrap().ok, "theorem after rejected rewrite should check OK");
+}
+
+#[test]
+fn rewrite_rejects_redundant_unused_void_nonlinear_and_bad_heads() {
+    use crate::core::DirectionReject;
+
+    // 1. Redundant (already holds by conversion).
+    let c1 = fails(&format!(
+        r#"{RW_PRELUDE}
+        def refl_b : (b:Bool) -> path Bool b b = \b. id_path Bool b;
+        rewrite refl_b;
+        "#
+    ));
+    assert!(matches!(c1.rewrites[0].outcome, Err(RewriteReject::AlreadyConvertible)));
+
+    // 2. Vacuous theorem with unused `v : Void` binder — MUST be rejected for soundness!
+    let c2 = fails(&format!(
+        r#"{RW_PRELUDE}
+        def vacuous : (v:Void) -> (b:Bool) -> path Bool (bnot (bnot b)) (bnot b) =
+          \v b. absurd (path Bool (bnot (bnot b)) (bnot b)) v;
+        rewrite vacuous;
+        "#
+    ));
+    assert!(matches!(
+        c2.rewrites[0].outcome,
+        Err(RewriteReject::Unorientable { fwd: DirectionReject::UnusedBinder(0), .. })
+    ));
+
+    // 3. Non-linear LHS (`band b b = b`, where `band` uses `b` twice).
+    let c3 = fails(&format!(
+        r#"{RW_PRELUDE}
+        def band : Bool -> Bool -> Bool =
+          \a b. either_rect Unit Unit (\_. Bool) (\_. b) (\_. bfalse) a;
+        def band_idem : (b:Bool) -> path Bool (band b b) b =
+          \b. either_rect Unit Unit (\x. path Bool (band x x) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        rewrite band_idem;
+        "#
+    ));
+    assert!(matches!(
+        c3.rewrites[0].outcome,
+        Err(RewriteReject::Unorientable { fwd: DirectionReject::NonLinearVar(0), .. })
+    ));
+
+    // 4. Constructor head (`quot_mk (inl ()) = quot_mk (inr ())`).
+    let c4 = fails(&format!(
+        r#"{RW_PRELUDE}
+        def Q : * = Quot Bool (\_ _. Unit);
+        def cls_eq : path Q (quot_mk btrue : Q) (quot_mk bfalse : Q) =
+          quot_sound Bool (\_ _. Unit) btrue bfalse ();
+        rewrite cls_eq;
+        "#
+    ));
+    assert!(matches!(
+        c4.rewrites[0].outcome,
+        Err(RewriteReject::Unorientable {
+            fwd: DirectionReject::InvalidHead,
+            rev: DirectionReject::InvalidHead,
+        })
+    ));
+
+    // 5. Variable head (`f (absurd Bool v) = absurd Bool v`).
+    let c5 = fails(&format!(
+        r#"{RW_PRELUDE}
+        def var_head : (f:Bool -> Bool) -> (v:Void) -> path Bool (f (absurd Bool v)) (absurd Bool v) =
+          \f v. absurd (path Bool (f (absurd Bool v)) (absurd Bool v)) v;
+        rewrite var_head;
+        "#
+    ));
+    assert!(matches!(
+        c5.rewrites[0].outcome,
+        Err(RewriteReject::Unorientable {
+            fwd: DirectionReject::InvalidHead,
+            rev: DirectionReject::UnusedBinder(0),
+        })
+    ));
+}
+
+#[test]
+fn rewrite_rejects_non_joinable_iota_cp() {
+    // On `WNat = W Bool Bf`, `copy w = w` (`nat_rec WNat wzero wsucc w = w`) is provable
+    // by `nat_ind`, but `w_rect` ι-reduces on `sup Bool Bf a f` for abstract `a : Bool`
+    // into a stuck `either_rect ... a ...` that does NOT join with `sup Bool Bf a f`.
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def Bf : Bool -> * = \b. either_rect Unit Unit (\_. *) (\_. Void) (\_. Unit) b;
+        def WNat : * = W Bool Bf;
+        def wzero : WNat = sup Bool Bf (inl ()) (\x. absurd WNat x);
+        def wsucc : WNat -> WNat = \n. sup Bool Bf (inr ()) (\_. n);
+        def copy : WNat -> WNat =
+          \w. w_rect Bool Bf (\_. WNat)
+                (\a f ih. either_rect Unit Unit (\a2. ((b:Bf a2) -> WNat) -> WNat)
+                            (\u ih2. wzero)
+                            (\u ih2. wsucc (ih2 ()))
+                            a ih)
+                w;
+        def ueta : (u:Unit) -> path Unit u () = \u. id_path Unit u;
+        def PEq : (A:*) -> (B:*) -> ((A -> B) -> (A -> B) -> *) =
+          \A B f g. (x:A) -> path B (f x) (g x);
+        def ExtEqFun : (A:*) -> (B:*) -> * = \A B. Quot (A -> B) (PEq A B);
+        def ext_fun_app : (A:*) -> (B:*) -> ExtEqFun A B -> A -> B =
+          \A B q x. quot_lift (A -> B) (PEq A B) B (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:*) -> (B:*) -> (f:A -> B) -> (g:A -> B) -> ((x:A) -> path B (f x) (g x)) -> path (A -> B) f g =
+          \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B)
+            (quot_sound (A -> B) (PEq A B) f g p)
+            (\c. path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c))
+            (id_path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+        def inlT : (P:WNat -> *) -> P wzero -> (f:Void -> WNat) -> (u:Unit) -> P (sup Bool Bf (inl u) f) =
+          \P z f u. path_subst Unit () u (path_symm Unit u () (ueta u)) (\u2. P (sup Bool Bf (inl u2) f))
+            (path_subst (Void -> WNat) (\x. absurd WNat x) f
+              (path_symm (Void -> WNat) f (\x. absurd WNat x)
+                (fext Void WNat f (\x. absurd WNat x) (\x. absurd (path WNat (f x) (absurd WNat x)) x)))
+              (\g. P (sup Bool Bf (inl () : Bool) g)) z);
+        def inrT : (P:WNat -> *) -> ((n:WNat) -> P n -> P (wsucc n)) -> (f:Unit -> WNat) -> ((u:Unit) -> P (f u)) -> (u:Unit) -> P (sup Bool Bf (inr u) f) =
+          \P st f ih u. path_subst Unit () u (path_symm Unit u () (ueta u)) (\u2. P (sup Bool Bf (inr u2) f))
+            (path_subst (Unit -> WNat) (\_. f ()) f
+              (fext Unit WNat (\_. f ()) f (\u2. path_symm WNat (f ()) (f u2)
+                (path_subst Unit u2 () (ueta u2) (\u3. path WNat (f u3) (f ())) (id_path WNat (f ())))))
+              (\g. P (sup Bool Bf (inr () : Bool) g)) (st (f ()) (ih ())));
+        def congr_succ : (a:WNat) -> (b:WNat) -> path WNat a b -> path WNat (wsucc a) (wsucc b) =
+          \a b p P h. p (\x. P (wsucc x)) h;
+        def copy_id : (w:WNat) -> path WNat (copy w) w =
+          \w. w_rect Bool Bf (\x. path WNat (copy x) x)
+                (\a f ih. either_rect Unit Unit
+                  (\a2. (f2:Bf a2 -> WNat) -> ((b:Bf a2) -> path WNat (copy (f2 b)) (f2 b)) -> path WNat (copy (sup Bool Bf a2 f2)) (sup Bool Bf a2 f2))
+                  (\u f2 ih2. inlT (\x. path WNat (copy x) x) (id_path WNat wzero) f2 u)
+                  (\u f2 ih2. inrT (\x. path WNat (copy x) x) (\n ih3. congr_succ (copy n) n ih3) f2 ih2 u)
+                  a f ih)
+                w;
+        rewrite copy_id;
+        "#
+    );
+    let c = fails(&src);
+    assert!(c.rewrite_rules().is_empty());
+    assert!(matches!(
+        c.rewrites[0].outcome,
+        Err(RewriteReject::NonJoinableIotaCp { scrutinee_var: 0, ctor: "sup" })
+    ));
+}
+
+#[test]
+fn rewrite_rule_vs_rule_joinable_and_non_joinable_overlaps() {
+    // 1. Joinable overlap: `bnot (bnot b) ~> b` AND `bnot (bnot (bnot b)) ~> bnot b`?
+    // Even better: `fst_either` + `bnot_bnot` on `either_rect`!
+    // Or `bnot_bnot` + `bnot_const`: `bor_true_r : bor b btrue ~> btrue` and `bnot_bnot : bnot (bnot b) ~> b`
+    // overlap on `bor (bnot (bnot b)) btrue` (trivially disjoint? No, nested: `bnot (bnot (bor b btrue))`!).
+    // Better: two rules with overlapping `EitherRect` patterns:
+    //   R1: `bnot (bnot b) ~> b`
+    //   R2: `bid (bnot (bnot b)) ~> b` where `bid b = either_rect ... (\_. btrue) (\_. bfalse) b`
+    //   Overlap: R1 fires inside R2 -> `bid b` vs `b`, which do NOT join unless `bid b ~> b` is also registered!
+    let non_joinable = format!(
+        r#"{RW_PRELUDE}
+        def bid : Bool -> Bool = \b. either_rect Unit Unit (\_. Bool) (\_. btrue) (\_. bfalse) b;
+        def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bnot x)) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        def bid_bnot_bnot : (b:Bool) -> path Bool (bid (bnot (bnot b))) b =
+          \b. either_rect Unit Unit (\x. path Bool (bid (bnot (bnot x))) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        rewrite bnot_bnot;
+        rewrite bid_bnot_bnot;
+        "#
+    );
+    // Note: `bid_bnot_bnot` reduces to `bid b = b` during Gate 1 normalization because `bnot_bnot`
+    // is already active! That tests normalization against active rules too.
+    // To produce an actual *unnormalized* overlap between R1 and R2, register `bid_bnot_bnot` FIRST,
+    // and THEN register `bnot_bnot`:
+    let _ = non_joinable;
+    let non_joinable_ordered = format!(
+        r#"{RW_PRELUDE}
+        def bid : Bool -> Bool = \b. either_rect Unit Unit (\_. Bool) (\_. btrue) (\_. bfalse) b;
+        def bid_bnot_bnot : (b:Bool) -> path Bool (bid (bnot (bnot b))) b =
+          \b. either_rect Unit Unit (\x. path Bool (bid (bnot (bnot x))) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bnot x)) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        rewrite bid_bnot_bnot;
+        rewrite bnot_bnot;
+        "#
+    );
+    let c_bad = fails(&non_joinable_ordered);
+    assert_eq!(c_bad.rewrite_rules().len(), 1);
+    assert!(c_bad.rewrites[0].outcome.is_ok());
+    assert!(matches!(
+        &c_bad.rewrites[1].outcome,
+        Err(RewriteReject::NonJoinableRuleCp { other_rule }) if other_rule == "bid_bnot_bnot"
+    ));
+
+    // 2. Joinable overlap: register `bid_id : bid b ~> b` FIRST, then `bid_bnot_bnot`? No,
+    // register `bnot_bnot` (which overlaps itself at `bnot (bnot (bnot b))` and joins!)
+    // AND register `bid_id : bid b ~> b`, then `bnot_bnot` (disjoint/joinable):
+    // Better: R1 = `bid (bnot (bnot b)) ~> b`? Wait: if R1 = `bid b ~> b` is registered AFTER
+    // `bid_bnot_bnot`, check overlap of `bid b ~> b` at root of `bid (bnot (bnot b)) ~> b`:
+    //   Branch 1 (outer `bid_bnot_bnot`): `b`
+    //   Branch 2 (inner `bid_id` at root): `bnot (bnot b)` -> does NOT join without `bnot_bnot`!
+    // What DOES join? `bnot_bid : bnot (bid b) ~> bnot b` and `bid_id : bid b ~> b`!
+    //   Register `bnot_bid` first, then `bid_id`:
+    //   Overlap at inner `bid b` inside `bnot (bid b)`:
+    //   Branch 1 (outer `bnot_bid`): `bnot b`
+    //   Branch 2 (inner `bid_id`): `bnot b` -> JOINS!!
+    let joinable = format!(
+        r#"{RW_PRELUDE}
+        def bid : Bool -> Bool = \b. either_rect Unit Unit (\_. Bool) (\_. btrue) (\_. bfalse) b;
+        def bnot_bid : (b:Bool) -> path Bool (bnot (bid b)) (bnot b) =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bid x)) (bnot x))
+                (\_. id_path Bool bfalse) (\_. id_path Bool btrue) b;
+        def bid_id : (b:Bool) -> path Bool (bid b) b =
+          \b. either_rect Unit Unit (\x. path Bool (bid x) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        rewrite bnot_bid;
+        rewrite bid_id;
+        def test_both : (b:Bool) -> path Bool (bnot (bid b)) (bnot b) = \b. id_path Bool (bnot b);
+        def test_bid : path (Bool -> Bool) bid (\b. b) = id_path (Bool -> Bool) bid;
+        "#
+    );
+    let c_ok = ok(&joinable);
+    assert_eq!(c_ok.rewrite_rules().len(), 2);
+}
+
+#[test]
+fn rewrite_local_hypothesis_rejected_and_holes_work() {
+    // 1. Unknown/local name in `rewrite` fails with `UnknownGlobal`, and local hypotheses never rewrite.
+    let c_local = fails(&format!(
+        r#"{RW_PRELUDE}
+        def use_hyp : (p:(b:Bool) -> path Bool (bnot (bnot b)) b) -> (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \p b. id_path Bool b;
+        "#
+    ));
+    assert!(c_local.has_errors());
+
+    let c_unknown = fails(&format!(
+        r#"{RW_PRELUDE}
+        rewrite nonexistent_local;
+        "#
+    ));
+    assert!(matches!(c_unknown.rewrites[0].outcome, Err(RewriteReject::UnknownGlobal)));
+
+    // 2. Holes `_` unify cleanly under active rewrite rules.
+    ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bnot x)) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        rewrite bnot_bnot;
+        def id_bool : Bool -> Bool = \b. b;
+        def hole_rw : (b:Bool) -> path Bool (bnot (bnot b)) b = \b. id_path _ b;
+        def hole_fun : path (Bool -> Bool) (\b. bnot (bnot b)) id_bool = id_path _ id_bool;
+        "#
+    ));
+}
+
+#[test]
+fn rewrite_fst_projection_neutral_head() {
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def pair_branch : Bool -> Bool and Bool =
+          \b. either_rect Unit Unit (\_. Bool and Bool) (\_. (btrue, bfalse)) (\_. (btrue, btrue)) b;
+        def fst_pair_branch : (b:Bool) -> path Bool (fst (pair_branch b)) btrue =
+          \b. either_rect Unit Unit (\x. path Bool (fst (pair_branch x)) btrue)
+                (\_. id_path Bool btrue) (\_. id_path Bool btrue) b;
+        rewrite fst_pair_branch;
+        def fst_fun_eq : path (Bool -> Bool) (\b. fst (pair_branch b)) (\_. btrue) =
+          id_path (Bool -> Bool) (\_. btrue);
+        "#
+    );
+    let c = ok(&src);
+    assert_eq!(c.rewrite_rules().len(), 1);
+    assert_eq!(c.rewrite_rules()[0].head, crate::core::RewriteHead::Fst);
+}

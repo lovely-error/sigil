@@ -244,11 +244,15 @@ impl fmt::Display for EvalError {
 
 impl std::error::Error for EvalError {}
 
+use super::rewrite::RewriteTable;
+
 /// Values of already-checked globals, by def index. `None` = failed/unknown
 /// (never unfolded; referencing one is a scope/check error raised earlier).
 #[derive(Debug, Clone, Default)]
 pub struct GlobalVals {
     vals: Vec<Option<GlobalDef>>,
+    /// Active proof-gated rewrite rules consulted by `whnf_in` on stuck neutrals.
+    pub rules: RewriteTable,
 }
 
 /// One global definition: its value plus its scheme level-variables in
@@ -262,7 +266,7 @@ pub struct GlobalDef {
 
 impl GlobalVals {
     pub fn new() -> Self {
-        Self { vals: Vec::new() }
+        Self { vals: Vec::new(), rules: RewriteTable::new() }
     }
     pub fn push(&mut self, v: Option<GlobalDef>) {
         self.vals.push(v);

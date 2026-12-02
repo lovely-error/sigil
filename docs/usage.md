@@ -96,8 +96,33 @@ Notes:
   as `_`, internally `$wild<n>`).
 - Reserved keywords cannot be redefined as globals: `Void absurd Unit
   unit_rect W sup w_rect and or inl inr either_rect fst snd sig_rect Quot
-  quot_mk quot_lift quot_ind quot_sound Type *` and friends
+  quot_mk quot_lift quot_ind quot_sound rewrite Type *` and friends
   (`src/parser.rs` tests pin this).
+
+## Proof-gated rewrite rules
+
+Register a proven closed Leibniz equation as a definitional computation rule:
+
+```sigil
+def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b = ...;
+rewrite bnot_bnot;
+def fg_eq : path (Bool -> Bool) (\b. bnot (bnot b)) (\b. b) =
+  id_path (Bool -> Bool) (\b. b);
+```
+
+`rewrite <name>;` normalizes both sides ($\beta\delta\iota$ + active rules),
+checks non-variable neutral head, strict left-linearity (every quantified
+binder must appear exactly once in the normalized LHS), LPO orientation, and
+$\iota$-/rule-vs-rule critical-pair joinability. If rejected (e.g.
+commutativity, vacuous `Void` binders, non-joinable critical pairs), the
+directive reports a checked error while `<name>` stays valid as a theorem
+(see `examples/rewrite.sig` and `examples/fail_rewrite_*.sig`).
+
+Note: under strict left-linearity, polymorphic eliminator theorems that repeat
+explicit type arguments (e.g. `A`/`B` in `w_rect A B (\_. W A B) ...`) are
+rejected unless specialized to concrete types; similarly, `WNat = W Bool Bf`
+identities whose `w_rect` $\iota$-step exposes an `either_rect` stuck on an
+abstract `a : Bool` are rejected as non-confluent.
 
 ## Expressions
 

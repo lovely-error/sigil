@@ -8,7 +8,7 @@ use crate::core::{
 };
 use crate::lexer::Span;
 use crate::meta::contains_meta;
-use crate::parser::{SDecl, SExpr};
+use crate::parser::{SDecl, SExpr, SItem};
 use super::{Checker, Checkpoint, Ctx, Decl, Scheme};
 use super::scope::{display_name, fresh_wild};
 
@@ -23,40 +23,54 @@ struct DeclCommit {
 
 impl Checker {
     /// Check a whole program. Continues past failures (poisoning later refs).
-    pub fn check_program(&mut self, decls: Vec<SDecl>) {
-        // Duplicate top-level names are rejected up front (all later dups fail).
+    pub fn check_program(&mut self, items: Vec<SItem>) {
+        // Duplicate top-level def names are rejected up front (all later dups fail).
         let mut seen: HashMap<String, usize> = HashMap::new();
-        for (i, d) in decls.iter().enumerate() {
-            if let Some(first) = seen.get(&d.name) {
-                let _ = (i, first);
-            } else {
-                seen.insert(d.name.clone(), i);
+        let mut dup_count: HashMap<String, usize> = HashMap::new();
+        let mut def_idx = 0usize;
+        for item in &items {
+            if let SItem::Def(d) = item {
+                seen.entry(d.name.clone()).or_insert(def_idx);
+                *dup_count.entry(d.name.clone()).or_insert(0) += 1;
+                def_idx += 1;
             }
         }
-        let mut dup_count: HashMap<String, usize> = HashMap::new();
-        for d in &decls {
-            *dup_count.entry(d.name.clone()).or_insert(0) += 1;
-        }
-        for d in decls {
-            if dup_count.get(&d.name).copied().unwrap_or(0) > 1 {
-                // Only the first occurrence is checked; the rest fail.
-                let first = *seen.get(&d.name).expect("seen");
-                let this_index = self.gnames.len();
-                if self.gnames.iter().any(|n| n == &d.name) && first < this_index + 1 {
-                    // This is a repeat occurrence: record failure without checking.
-                    let dup_name = d.name.clone();
-                    self.push_failed(d.name, Core::Sort(Sort::Star), Core::Sort(Sort::Star),
-                        format!("duplicate definition '{dup_name}' (first at decl {first})"));
-                    continue;
+        for item in items {
+            match item {
+                SItem::Rewrite { name, name_span, span } => {
+                    self.check_rewrite(name, name_span, span);
+                }
+                SItem::Def(d) => {
+                    if dup_count.get(&d.name).copied().unwrap_or(0) > 1 {
+                        // Only the first occurrence is checked; the rest fail.
+                        let first = *seen.get(&d.name).expect("seen");
+                        let this_index = self.gnames.len();
+                        if self.gnames.iter().any(|n| n == &d.name) && first < this_index + 1 {
+                            // This is a repeat occurrence: record failure without checking.
+                            let dup_name = d.name.clone();
+                            self.push_failed(
+                                d.name,
+                                Core::Sort(Sort::Star),
+                                Core::Sort(Sort::Star),
+                                format!("duplicate definition '{dup_name}' (first at decl {first})"),
+                            );
+                            continue;
+                        }
+                    }
+                    // Reserved names that would clash with syntax.
+                    if matches!(d.name.as_str(), "Type" | "def" | "rewrite" | "let" | "in" | "fun")
+                    {
+                        self.push_failed(
+                            d.name,
+                            Core::Sort(Sort::Star),
+                            Core::Sort(Sort::Star),
+                            "reserved name (clashes with a keyword)".to_string(),
+                        );
+                        continue;
+                    }
+                    self.check_decl(d);
                 }
             }
-            // Reserved names that would clash with syntax.
-            if matches!(d.name.as_str(), "Type" | "def" | "let" | "in" | "fun") {
-                self.push_failed(d.name, Core::Sort(Sort::Star), Core::Sort(Sort::Star),
-                    "reserved name (clashes with a keyword)".to_string());
-                continue;
-            }
-            self.check_decl(d);
         }
     }
 

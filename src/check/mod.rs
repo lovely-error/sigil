@@ -152,6 +152,7 @@
 
 mod scope;
 mod decl;
+mod rewrite;
 mod universes;
 mod typing;
 mod unify;
@@ -162,7 +163,7 @@ mod tests;
 
 use crate::core::{
     eval_m, pretty_core, quote_m, subst_vars_value, value_type, whnf_m,
-    Closure, ConvCtx, Core, Env, EvalCtx, EvalError, GlobalVals, Sort, Value,
+    Closure, ConvCtx, Core, Env, EvalCtx, EvalError, GlobalVals, RewriteReject, Sort, Value,
     DEPTH_LIMIT, FUEL_LIMIT,
 };
 use crate::levels::{Constraint, Level, LevelSupply};
@@ -220,6 +221,15 @@ pub struct Decl {
     pub val: Core,
     pub ok: bool,
     pub error: Option<String>,
+}
+
+/// Result of a top-level `rewrite <name>;` directive.
+#[derive(Debug, Clone)]
+pub struct RewriteEntry {
+    pub name: String,
+    pub span: Span,
+    /// `Ok(rule_id)` indexes into `gvals.rules`; `Err(reason)` records why admission failed.
+    pub outcome: Result<usize, RewriteReject>,
 }
 
 /// A universe scheme: the level variables a definition was generalized over
@@ -282,6 +292,8 @@ pub struct Checker {
     failed: Vec<bool>,
     /// Checked decls in order.
     pub decls: Vec<Decl>,
+    /// Checked `rewrite <name>;` directives in source order.
+    pub rewrites: Vec<RewriteEntry>,
     wild_counter: u32,
     /// Fresh-hole supply for surface and elaboration-generated holes. Never
     /// reset or rolled back: uniqueness is forever, like `wild_counter`.
@@ -373,6 +385,7 @@ impl Checker {
             gschemes: Vec::new(),
             failed: Vec::new(),
             decls: Vec::new(),
+            rewrites: Vec::new(),
             wild_counter: 0,
             hole_supply: 0,
             levels: LevelSupply::new(),
@@ -384,7 +397,11 @@ impl Checker {
     }
 
     pub fn has_errors(&self) -> bool {
-        self.failed.iter().any(|f| *f)
+        self.failed.iter().any(|f| *f) || self.rewrites.iter().any(|r| r.outcome.is_err())
+    }
+
+    pub fn rewrite_rules(&self) -> &[crate::core::RewriteRule] {
+        self.gvals.rules.rules()
     }
 
     pub(super) fn fresh_level(&mut self) -> Level {
@@ -482,6 +499,14 @@ impl Checker {
             }
             if let Some(e) = &d.error {
                 s.push_str(&format!("  error: {e}\n"));
+            }
+        }
+        for r in &self.rewrites {
+            if let Err(reason) = &r.outcome {
+                s.push_str(&format!(
+                    "rewrite {} (FAIL)\n  error: {reason}\n",
+                    r.name,
+                ));
             }
         }
         if !self.has_errors() {

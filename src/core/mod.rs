@@ -18,6 +18,7 @@ pub mod prim;
 pub mod conv;
 pub mod subst;
 pub mod pretty;
+pub mod rewrite;
 
 #[cfg(test)]
 mod tests;
@@ -38,3 +39,8 @@ pub use subst::{
     subst_level_core, subst_level_sort, subst_level_value, subst_vars_value,
 };
 pub use pretty::{pretty_core, pretty_value};
+pub use rewrite::{
+    apply_pat_subst, classify_lhs_head, core_to_pat, has_free_local, is_admissible_prim_head,
+    lpo_gt, unify_pats, validate_direction, DirectionReject, Pat, PatUnify, RewriteHead,
+    RewriteReject, RewriteRule, RewriteTable,
+};

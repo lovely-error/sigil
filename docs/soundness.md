@@ -227,6 +227,47 @@ and the pin.
 - Conservative by design: postponement costs completeness, never
   soundness.
 
+### Proof-gated rewrite rules (`rewrite <name>;`)
+
+- **Rule**: a top-level `rewrite <name>;` directive promotes a closed,
+  already-checked theorem `∀x̄. (P : T -> *) -> P l -> P r` into a
+  computational rewrite rule `nf(l) ⇝ nf(r)` (or `nf(r) ⇝ nf(l)`) consulted
+  by `EvalCtx::whnf_in` (`src/core/eval.rs`) on stuck non-variable neutral
+  terms. A rejected directive records a checked error while leaving `<name>`
+  valid as an ordinary theorem.
+- **Premise**:
+  1. **Consistency**: every rule restates a closed theorem already checked by
+     the kernel in the empty context (nothing is postulated), and Gate 2
+     requires *every* quantified binder `x_i` in the theorem telescope to
+     appear in the normalized LHS so vacuous theorems over uninhabited types
+     (such as `v : Void`, ✗ `examples/fail_rewrite_unused_void.sig`) can
+     never become unconditional rules.
+  2. **Semantic lift**: turning a closed small-predicate Leibniz theorem
+     `(P : T -> *) -> P l -> P r` into conversion also makes `M l ≡ M r`
+     hold for large motives `M : T -> Type0`. This is sound in the
+     constructive PER / set-quotient realizability model (where closed
+     Leibniz-equal terms denote identical equivalence classes), while local
+     hypotheses remain blocked from conversion (preserving
+     ✗ `examples/fail_leib_lift.sig`).
+  3. **Confluence & termination**: normalizing both sides to full
+     $\beta\delta\iota R$-normal form eliminates $\delta$-overlaps; Gate 2
+     enforces non-variable neutral heads, redex freedom, strict
+     left-linearity, a higher-order arity guard, and a fixed well-founded
+     LPO precedence; Gate 3 verifies joinability of every $\iota$-critical
+     pair (for every eliminator scrutinee variable in LHS) and every
+     rule-vs-rule critical pair (including proper self-overlaps) via typed
+     `conv_at` (failing closed on ambiguous $\lambda$/neutral overlaps).
+     `FUEL_LIMIT` and `EVAL_DEPTH_LIMIT` remain the hard totality backstop.
+     Note: confluence of user rewrite rules combined with typed $\eta$
+     remains an open theoretical gap outside mechanized metatheory.
+- **Enforcement**: `src/core/rewrite.rs` (pattern validation, LPO, pattern
+  unification, binder-aware matching) and `src/check/rewrite.rs` (4-gate
+  admission pipeline). Pins: `examples/rewrite.sig`,
+  ✗ `examples/fail_rewrite_comm.sig`,
+  ✗ `examples/fail_rewrite_unused_void.sig`,
+  ✗ `examples/fail_rewrite_iota_cp.sig`,
+  ✗ `examples/fail_rewrite_overlap.sig`.
+
 ## The adversarial corpus (regression gates)
 
 Every known attack path is pinned; run them as part of `cargo test`
@@ -245,6 +286,7 @@ Every known attack path is pinned; run them as part of `cargo test`
 | `fail_hole*.sig`, `fail_hole_subtyping.sig` | Unchecked/meta solutions escaping, context/subtyping mismatch (`* : *`, `Type0 : Type0`, second-order spine smuggling, closed Hurkens `Void`) |
 | `fail_void.sig`, `fail_unit.sig` | Sort confusion (`() : Void`, `Unit : Unit`) |
 | `fail_either.sig` | Bare injections, non-sum scrutinees, bad motives |
+| `fail_rewrite_*.sig` | Unorientable commutativity, vacuous `Void` binder escape, non-joinable $\iota$-critical pairs, non-joinable rule-vs-rule overlaps |
 
 Plus the positive corpus (each `examples/*.sig`) doubles as an
 end-to-end exercise: `nat.sig`/`funext.sig` exercise the entire

@@ -399,3 +399,206 @@ fn sigma_eta() {
     let inl = Value::Inl(Box::new(Value::Var(0)));
     assert!(!conv_at_closed(2, &eta, &inl, &sig_ty, &mut vts, &globals));
 }
+
+#[test]
+fn rewrite_pattern_validation_and_redex_rejection() {
+    use super::rewrite::{validate_direction, DirectionReject, RewriteHead};
+    // Valid subterm-shrinking rule: `fst (fst x) ~> fst x` (arity = 1, Bound(0) = x).
+    let lhs = Core::Fst(Box::new(Core::Fst(Box::new(Core::Bound(0)))));
+    let rhs = Core::Fst(Box::new(Core::Bound(0)));
+    let (head, arity, _, _) = validate_direction(&lhs, &rhs, 1, &[]).expect("valid rule");
+    assert_eq!(head, RewriteHead::Fst);
+    assert_eq!(arity, 0);
+
+    // Variable head rejected: `f x ~> x` (`App(Bound(1), Bound(0))`).
+    let var_head = Core::app(Core::Bound(1), Core::Bound(0));
+    assert_eq!(
+        validate_direction(&var_head, &Core::Bound(0), 2, &[]).unwrap_err(),
+        DirectionReject::InvalidHead
+    );
+
+    // Constructor head rejected: `inl x ~> x`.
+    let ctor_head = Core::Inl(Box::new(Core::Bound(0)));
+    assert_eq!(
+        validate_direction(&ctor_head, &Core::Bound(0), 1, &[]).unwrap_err(),
+        DirectionReject::InvalidHead
+    );
+
+    // Unused binder rejected (soundness gate for uninhabited binders like `Void`).
+    // arity = 2: Bound(1) = v (unused), Bound(0) = x.
+    assert_eq!(
+        validate_direction(&lhs, &rhs, 2, &[]).unwrap_err(),
+        DirectionReject::UnusedBinder(0)
+    );
+
+    // Non-linear LHS rejected: `fst (x, x)`? Use `absurd x x` (no iota redex).
+    let nonlin = Core::app(Core::app(Core::Prim(Prim::Absurd), Core::Bound(0)), Core::Bound(0));
+    assert_eq!(
+        validate_direction(&nonlin, &Core::Bound(0), 1, &[]).unwrap_err(),
+        DirectionReject::NonLinearVar(0)
+    );
+
+    // β-redex in LHS rejected: `fst ((\y. y) x)`.
+    let beta_lhs = Core::Fst(Box::new(Core::app(
+        Core::Lam { name: "y".into(), body: Box::new(Core::Bound(0)) },
+        Core::Bound(0),
+    )));
+    assert_eq!(
+        validate_direction(&beta_lhs, &Core::Bound(0), 1, &[]).unwrap_err(),
+        DirectionReject::ContainsRedex
+    );
+
+    // ι-redex in LHS rejected: `fst (x, y)`.
+    let iota_lhs = Core::Fst(Box::new(Core::Pair(
+        Box::new(Core::Bound(1)),
+        Box::new(Core::Bound(0)),
+    )));
+    assert_eq!(
+        validate_direction(&iota_lhs, &Core::Bound(1), 2, &[]).unwrap_err(),
+        DirectionReject::ContainsRedex
+    );
+
+    // Higher-order arity increase rejected: `fst f ~> f f` (or `absurd A f ~> f A`).
+    let ho_lhs = Core::app(Core::app(Core::Prim(Prim::Absurd), Core::Bound(1)), Core::Bound(0));
+    let ho_rhs = Core::app(Core::Bound(0), Core::Bound(1));
+    assert_eq!(
+        validate_direction(&ho_lhs, &ho_rhs, 2, &[]).unwrap_err(),
+        DirectionReject::HigherOrderArityIncrease(1)
+    );
+}
+
+#[test]
+fn rewrite_lpo_ordering() {
+    use super::rewrite::{lpo_gt, Pat};
+    let x = Pat::Var(0);
+    let y = Pat::Var(1);
+
+    // Subterm decrease: `fst x > x`.
+    let fst_x = Pat::Fst(Box::new(x.clone()));
+    assert!(lpo_gt(&fst_x, &x));
+    assert!(!lpo_gt(&x, &fst_x));
+    assert!(!lpo_gt(&fst_x, &fst_x));
+
+    // Symmetric siblings incomparable: `fst x` vs `snd x`, `inl x` vs `inr x`.
+    let snd_x = Pat::Snd(Box::new(x.clone()));
+    assert!(!lpo_gt(&fst_x, &snd_x));
+    assert!(!lpo_gt(&snd_x, &fst_x));
+    let inl_x = Pat::Inl(Box::new(x.clone()));
+    let inr_x = Pat::Inr(Box::new(x.clone()));
+    assert!(!lpo_gt(&inl_x, &inr_x));
+    assert!(!lpo_gt(&inr_x, &inl_x));
+
+    // Eliminator > constructor: `absurd Unit x > inl x` (Wait: Absurd rank 8 > Inl rank 4).
+    let abs_ux = Pat::App(
+        Box::new(Pat::App(Box::new(Pat::Prim(Prim::Absurd)), Box::new(Pat::Prim(Prim::Unit)))),
+        Box::new(x.clone()),
+    );
+    assert!(lpo_gt(&abs_ux, &inl_x));
+    assert!(!lpo_gt(&inl_x, &abs_ux));
+
+    // Commutativity incomparable: `absurd x y` vs `absurd y x`.
+    let ab_xy = Pat::App(
+        Box::new(Pat::App(Box::new(Pat::Prim(Prim::Absurd)), Box::new(x.clone()))),
+        Box::new(y.clone()),
+    );
+    let ab_yx = Pat::App(
+        Box::new(Pat::App(Box::new(Pat::Prim(Prim::Absurd)), Box::new(y.clone()))),
+        Box::new(x.clone()),
+    );
+    assert!(!lpo_gt(&ab_xy, &ab_yx));
+    assert!(!lpo_gt(&ab_yx, &ab_xy));
+}
+
+#[test]
+fn rewrite_whnf_binder_scope_escape_and_meta_stuck() {
+    use super::rewrite::{Pat, RewriteHead, RewriteRule};
+    use crate::lexer::Span;
+
+    // Rule: `absurd (\_. x) y ~> x` (pattern var 0 inside a Lam, var 1 outside).
+    let lhs = Pat::App(
+        Box::new(Pat::App(
+            Box::new(Pat::Prim(Prim::Absurd)),
+            Box::new(Pat::Lam(Box::new(Pat::Var(0)))),
+        )),
+        Box::new(Pat::Var(1)),
+    );
+    // arity = 2 -> Var(0) is Bound(1), Var(1) is Bound(0).
+    let rhs = Core::Bound(1);
+    let mut globals = GlobalVals::new();
+    globals.rules.push(RewriteRule {
+        id: 0,
+        proof_global: 0,
+        proof_name: "test_rule".into(),
+        level_vars: vec![],
+        arity: 2,
+        var_types: vec![],
+        eq_ty: Core::Sort(Sort::Star),
+        head: RewriteHead::Prim(Prim::Absurd),
+        spine_arity: 2,
+        lhs,
+        rhs,
+    });
+
+    // 1. Target `absurd (\_. Var(0)) Var(1)` matches and rewrites to `Var(0)`.
+    let ok_target = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::Prim(Prim::Absurd)),
+            Box::new(Value::Lam {
+                name: "_".into(),
+                body: Closure::new(vec![Value::Var(0)], Core::Bound(1)),
+            }),
+        )),
+        Box::new(Value::Var(1)),
+    );
+    let mut fuel = FUEL_LIMIT;
+    let res = whnf(&ok_target, &globals, &mut fuel).unwrap();
+    assert!(matches!(res, Value::Var(0)), "expected Var(0), got {res:?}");
+
+    // 2. Scope escape: `absurd (\z. z) Var(1)` must NOT match because `z` is the lambda's bound var.
+    let escape_target = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::Prim(Prim::Absurd)),
+            Box::new(Value::Lam {
+                name: "z".into(),
+                body: Closure::new(vec![], Core::Bound(0)),
+            }),
+        )),
+        Box::new(Value::Var(1)),
+    );
+    let mut fuel2 = FUEL_LIMIT;
+    let res2 = whnf(&escape_target, &globals, &mut fuel2).unwrap();
+    assert!(matches!(res2, Value::App(_, _)), "scope escape must stay stuck, got {res2:?}");
+
+    // 3. Unsolved Meta in structural position (`Lam`) stays stuck.
+    let meta_target = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::Prim(Prim::Absurd)),
+            Box::new(Value::Meta { id: 0, span: Span::empty(0), spine: vec![] }),
+        )),
+        Box::new(Value::Var(1)),
+    );
+    let mut fuel3 = FUEL_LIMIT;
+    let res3 = whnf(&meta_target, &globals, &mut fuel3).unwrap();
+    assert!(matches!(res3, Value::App(_, _)), "unsolved meta must stay stuck, got {res3:?}");
+
+    // 4. Over-applied spine: `(absurd (\_. (\z. z)) Var(1)) ()` rewrites and beta-reduces to `()`.
+    let over_target = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::App(
+                Box::new(Value::Prim(Prim::Absurd)),
+                Box::new(Value::Lam {
+                    name: "_".into(),
+                    body: Closure::new(
+                        vec![],
+                        Core::Lam { name: "z".into(), body: Box::new(Core::Bound(0)) },
+                    ),
+                }),
+            )),
+            Box::new(Value::Var(1)),
+        )),
+        Box::new(Value::Prim(Prim::Pt)),
+    );
+    let mut fuel4 = FUEL_LIMIT;
+    let res4 = whnf(&over_target, &globals, &mut fuel4).unwrap();
+    assert!(matches!(res4, Value::Prim(Prim::Pt)), "over-applied rule must reduce, got {res4:?}");
+}
