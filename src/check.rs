@@ -97,9 +97,8 @@
 //! motives at any level with iota `unit_rect P b () ≡ b`. `()` infers
 //! unambiguously (unlike pairs/sums there is no missing side), so it joins
 //! the neutrals; this also unlocks closed sum inhabitants (`inl ()`).
-//! Conversion identifies every neutral with `()` (definitional uniqueness —
-//! no axiom): `u : Unit` and `()` are convertible, sound for well-typed
-//! inputs (same approximation class as cumulativity-in-conversion).
+//! Conversion (`conv_at_m`) identifies every neutral at type `Unit` with `()`
+//! (definitional uniqueness — no axiom, strictly type-directed at `Unit`).
 //!
 //! ## `W` (well-founded trees — the general (co)recursion scheme)
 //! `W : (A:Type(?a)) -> (B:(A->Type(?b))) -> Type(?m)` with `?a, ?b <= ?m`;
@@ -107,12 +106,10 @@
 //! trees still live in `*`). `sup` introduction and dependent `w_rect` (all
 //! primitive constants, all args explicit, motives at any level). The iota rule
 //! `w_rect A B P s (sup A B a f) ≡ s a f (λb. w_rect A B P s (f b))` builds
-//! an induction-hypothesis closure, so unlike every other iota it needs an
-//! environment: it fires in `eval` (which has one), never in `do_apply` /
-//! `whnf` (which work on bare values). Sound and complete given fixed
-//! globals — `eval` normalizes every canonically-headed redex (unfolding the
-//! scrutinee first, so global-aliased trees count); anything left stuck has
-//! a truly neutral scrutinee that later `whnf` calls leave stuck too.
+//! its induction-hypothesis closure inside `elim_redex` (`w_rect_reduce`,
+//! quoting one level above the maximum free level in `A, B, P, s, f` into a
+//! mirror environment), so it fires uniformly across `eval`, `do_apply`, and
+//! `whnf` (including when `sup` emerges after another eliminator reduces).
 //!
 //! ## Nat, derived two ways (`examples/nat.sig`), induction included
 //! - STRUCTURAL (`WNat := W Bool Bf` with split `Bf(inl)=Void`,
@@ -152,7 +149,7 @@
 //! and `Type5` alike (pinned by tests below); conflicting requirements never
 //! meet across uses. Primitives are schematic for free (fresh variables per
 //! `infer` call, no retained constraints).
-use crate::core::{pretty_core, pretty_value, conv_m, eval, eval_m, quote_m, whnf_m, subst_level_value, subst_vars_value, level_vars_value, level_vars_constraint, Closure, Core, Env, EvalError, GlobalDef, GlobalVals, Sort, Value, FUEL_LIMIT, DEPTH_LIMIT};
+use crate::core::{pretty_core, pretty_value, conv_at_m, conv_neutral_m, conv_type_m, eval, eval_m, quote_m, value_type, whnf_m, subst_level_value, subst_vars_value, level_vars_value, level_vars_constraint, Closure, Core, Env, EvalError, GlobalDef, GlobalVals, Sort, Value, FUEL_LIMIT, DEPTH_LIMIT};
 use crate::levels::{subst_level_constraint, Constraint, Level, Rel, check_satisfiable, fresh_level_var};
 use crate::meta::{contains_meta, occurs_meta, free_levels_value};
 use crate::lexer::{Span, line_col};
@@ -282,7 +279,7 @@ fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckError> {
             // `_` are unaffected (those use `wild_counter`).
             let id = s.holes.get();
             s.holes.set(id + 1);
-            Ok(Core::Hole { id, span: *span })
+            Ok(Core::Hole { id, span: *span, spine: None })
         }
         SExpr::Sort { sort, .. } => Ok(Core::Sort(*sort)),
         SExpr::Void { .. } => Ok(Core::Void),
@@ -512,16 +509,16 @@ pub struct Checker {
     /// per-def checkpoint on failure so speculative constraints (e.g. recorded
     /// by `conv` before it returns `false`) never leak into later defs.
     ucons: RefCell<Vec<Constraint>>,
-    /// Metavariables elaborated from `_` holes, indexed by hole id (hole ids
-    /// are globally unique, so entries are never reused: checkpoint is a
-    /// length, rollback truncates — same discipline as `ucons`). `None`
-    /// entries are dense fill (ids minted at scope time may never elaborate,
-    /// e.g. inside a failed-early definition).
-    metas: RefCell<Vec<Option<MetaEntry>>>,
+    /// Metavariables elaborated from `_` holes for the current definition,
+    /// keyed by globally unique hole id. Cleared at each `check_decl` start
+    /// (no metavariable may escape a definition) and snapshotted in full by
+    /// `Checkpoint` so speculative checks roll back cleanly.
+    metas: RefCell<HashMap<u32, MetaEntry>>,
     /// Deferred conversion problems involving metas (flex-flex pairs and
     /// non-pattern flex-rigid pairs), stored alongside the checking context
-    /// so draining preserves binder types and scope.
-    postponed: RefCell<Vec<(Ctx, Value, Value)>>,
+    /// and optional comparison type so draining preserves type-directed
+    /// conversion, binder types, and scope.
+    postponed: RefCell<Vec<(Ctx, Value, Value, Option<Value>)>>,
     /// Fresh-hole supply for elaboration-generated holes (determined
     /// eta-expansion introduces inner holes). Never reset or rolled back:
     /// uniqueness is forever, like `wild_counter`.
@@ -531,11 +528,13 @@ pub struct Checker {
     source: RefCell<String>,
 }
 
-/// Per-def checkpoint: lengths of the three monotone stores.
-#[derive(Clone, Copy)]
+/// Checkpoint covering every mutable checking store: universe constraints,
+/// metavariable table (cloned so pre-existing meta assignments and metadata
+/// roll back atomically), and postponed unification equations.
+#[derive(Clone)]
 struct Checkpoint {
     ucons: usize,
-    metas: usize,
+    metas: HashMap<u32, MetaEntry>,
     postponed: usize,
 }
 
@@ -574,10 +573,13 @@ struct MetaSolution {
 struct MetaEntry {
     /// Surface location of the `_` (for typed-hole errors).
     span: Span,
-    /// The hole's type, if known (check-mode elaboration always knows it;
-    /// lazy unify contact may not — then it stays `None` and only the
-    /// span is reported).
+    /// The hole's type, if known (check-mode and `check_ty` elaboration
+    /// always know it; lazy unify contact in unit tests may not).
     ty: Option<Value>,
+    /// Checking context at the hole's creation site (where `ty` lives).
+    /// Solutions are inverted back into this context and typechecked against
+    /// `ty` before assignment.
+    origin_ctx: Option<Ctx>,
     /// Minimum context length across encounters. Solutions may only mention
     /// pattern positions below this.
     origin_len: usize,
@@ -596,7 +598,7 @@ impl Checker {
             decls: Vec::new(),
             wild_counter: 0,
             ucons: RefCell::new(Vec::new()),
-            metas: RefCell::new(Vec::new()),
+            metas: RefCell::new(HashMap::new()),
             postponed: RefCell::new(Vec::new()),
             hole_supply: Cell::new(0),
             source: RefCell::new(String::new()),
@@ -617,7 +619,7 @@ impl Checker {
         }
         let sol = {
             let metas = self.metas.borrow();
-            metas.get(id as usize).and_then(|o| o.as_ref()).and_then(|e| e.assigned.clone())
+            metas.get(&id).and_then(|e| e.assigned.clone())
         }?;
         let inst = self.instantiate_meta_sol(&sol, spine)?;
         match inst {
@@ -665,7 +667,7 @@ impl Checker {
         quote_m(level, v, &self.gvals, &|id, sp| self.resolve_meta(id, sp), fuel, 0)
     }
 
-    fn conv(
+    fn conv_type(
         &self,
         level: usize,
         a: &Value,
@@ -675,7 +677,7 @@ impl Checker {
         ucs: &mut Vec<Constraint>,
         allow_pmct: bool,
     ) -> Result<bool, EvalError> {
-        conv_m(
+        conv_type_m(
             level,
             a,
             b,
@@ -687,6 +689,76 @@ impl Checker {
             ucs,
             allow_pmct,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_at(
+        &self,
+        level: usize,
+        a: &Value,
+        b: &Value,
+        ty: &Value,
+        var_types: &mut Vec<Option<Value>>,
+        fuel: &mut u32,
+        ucs: &mut Vec<Constraint>,
+        allow_pmct: bool,
+    ) -> Result<bool, EvalError> {
+        conv_at_m(
+            level,
+            a,
+            b,
+            ty,
+            var_types,
+            &self.gvals,
+            &|id, sp| self.resolve_meta(id, sp),
+            fuel,
+            0,
+            ucs,
+            allow_pmct,
+        )
+    }
+
+    fn conv_neutral(
+        &self,
+        level: usize,
+        a: &Value,
+        b: &Value,
+        var_types: &mut Vec<Option<Value>>,
+        fuel: &mut u32,
+        ucs: &mut Vec<Constraint>,
+        allow_pmct: bool,
+    ) -> Result<Option<Value>, EvalError> {
+        conv_neutral_m(
+            level,
+            a,
+            b,
+            var_types,
+            &self.gvals,
+            &|id, sp| self.resolve_meta(id, sp),
+            fuel,
+            0,
+            ucs,
+            allow_pmct,
+        )
+    }
+
+    fn synth_value_type(
+        &self,
+        v: &Value,
+        ctx: &Ctx,
+        level: usize,
+    ) -> Result<Option<Value>, CheckError> {
+        let var_types = ctx.conv_types(level);
+        let mut fuel = FUEL_LIMIT;
+        value_type(
+            v,
+            &var_types,
+            &self.gvals,
+            &|id, sp| self.resolve_meta(id, sp),
+            &mut fuel,
+            0,
+        )
+        .map_err(CheckError::from)
     }
 
     fn apply_closure(&self, c: &Closure, arg: Value) -> Result<Value, EvalError> {
@@ -808,6 +880,11 @@ impl Checker {
     }
 
     fn check_decl(&mut self, d: SDecl) {
+        // Metavariables and postponed equations are strictly per-definition
+        // (no meta may escape a checked def); clear them before checkpointing
+        // so `Checkpoint` clones only this def's entries.
+        self.metas.borrow_mut().clear();
+        self.postponed.borrow_mut().clear();
         // Universe checkpoint: anything recorded while checking this def is
         // rolled back on failure (a failed comparison must leave no trace).
         let ckpt = self.ucheckpoint();
@@ -844,7 +921,7 @@ impl Checker {
             Err(e) => {
                 self.wild_counter = scope.wild_counter;
                 self.hole_supply.set(scope.holes.get());
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, Core::Sort(Sort::Star), Core::Sort(Sort::Star), format!("in type: {e}"));
                 return;
             }
@@ -855,7 +932,7 @@ impl Checker {
             Err(e) => {
                 self.wild_counter = scope.wild_counter;
                 self.hole_supply.set(scope.holes.get());
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, ty_core, Core::Sort(Sort::Star), format!("in value: {e}"));
                 return;
             }
@@ -873,7 +950,7 @@ impl Checker {
             Core::Hole { .. } => match self.infer(&val_core, &ctx) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.urollback(ckpt);
+                    self.urollback(&ckpt);
                     self.push_failed(name.clone(), ty_core, val_core, format!("in annotation inference: {e}"));
                     return;
                 }
@@ -881,7 +958,7 @@ impl Checker {
             _ => match self.check_ty(&ty_core, &ctx) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.urollback(ckpt);
+                    self.urollback(&ckpt);
                     self.push_failed(name.clone(), ty_core, val_core, format!("in annotation evaluation: {e}"));
                     return;
                 }
@@ -890,7 +967,7 @@ impl Checker {
         match self.is_type_value(&ty_val, &ctx) {
             Ok(_) => {}
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name.clone(), ty_core, val_core, format!("bad type annotation (not a type): {e}"));
                 return;
             }
@@ -900,14 +977,20 @@ impl Checker {
             Ok(()) => {
                 // Holes: drain postponed equations, then fail on anything
                 // still unsolved (an undetermined `_` is an error, never a
-                // recorded fact). Only then cycle-check universes and record.
+                // recorded fact) or any unresolved deferred equation. Only
+                // then cycle-check universes and record.
                 if let Err(e) = self.drain_postponed() {
-                    self.urollback(ckpt);
+                    self.urollback(&ckpt);
                     self.push_failed(name.clone(), ty_core, val_core, format!("{e}"));
                     return;
                 }
                 if let Err(e) = self.unsolved_holes() {
-                    self.urollback(ckpt);
+                    self.urollback(&ckpt);
+                    self.push_failed(name.clone(), ty_core, val_core, format!("{e}"));
+                    return;
+                }
+                if let Err(e) = self.unresolved_postponed() {
+                    self.urollback(&ckpt);
                     self.push_failed(name.clone(), ty_core, val_core, format!("{e}"));
                     return;
                 }
@@ -915,7 +998,7 @@ impl Checker {
                 // and all prior) must stay satisfiable — this is where cyclic
                 // level requirements (Hurkens-shaped) are rejected.
                 if let Err(e) = self.ucheck() {
-                    self.urollback(ckpt);
+                    self.urollback(&ckpt);
                     self.push_failed(
                         name.clone(),
                         ty_core,
@@ -943,7 +1026,7 @@ impl Checker {
                     _ => match self.eval(&ty_core, &empty2) {
                         Ok(v) => v,
                         Err(e) => {
-                            self.urollback(ckpt);
+                            self.urollback(&ckpt);
                             self.push_failed(name.clone(), ty_core, val_core, format!("internal error (re-evaluating annotation): {e}"));
                             return;
                         }
@@ -952,7 +1035,7 @@ impl Checker {
                 let val_v = match self.eval(&val_core, &empty2) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.urollback(ckpt);
+                        self.urollback(&ckpt);
                         self.push_failed(name.clone(), ty_core, val_core, format!("internal error (re-evaluating value): {e}"));
                         return;
                     }
@@ -960,7 +1043,7 @@ impl Checker {
                 let ty_v = match self.zonk_value(&ty_v) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.urollback(ckpt);
+                        self.urollback(&ckpt);
                         self.push_failed(name.clone(), ty_core, val_core, format!("internal error (zonk type): {e}"));
                         return;
                     }
@@ -968,7 +1051,7 @@ impl Checker {
                 let val_v = match self.zonk_value(&val_v) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.urollback(ckpt);
+                        self.urollback(&ckpt);
                         self.push_failed(name.clone(), ty_core, val_core, format!("internal error (zonk value): {e}"));
                         return;
                     }
@@ -978,7 +1061,7 @@ impl Checker {
                 // unknowns leaking here are a soundness bug. (After the
                 // sweep above there should be none — this is the safety net.)
                 if self.meta_leak(&ty_v) || self.meta_leak(&val_v) {
-                    self.urollback(ckpt);
+                    self.urollback(&ckpt);
                     self.push_failed(
                         name.clone(),
                         ty_core,
@@ -1011,7 +1094,7 @@ impl Checker {
                 self.decls.push(Decl { name, ty: ty_core, val: val_core, ok: true, error: None });
             }
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, ty_core, val_core, format!("{e}"));
             }
         }
@@ -1049,7 +1132,7 @@ impl Checker {
         let fail = |this: &mut Self, scope: &Scope, msg: String| {
             this.wild_counter = scope.wild_counter;
             this.hole_supply.set(scope.holes.get());
-            this.urollback(ckpt);
+            this.urollback(&ckpt);
             this.push_failed(
                 name.clone(),
                 Core::Sort(Sort::Star),
@@ -1108,7 +1191,7 @@ impl Checker {
         let body_ty = match self.infer(&body_c, &ctx) {
             Ok(v) => v,
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, Core::Sort(Sort::Star), body_c, format!("in inferred codomain body: {e}"));
                 return;
             }
@@ -1117,7 +1200,7 @@ impl Checker {
         match self.whnf(&body_ty, &mut fuel_body) {
             Ok(Value::Sort(_)) => {}
             Ok(other) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(
                     name,
                     Core::Sort(Sort::Star),
@@ -1130,7 +1213,7 @@ impl Checker {
                 return;
             }
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, Core::Sort(Sort::Star), body_c, format!("inferred codomain whnf failed: {e}"));
                 return;
             }
@@ -1141,7 +1224,7 @@ impl Checker {
         let body_ty_c = match self.quote(ctx.len(), &body_ty, &mut fuel_q) {
             Ok(c) => c,
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, Core::Sort(Sort::Star), body_c, format!("inferred codomain quote failed: {e}"));
                 return;
             }
@@ -1165,7 +1248,7 @@ impl Checker {
         let ty_v = match self.eval(&ty_core, &empty) {
             Ok(v) => v,
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, ty_core, body_c, format!("in codomain evaluation: {e}"));
                 return;
             }
@@ -1175,7 +1258,7 @@ impl Checker {
         // an annotation — the difference from `def` is only that no value
         // is checked (there is no term; the type is the whole content).
         if let Err(e) = self.is_type_value(&ty_v, &Ctx::default()) {
-            self.urollback(ckpt);
+            self.urollback(&ckpt);
             self.push_failed(name, ty_core, body_c, format!("inferred codomain is not a type: {e}"));
             return;
         }
@@ -1185,31 +1268,56 @@ impl Checker {
         match self.drain_postponed() {
             Ok(()) => {}
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, ty_core, body_c, format!("{e}"));
                 return;
             }
         }
         if let Err(e) = self.unsolved_holes() {
-            self.urollback(ckpt);
+            self.urollback(&ckpt);
+            self.push_failed(name, ty_core, body_c, format!("{e}"));
+            return;
+        }
+        if let Err(e) = self.unresolved_postponed() {
+            self.urollback(&ckpt);
             self.push_failed(name, ty_core, body_c, format!("{e}"));
             return;
         }
         if let Err(e) = self.ucheck() {
-            self.urollback(ckpt);
+            self.urollback(&ckpt);
             self.push_failed(name, ty_core, body_c, format!("universe inconsistency: {e}"));
             return;
         }
         let ty_v = match self.zonk_value(&ty_v) {
             Ok(v) => v,
             Err(e) => {
-                self.urollback(ckpt);
+                self.urollback(&ckpt);
                 self.push_failed(name, ty_core, body_c, format!("internal error (zonk type): {e}"));
                 return;
             }
         };
-        if self.meta_leak(&ty_v) {
-            self.urollback(ckpt);
+        // Evaluate and zonk the lambda-wrapped body BEFORE building the
+        // universe scheme so any level variables occurring only inside the
+        // body (e.g. polymorphic global instances or impredicative domains)
+        // are quantified alongside the type's level variables.
+        let lam_v = match self.eval(&lam_core, &empty) {
+            Ok(v) => v,
+            Err(e) => {
+                self.urollback(&ckpt);
+                self.push_failed(name, ty_core, body_c, format!("in codomain value evaluation: {e}"));
+                return;
+            }
+        };
+        let lam_v = match self.zonk_value(&lam_v) {
+            Ok(v) => v,
+            Err(e) => {
+                self.urollback(&ckpt);
+                self.push_failed(name, ty_core, body_c, format!("internal error (zonk value): {e}"));
+                return;
+            }
+        };
+        if self.meta_leak(&ty_v) || self.meta_leak(&lam_v) {
+            self.urollback(&ckpt);
             self.push_failed(
                 name,
                 ty_core,
@@ -1220,6 +1328,7 @@ impl Checker {
         }
         let mut vars: Vec<u32> = Vec::new();
         level_vars_value(&ty_v, &mut vars);
+        level_vars_value(&lam_v, &mut vars);
         // Quantify constraint-only variables as well (see the plain flow:
         // unquantified ids leak bounds across instantiations).
         let retained = self.ucons.borrow()[ckpt.ucons..].to_vec();
@@ -1227,36 +1336,6 @@ impl Checker {
             level_vars_constraint(c, &mut vars);
         }
         let scheme = Scheme { vars, constraints: retained };
-        // The recorded value is the lambda-wrapped body (beta-reducible on
-        // use); its level variables ride the same scheme (collected from the
-        // type above — the value mentions no new ones by construction, since
-        // it is the type's own body re-scoped).
-        let lam_v = match self.eval(&lam_core, &empty) {
-            Ok(v) => v,
-            Err(e) => {
-                self.urollback(ckpt);
-                self.push_failed(name, ty_core, body_c, format!("in codomain value evaluation: {e}"));
-                return;
-            }
-        };
-        let lam_v = match self.zonk_value(&lam_v) {
-            Ok(v) => v,
-            Err(e) => {
-                self.urollback(ckpt);
-                self.push_failed(name, ty_core, body_c, format!("internal error (zonk value): {e}"));
-                return;
-            }
-        };
-        if self.meta_leak(&lam_v) {
-            self.urollback(ckpt);
-            self.push_failed(
-                name,
-                ty_core,
-                body_c,
-                "internal error (unsolved metavariable leaked into recorded globals — please report)".to_string(),
-            );
-            return;
-        }
         self.gnames.push(name.clone());
         self.gtypes.push(Some(ty_v.clone()));
         self.gvals.push(Some(GlobalDef {
@@ -1342,6 +1421,30 @@ impl Checker {
                 self.infer(ty, ctx)?;
                 self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
+            Core::Hole { id, span, spine } => {
+                if spine.is_some() {
+                    self.infer(ty, ctx)?;
+                } else {
+                    let existing_ty = self.metas.borrow().get(id).and_then(|e| e.ty.clone());
+                    match existing_ty {
+                        Some(ety) => {
+                            let mut fuel = FUEL_LIMIT;
+                            if !matches!(self.whnf(&ety, &mut fuel)?, Value::Sort(_)) {
+                                return Err(CheckError::new(format!(
+                                    "hole `_` at {} is used as a type, but has non-sort type {}",
+                                    self.hole_loc(*span),
+                                    pretty_value(&ety, ctx.len(), &self.gvals, &self.gnames),
+                                )));
+                            }
+                        }
+                        None => {
+                            let sort_ty = Value::Sort(Sort::Type(Level::Var(fresh_level_var())));
+                            self.ensure_meta(*id, *span, Some(sort_ty), ctx.len(), ctx)?;
+                        }
+                    }
+                }
+                self.eval(ty, &ctx.values).map_err(CheckError::from)
+            }
             _ => self.eval(ty, &ctx.values).map_err(CheckError::from),
         }
     }
@@ -1396,6 +1499,7 @@ impl Checker {
                 Ok(self.predicative_max(&i, &j))
             }
             Value::Var(_) | Value::Global(_, _) | Value::App(_, _)
+            | Value::Fst(_) | Value::Snd(_)
             | Value::Meta { .. } => {
                 let mut fuel2 = FUEL_LIMIT;
                 let c = self.quote(ctx.len(), &w, &mut fuel2)?;
@@ -1415,7 +1519,7 @@ impl Checker {
                 pretty_value(v, ctx.len(), &self.gvals, &self.gnames),
             ))),
             Value::Inl(_) | Value::Inr(_) | Value::Pt | Value::QuotMk(_)
-            | Value::Pair(_, _) | Value::Fst(_) | Value::Snd(_) => Err(CheckError::new(format!(
+            | Value::Pair(_, _) => Err(CheckError::new(format!(
                 "term {} is a value, not a type",
                 pretty_value(v, ctx.len(), &self.gvals, &self.gnames),
             ))),
@@ -1425,6 +1529,10 @@ impl Checker {
     fn is_type_value(&self, v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
         let mut fuel = FUEL_LIMIT;
         if let Ok(Value::Sort(s)) = self.whnf(v, &mut fuel) {
+            if let Sort::Type(Level::Const(n)) = s {
+                n.checked_add(1)
+                    .ok_or_else(|| CheckError::new("universe level overflow".to_string()))?;
+            }
             return Ok(s);
         }
         self.infer_sort_value(v, ctx)
@@ -1701,19 +1809,86 @@ impl Checker {
                 "cannot infer type of {} (lambda needs an annotation)",
                 pretty_core(term, &self.gnames),
             ))),
-            Core::Hole { id, span } => {
+            Core::Hole { id, span, spine } => {
                 // Re-encounter (e.g. quote-then-infer of a type containing an
-                // elaborated hole): resolve the same unknown, whose recorded
-                // type is the answer. First contact in infer position has no
-                // expected type to synthesize from — annotate it. (An entry
-                // with unknown type comes from lazy unify contact; inferring
-                // through it would fabricate a type, so that errors too.)
-                match self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()).and_then(|e| e.ty.clone()) {
-                    Some(ty) => Ok(ty),
-                    None => Err(CheckError::new(format!(
+                // elaborated hole): resolve the same unknown, instantiating its
+                // recorded type along the occurrence spine (or current context
+                // values when bare). First contact in infer position has no
+                // expected type to synthesize from — annotate it.
+                let entry = self.metas.borrow().get(id).cloned();
+                let Some(e) = entry else {
+                    return Err(CheckError::new(format!(
                         "cannot infer type of `_` (at {}) — annotate it (the elaborator can only fill holes against a known expected type)",
                         self.hole_loc(*span),
-                    ))),
+                    )));
+                };
+                let Some(ty) = e.ty else {
+                    return Err(CheckError::new(format!(
+                        "cannot infer type of `_` (at {}) — annotate it (the elaborator can only fill holes against a known expected type)",
+                        self.hole_loc(*span),
+                    )));
+                };
+                match spine {
+                    Some(sp_c) => {
+                        let Some(octx) = e.origin_ctx else {
+                            if !sp_c.is_empty() {
+                                return Err(CheckError::new(format!(
+                                    "hole `_` at {} cannot validate spine without creation context",
+                                    self.hole_loc(*span),
+                                )));
+                            }
+                            return Ok(ty);
+                        };
+                        if sp_c.len() < octx.len() {
+                            return Err(CheckError::new(format!(
+                                "hole `_` at {} spine length mismatch (expected {}, got {})",
+                                self.hole_loc(*span),
+                                octx.len(),
+                                sp_c.len(),
+                            )));
+                        }
+                        let mut map = HashMap::new();
+                        for (j, arg_c) in sp_c.iter().take(octx.len()).enumerate() {
+                            let Some(orig_ty_j) = octx.types.get(j).and_then(|o| o.as_ref()) else {
+                                return Err(CheckError::new(format!(
+                                    "hole `_` at {} missing binder type at position {j}",
+                                    self.hole_loc(*span),
+                                )));
+                            };
+                            let expected_j = subst_vars_value(orig_ty_j, &map);
+                            self.check(arg_c, &expected_j, ctx)?;
+                            let v = self.eval(arg_c, &ctx.values)?;
+                            if let Some(orig_v) = octx.values.get(j) {
+                                if !matches!(orig_v, Value::Var(k) if *k == j) {
+                                    let expected_v = subst_vars_value(orig_v, &map);
+                                    if self.unify_inner(&v, &expected_v, Some(&expected_j), ctx, ctx.len())?
+                                        == UOut::Mismatch
+                                    {
+                                        return Err(CheckError::new(format!(
+                                            "hole `_` at {} spine argument {j} does not match let-bound definition",
+                                            self.hole_loc(*span),
+                                        )));
+                                    }
+                                }
+                            }
+                            map.insert(j, v);
+                        }
+                        Ok(subst_vars_value(&ty, &map))
+                    }
+                    None => {
+                        let o_len = e.origin_ctx.as_ref().map(|c| c.len()).unwrap_or(e.origin_len);
+                        if o_len <= ctx.values.len() {
+                            let mut map = HashMap::new();
+                            for (j, v) in ctx.values.iter().take(o_len).enumerate() {
+                                if !matches!(v, Value::Var(k) if *k == j) {
+                                    map.insert(j, v.clone());
+                                }
+                            }
+                            Ok(subst_vars_value(&ty, &map))
+                        } else {
+                            Ok(ty)
+                        }
+                    }
                 }
             }
             Core::App(f, a) => {
@@ -1907,22 +2082,19 @@ impl Checker {
     // - Nothing escapes: `check_decl` drains postponements, reports unsolved
     //   holes, zonks, and asserts meta-freedom before recording globals.
 
-    /// Per-def checkpoint covering every monotone store (universes, metas,
-    /// postponements): a failed comparison leaves no trace anywhere. Hole
-    /// ids are dense from zero (one never-reset supply), so the metas
-    /// checkpoint is a length and rollback truncates — abandoned ids simply
-    /// leave `None` gaps and are never reused.
+    /// Checkpoint covering every mutable checking store (universes, metas,
+    /// postponements): a failed or speculative check leaves no trace anywhere.
     fn ucheckpoint(&self) -> Checkpoint {
         Checkpoint {
             ucons: self.ucons.borrow().len(),
-            metas: self.metas.borrow().len(),
+            metas: self.metas.borrow().clone(),
             postponed: self.postponed.borrow().len(),
         }
     }
 
-    fn urollback(&self, ckpt: Checkpoint) {
+    fn urollback(&self, ckpt: &Checkpoint) {
         self.ucons.borrow_mut().truncate(ckpt.ucons);
-        self.metas.borrow_mut().truncate(ckpt.metas);
+        *self.metas.borrow_mut() = ckpt.metas.clone();
         self.postponed.borrow_mut().truncate(ckpt.postponed);
     }
 
@@ -1941,10 +2113,7 @@ impl Checker {
         let mut newly_typed: Option<(Value, MetaSolution)> = None;
         {
             let mut metas = self.metas.borrow_mut();
-            while metas.len() <= id as usize {
-                metas.push(None);
-            }
-            match &mut metas[id as usize] {
+            match metas.get_mut(&id) {
                 Some(e) => {
                     e.origin_len = e.origin_len.min(origin_len);
                     match (&e.ty, &ty) {
@@ -1953,6 +2122,7 @@ impl Checker {
                         }
                         (None, Some(new)) => {
                             e.ty = Some(new.clone());
+                            e.origin_ctx = Some(ctx.clone());
                             if let Some(solved) = &e.assigned {
                                 newly_typed = Some((new.clone(), solved.clone()));
                             } else {
@@ -1962,8 +2132,12 @@ impl Checker {
                         _ => return Ok(()),
                     }
                 }
-                slot => {
-                    *slot = Some(MetaEntry { span, ty, origin_len, assigned: None });
+                None => {
+                    let origin_ctx = Some(ctx.clone());
+                    metas.insert(
+                        id,
+                        MetaEntry { span, ty, origin_ctx, origin_len, assigned: None },
+                    );
                     return Ok(());
                 }
             }
@@ -1989,17 +2163,18 @@ impl Checker {
         // unknown term, one type — differing demands are a real error).
         let (old, new) = {
             let metas = self.metas.borrow();
-            let e = metas[id as usize].as_ref().expect("just ensured");
+            let e = metas.get(&id).expect("just ensured");
             (e.ty.clone().expect("merge needs both types"), ty.expect("merge needs both types"))
         };
-        match self.unify_inner(&old, &new, ctx, ctx.len())? {
+        let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+        match self.unify_inner(&old, &new, Some(&sort_ty), ctx, ctx.len())? {
             UOut::Mismatch => Err(CheckError::new("hole `_` used at inconsistent types".to_string())),
             _ => Ok(()),
         }
     }
 
-    fn unify(&self, a: &Value, b: &Value, ctx: &Ctx, val: &Core) -> Result<(), CheckError> {
-        match self.unify_inner(a, b, ctx, ctx.len())? {
+    fn unify(&self, a: &Value, b: &Value, ty: Option<&Value>, ctx: &Ctx, val: &Core) -> Result<(), CheckError> {
+        match self.unify_inner(a, b, ty, ctx, ctx.len())? {
             UOut::Mismatch => {
                 let za = self.zonk_value(a)?;
                 let zb = self.zonk_value(b)?;
@@ -2020,7 +2195,7 @@ impl Checker {
         loop {
             cur = self.whnf(&cur, fuel)?;
             let z = self.zonk_value(&cur)?;
-            if matches!(&z, Value::Meta { id, .. } if self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()).is_some_and(|e| e.assigned.is_some())) {
+            if matches!(&z, Value::Meta { id, .. } if self.metas.borrow().get(id).is_some_and(|e| e.assigned.is_some())) {
                 cur = z;
                 continue;
             }
@@ -2028,38 +2203,80 @@ impl Checker {
         }
     }
 
-    /// One unification step between elaborated values.
-    fn unify_inner(&self, a: &Value, b: &Value, ctx: &Ctx, level: usize) -> Result<UOut, CheckError> {
+    /// One type-directed unification step between elaborated values.
+    fn unify_inner(
+        &self,
+        a: &Value,
+        b: &Value,
+        ty: Option<&Value>,
+        ctx: &Ctx,
+        level: usize,
+    ) -> Result<UOut, CheckError> {
         let mut fuel = FUEL_LIMIT;
         let wa = self.zonk_whnf(a, &mut fuel)?;
         let wb = self.zonk_whnf(b, &mut fuel)?;
+        let wty_opt = match ty {
+            Some(t) => Some(self.zonk_whnf(t, &mut fuel)?),
+            None => None,
+        };
         // Flex cases (at least one side a stuck unknown after zonk+whnf).
         match (&wa, &wb) {
             (Value::Meta { id, span, spine }, other) if !matches!(other, Value::Meta { .. }) => {
-                return self.solve_meta(*id, *span, spine, other, ctx);
+                return self.solve_meta(*id, *span, spine, other, wty_opt.as_ref(), ctx);
             }
             (other, Value::Meta { id, span, spine }) if !matches!(other, Value::Meta { .. }) => {
-                return self.solve_meta(*id, *span, spine, other, ctx);
+                return self.solve_meta(*id, *span, spine, other, wty_opt.as_ref(), ctx);
             }
             (Value::Meta { id: i1, spine: s1, .. }, Value::Meta { id: i2, spine: s2, .. }) => {
                 // Same unknown: equal only if every occurrence position below
-                // `origin_len` agrees across both spines; otherwise postpone
-                // until solved (constant solutions may still succeed).
+                // `origin_len` agrees type-directed across both spines;
+                // otherwise postpone until solved.
                 if i1 == i2 {
-                    let origin = self.meta_origin(*i1);
+                    let (origin, octx) = {
+                        let metas = self.metas.borrow();
+                        metas
+                            .get(i1)
+                            .map(|e| (e.origin_len, e.origin_ctx.clone()))
+                            .unwrap_or((0, None))
+                    };
                     let prefix = origin.min(s1.len());
                     if s1.len() == s2.len() && origin <= s1.len() {
                         let ucons_snapshot = self.ucons.borrow().len();
                         let mut all_eq = true;
-                        for (x, y) in s1[..prefix].iter().zip(s2[..prefix].iter()) {
+                        for j in 0..prefix {
+                            let x = &s1[j];
+                            let y = &s2[j];
                             if contains_meta(x) || contains_meta(y) {
+                                all_eq = false;
+                                break;
+                            }
+                            let ty_j_opt = octx
+                                .as_ref()
+                                .and_then(|oc| oc.types.get(j).and_then(|o| o.clone()))
+                                .map(|t| {
+                                    if j == 0 {
+                                        t
+                                    } else {
+                                        let mut map = HashMap::new();
+                                        for (k, v) in s1[..j].iter().enumerate() {
+                                            map.insert(k, v.clone());
+                                        }
+                                        subst_vars_value(&t, &map)
+                                    }
+                                });
+                            let Some(ty_j) = ty_j_opt else {
+                                all_eq = false;
+                                break;
+                            };
+                            let ty_j = self.zonk_value(&ty_j)?;
+                            if contains_meta(&ty_j) {
                                 all_eq = false;
                                 break;
                             }
                             let mut fuel_s = FUEL_LIMIT;
                             let mut ucs = self.ucons.borrow_mut();
                             let mut var_types = ctx.conv_types(level);
-                            if !self.conv(level, x, y, &mut var_types, &mut fuel_s, &mut ucs, true)? {
+                            if !self.conv_at(level, x, y, &ty_j, &mut var_types, &mut fuel_s, &mut ucs, true)? {
                                 all_eq = false;
                                 break;
                             }
@@ -2070,101 +2287,261 @@ impl Checker {
                         self.ucons.borrow_mut().truncate(ucons_snapshot);
                     }
                 }
-                self.postpone(ctx, wa, wb);
+                self.postpone(ctx, wa, wb, wty_opt);
                 return Ok(UOut::Defer);
             }
             _ => {}
         }
-        // Rigid pairs: bail to postponement if unknowns hide inside; otherwise `conv` decides.
+        // Rigid pairs: decompose structurally if unknowns hide inside; otherwise
+        // type-directed conversion decides.
         if contains_meta(&wa) || contains_meta(&wb) {
-            return self.unify_rigid(&wa, &wb, ctx, level);
+            return self.unify_rigid(&wa, &wb, wty_opt.as_ref(), ctx, level);
         }
         let mut fuel2 = FUEL_LIMIT;
-        let mut ucs = self.ucons.borrow_mut();
         let mut var_types = ctx.conv_types(level);
-        match self.conv(level, &wa, &wb, &mut var_types, &mut fuel2, &mut ucs, true) {
-            Ok(true) => Ok(UOut::Eq),
-            Ok(false) => Ok(UOut::Mismatch),
-            Err(e) => Err(CheckError::from(e)),
-        }
-    }
-
-    /// Rigid-vs-rigid unification with unknowns nested inside.
-    fn unify_rigid(&self, a: &Value, b: &Value, ctx: &Ctx, level: usize) -> Result<UOut, CheckError> {
-        match (a, b) {
-            (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
-                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), ctx, level)?;
-                if dom == UOut::Mismatch {
-                    return Ok(UOut::Mismatch);
-                }
-                let mut ctx2 = ctx.clone();
-                while ctx2.len() < level {
-                    let lv = ctx2.len();
-                    ctx2.push_untyped(Value::Var(lv));
-                }
-                let fresh = Value::Var(level);
-                ctx2.push((**d1).clone(), fresh.clone());
-                let v1 = self.apply_closure(c1, fresh.clone())?;
-                let v2 = self.apply_closure(c2, fresh)?;
-                let cod = self.unify_inner(&v1, &v2, &ctx2, level + 1)?;
-                Ok(combine_unify(dom, cod))
-            }
-            (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
-                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), ctx, level)?;
-                if dom == UOut::Mismatch {
-                    return Ok(UOut::Mismatch);
-                }
-                let mut ctx2 = ctx.clone();
-                while ctx2.len() < level {
-                    let lv = ctx2.len();
-                    ctx2.push_untyped(Value::Var(lv));
-                }
-                let fresh = Value::Var(level);
-                ctx2.push((**d1).clone(), fresh.clone());
-                let v1 = self.apply_closure(c1, fresh.clone())?;
-                let v2 = self.apply_closure(c2, fresh)?;
-                let cod = self.unify_inner(&v1, &v2, &ctx2, level + 1)?;
-                Ok(combine_unify(dom, cod))
-            }
-            (Value::App(f1, a1), Value::App(f2, a2))
-            | (Value::Pair(f1, a1), Value::Pair(f2, a2))
-            | (Value::Either(f1, a1), Value::Either(f2, a2))
-            | (Value::Quotient(f1, a1), Value::Quotient(f2, a2)) => {
-                // Only unify the second component once the first succeeds (`Eq`);
-                // if the first defers, the two sides are not yet known to share
-                // a domain/type, so postpone the whole pair.
-                match self.unify_inner(f1.as_ref(), f2.as_ref(), ctx, level)? {
-                    UOut::Mismatch => Ok(UOut::Mismatch),
-                    UOut::Defer => {
-                        self.postpone(ctx, a.clone(), b.clone());
-                        Ok(UOut::Defer)
-                    }
-                    UOut::Eq => self.unify_inner(a1.as_ref(), a2.as_ref(), ctx, level),
-                }
-            }
-            (Value::Inl(a1), Value::Inl(a2))
-            | (Value::Inr(a1), Value::Inr(a2))
-            | (Value::Fst(a1), Value::Fst(a2))
-            | (Value::Snd(a1), Value::Snd(a2))
-            | (Value::QuotMk(a1), Value::QuotMk(a2)) => {
-                self.unify_inner(a1.as_ref(), a2.as_ref(), ctx, level)
-            }
-            (Value::Sort(_), Value::Sort(_))
-            | (Value::Var(_), Value::Var(_))
-            | (Value::Global(_, _), Value::Global(_, _)) => {
-                let mut fuel = FUEL_LIMIT;
+        match wty_opt {
+            Some(ref wty) if matches!(wty, Value::Sort(_)) => {
                 let mut ucs = self.ucons.borrow_mut();
-                let mut var_types = ctx.conv_types(level);
-                match self.conv(level, a, b, &mut var_types, &mut fuel, &mut ucs, true) {
+                match self.conv_type(level, &wa, &wb, &mut var_types, &mut fuel2, &mut ucs, true) {
                     Ok(true) => Ok(UOut::Eq),
                     Ok(false) => Ok(UOut::Mismatch),
                     Err(e) => Err(CheckError::from(e)),
                 }
             }
-            // `Pt` vs a neutral that may still contain metas: postpone rather
-            // than silently accepting `() == ?F x` without constraining `?F`.
+            Some(wty) if contains_meta(&wty) => {
+                self.postpone(ctx, wa, wb, Some(wty));
+                Ok(UOut::Defer)
+            }
+            Some(ref wty) => {
+                let mut ucs = self.ucons.borrow_mut();
+                match self.conv_at(level, &wa, &wb, wty, &mut var_types, &mut fuel2, &mut ucs, true) {
+                    Ok(true) => Ok(UOut::Eq),
+                    Ok(false) => Ok(UOut::Mismatch),
+                    Err(e) => Err(CheckError::from(e)),
+                }
+            }
+            None => {
+                if is_type_head(&wa) || is_type_head(&wb) {
+                    let mut ucs = self.ucons.borrow_mut();
+                    return match self.conv_type(level, &wa, &wb, &mut var_types, &mut fuel2, &mut ucs, true) {
+                        Ok(true) => Ok(UOut::Eq),
+                        Ok(false) => Ok(UOut::Mismatch),
+                        Err(e) => Err(CheckError::from(e)),
+                    };
+                }
+                if matches!((&wa, &wb), (Value::Pt, Value::Pt)) {
+                    return Ok(UOut::Eq);
+                }
+                let syn = match self.synth_value_type(&wa, ctx, level)? {
+                    Some(t) => Some(t),
+                    None => self.synth_value_type(&wb, ctx, level)?,
+                };
+                match syn {
+                    Some(t) => {
+                        let zt = self.zonk_value(&t)?;
+                        if contains_meta(&zt) {
+                            self.postpone(ctx, wa, wb, Some(zt));
+                            return Ok(UOut::Defer);
+                        }
+                        let mut ucs = self.ucons.borrow_mut();
+                        match self.conv_at(level, &wa, &wb, &zt, &mut var_types, &mut fuel2, &mut ucs, true) {
+                            Ok(true) => Ok(UOut::Eq),
+                            Ok(false) => Ok(UOut::Mismatch),
+                            Err(e) => Err(CheckError::from(e)),
+                        }
+                    }
+                    None => {
+                        let mut ucs = self.ucons.borrow_mut();
+                        match self.conv_neutral(level, &wa, &wb, &mut var_types, &mut fuel2, &mut ucs, true) {
+                            Ok(Some(_)) => Ok(UOut::Eq),
+                            Ok(None) => Ok(UOut::Mismatch),
+                            Err(e) => Err(CheckError::from(e)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rigid-vs-rigid unification with unknowns nested inside.
+    fn unify_rigid(
+        &self,
+        a: &Value,
+        b: &Value,
+        ty: Option<&Value>,
+        ctx: &Ctx,
+        level: usize,
+    ) -> Result<UOut, CheckError> {
+        let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+        match (a, b) {
+            (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
+                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)?;
+                if dom == UOut::Mismatch {
+                    return Ok(UOut::Mismatch);
+                }
+                let mut ctx2 = ctx.clone();
+                while ctx2.len() < level {
+                    let lv = ctx2.len();
+                    ctx2.push_untyped(Value::Var(lv));
+                }
+                let fresh = Value::Var(level);
+                let zd1 = self.zonk_value(d1)?;
+                ctx2.push(zd1, fresh.clone());
+                let v1 = self.apply_closure(c1, fresh.clone())?;
+                let v2 = self.apply_closure(c2, fresh)?;
+                let cod = self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)?;
+                Ok(combine_unify(dom, cod))
+            }
+            (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
+                let dom = self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)?;
+                if dom == UOut::Mismatch {
+                    return Ok(UOut::Mismatch);
+                }
+                let mut ctx2 = ctx.clone();
+                while ctx2.len() < level {
+                    let lv = ctx2.len();
+                    ctx2.push_untyped(Value::Var(lv));
+                }
+                let fresh = Value::Var(level);
+                let zd1 = self.zonk_value(d1)?;
+                ctx2.push(zd1, fresh.clone());
+                let v1 = self.apply_closure(c1, fresh.clone())?;
+                let v2 = self.apply_closure(c2, fresh)?;
+                let cod = self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)?;
+                Ok(combine_unify(dom, cod))
+            }
+            (Value::Either(a1, b1), Value::Either(a2, b2)) => {
+                let p_ckpt = self.postponed.borrow().len();
+                match self.unify_inner(a1.as_ref(), a2.as_ref(), Some(&sort_ty), ctx, level)? {
+                    UOut::Mismatch => Ok(UOut::Mismatch),
+                    UOut::Defer => {
+                        self.postponed.borrow_mut().truncate(p_ckpt);
+                        self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                        Ok(UOut::Defer)
+                    }
+                    UOut::Eq => self.unify_inner(b1.as_ref(), b2.as_ref(), Some(&sort_ty), ctx, level),
+                }
+            }
+            (Value::Quotient(a1, r1), Value::Quotient(a2, r2)) => {
+                let p_ckpt = self.postponed.borrow().len();
+                match self.unify_inner(a1.as_ref(), a2.as_ref(), Some(&sort_ty), ctx, level)? {
+                    UOut::Mismatch => Ok(UOut::Mismatch),
+                    UOut::Defer => {
+                        self.postponed.borrow_mut().truncate(p_ckpt);
+                        self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                        Ok(UOut::Defer)
+                    }
+                    UOut::Eq => {
+                        let za1 = self.zonk_value(a1)?;
+                        let rel_ty = Value::Pi {
+                            name: "_".to_string(),
+                            dom: Box::new(za1.clone()),
+                            cod: Closure::new(
+                                vec![za1],
+                                Core::Pi {
+                                    name: "_".to_string(),
+                                    dom: Box::new(Core::Bound(1)),
+                                    cod: Box::new(Core::Sort(Sort::Type(Level::Const(0)))),
+                                },
+                            ),
+                        };
+                        self.unify_inner(r1.as_ref(), r2.as_ref(), Some(&rel_ty), ctx, level)
+                    }
+                }
+            }
+            (Value::App(f1, a1), Value::App(f2, a2)) => {
+                let p_ckpt = self.postponed.borrow().len();
+                match self.unify_inner(f1.as_ref(), f2.as_ref(), None, ctx, level)? {
+                    UOut::Mismatch => Ok(UOut::Mismatch),
+                    UOut::Defer => {
+                        self.postponed.borrow_mut().truncate(p_ckpt);
+                        self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                        Ok(UOut::Defer)
+                    }
+                    UOut::Eq => {
+                        let zf1 = self.zonk_value(f1)?;
+                        if let Some(fty) = self.synth_value_type(&zf1, ctx, level)? {
+                            let mut fuel_f = FUEL_LIMIT;
+                            if let Value::Pi { dom, .. } = self.zonk_whnf(&fty, &mut fuel_f)? {
+                                return self.unify_inner(a1.as_ref(), a2.as_ref(), Some(&dom), ctx, level);
+                            }
+                        }
+                        self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                        Ok(UOut::Defer)
+                    }
+                }
+            }
+            (Value::Pair(a1, b1), Value::Pair(a2, b2)) => {
+                if let Some(Value::Sigma { dom, cod, .. }) = ty {
+                    let p_ckpt = self.postponed.borrow().len();
+                    match self.unify_inner(a1.as_ref(), a2.as_ref(), Some(dom.as_ref()), ctx, level)? {
+                        UOut::Mismatch => Ok(UOut::Mismatch),
+                        UOut::Defer => {
+                            self.postponed.borrow_mut().truncate(p_ckpt);
+                            self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                            Ok(UOut::Defer)
+                        }
+                        UOut::Eq => {
+                            let za1 = self.zonk_value(a1)?;
+                            let cod_v = self.apply_closure(cod, za1)?;
+                            self.unify_inner(b1.as_ref(), b2.as_ref(), Some(&cod_v), ctx, level)
+                        }
+                    }
+                } else {
+                    self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                    Ok(UOut::Defer)
+                }
+            }
+            (Value::Inl(a1), Value::Inl(a2)) => {
+                if let Some(Value::Either(l, _)) = ty {
+                    self.unify_inner(a1.as_ref(), a2.as_ref(), Some(l.as_ref()), ctx, level)
+                } else {
+                    self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                    Ok(UOut::Defer)
+                }
+            }
+            (Value::Inr(b1), Value::Inr(b2)) => {
+                if let Some(Value::Either(_, r)) = ty {
+                    self.unify_inner(b1.as_ref(), b2.as_ref(), Some(r.as_ref()), ctx, level)
+                } else {
+                    self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                    Ok(UOut::Defer)
+                }
+            }
+            (Value::QuotMk(a1), Value::QuotMk(a2)) => {
+                if let Some(Value::Quotient(dom, _)) = ty {
+                    self.unify_inner(a1.as_ref(), a2.as_ref(), Some(dom.as_ref()), ctx, level)
+                } else {
+                    self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                    Ok(UOut::Defer)
+                }
+            }
+            (Value::Fst(p1), Value::Fst(p2)) | (Value::Snd(p1), Value::Snd(p2)) => {
+                self.unify_inner(p1.as_ref(), p2.as_ref(), None, ctx, level)
+            }
+            (Value::Lam { body: b1, .. }, Value::Lam { body: b2, .. }) => {
+                if let Some(Value::Pi { dom, cod, .. }) = ty {
+                    let mut ctx2 = ctx.clone();
+                    while ctx2.len() < level {
+                        let lv = ctx2.len();
+                        ctx2.push_untyped(Value::Var(lv));
+                    }
+                    let fresh = Value::Var(level);
+                    let zdom = self.zonk_value(dom)?;
+                    ctx2.push(zdom, fresh.clone());
+                    let v1 = self.apply_closure(b1, fresh.clone())?;
+                    let v2 = self.apply_closure(b2, fresh.clone())?;
+                    let cod_v = self.apply_closure(cod, fresh)?;
+                    return self.unify_inner(&v1, &v2, Some(&cod_v), &ctx2, level + 1);
+                }
+                self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
+                Ok(UOut::Defer)
+            }
+            // `Pt` vs a neutral: Unit-eta only fires when the comparison type
+            // is `Unit` and the neutral is meta-free.
             (Value::Pt, other) | (other, Value::Pt) => {
-                if !contains_meta(other)
+                if matches!(ty, Some(Value::Unit))
+                    && !contains_meta(other)
                     && matches!(
                         other,
                         Value::Var(_)
@@ -2176,35 +2553,47 @@ impl Checker {
                 {
                     return Ok(UOut::Eq);
                 }
-                self.postpone(ctx, a.clone(), b.clone());
+                self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
                 Ok(UOut::Defer)
             }
             _ => {
-                self.postpone(ctx, a.clone(), b.clone());
+                self.postpone(ctx, a.clone(), b.clone(), ty.cloned());
                 Ok(UOut::Defer)
             }
         }
     }
 
-    /// Record a deferred equation alongside its checking context.
-    fn postpone(&self, ctx: &Ctx, a: Value, b: Value) {
-        self.postponed.borrow_mut().push((ctx.clone(), a, b));
+    /// Record a deferred equation alongside its checking context and optional
+    /// comparison type.
+    fn postpone(&self, ctx: &Ctx, a: Value, b: Value, ty: Option<Value>) {
+        self.postponed.borrow_mut().push((ctx.clone(), a, b, ty));
     }
 
     /// Attempt `?id[spine] := rhs` (Miller pattern fragment).
-    fn solve_meta(&self, id: u32, span: Span, spine: &[Value], rhs: &Value, ctx: &Ctx) -> Result<UOut, CheckError> {
+    fn solve_meta(
+        &self,
+        id: u32,
+        span: Span,
+        spine: &[Value],
+        rhs: &Value,
+        eq_ty: Option<&Value>,
+        ctx: &Ctx,
+    ) -> Result<UOut, CheckError> {
         self.ensure_meta(id, span, None, ctx.len(), ctx)?;
         let mut seen = Vec::new();
         for e in spine {
             match e {
                 Value::Var(l) if !seen.contains(l) => seen.push(*l),
                 _ => {
-                    let (a, b) = (self.zonk_value(&Value::Meta {
-                        id,
-                        span,
-                        spine: spine.to_vec(),
-                    })?, self.zonk_value(rhs)?);
-                    self.postpone(ctx, a, b);
+                    let (a, b) = (
+                        self.zonk_value(&Value::Meta {
+                            id,
+                            span,
+                            spine: spine.to_vec(),
+                        })?,
+                        self.zonk_value(rhs)?,
+                    );
+                    self.postpone(ctx, a, b, eq_ty.cloned());
                     return Ok(UOut::Defer);
                 }
             }
@@ -2215,7 +2604,13 @@ impl Checker {
         }
         // Scope check: every free level in `zrhs` must appear in `spine` at
         // an index below `origin_len`.
-        let origin = self.meta_origin(id);
+        let (origin, ty_opt, octx_opt) = {
+            let metas = self.metas.borrow();
+            match metas.get(&id) {
+                Some(e) => (e.origin_len, e.ty.clone(), e.origin_ctx.clone()),
+                None => (0, None, None),
+            }
+        };
         let mut levels = Vec::new();
         free_levels_value(&zrhs, &mut levels);
         for &l in &levels {
@@ -2224,30 +2619,51 @@ impl Checker {
                 return Ok(UOut::Mismatch);
             }
         }
-        let ty = self.metas.borrow().get(id as usize).and_then(|o| o.as_ref()).and_then(|e| e.ty.clone());
-        if let Some(ty) = ty {
+        if let Some(ty) = ty_opt {
             let zty = self.zonk_value(&ty)?;
             if occurs_meta(id, &zty) {
                 return Ok(UOut::Mismatch);
             }
+            let Some(octx) = octx_opt else {
+                let a = self.zonk_value(&Value::Meta { id, span, spine: spine.to_vec() })?;
+                self.postpone(ctx, a, zrhs, eq_ty.cloned());
+                return Ok(UOut::Defer);
+            };
             let mut tlevels = Vec::new();
             free_levels_value(&zty, &mut tlevels);
-            if levels.iter().chain(tlevels.iter()).any(|l| *l >= ctx.len()) {
+            if tlevels.iter().any(|l| *l >= octx.len()) {
                 let a = self.zonk_value(&Value::Meta { id, span, spine: spine.to_vec() })?;
-                self.postpone(ctx, a, zrhs);
+                self.postpone(ctx, a, zrhs, eq_ty.cloned());
                 return Ok(UOut::Defer);
             }
+            // Invert the Miller pattern `seen` back into the hole's creation
+            // context `octx` so the candidate solution is typechecked against
+            // `zty` under the hole's own binder types (blocking subsumption
+            // / context-mismatch smuggling like `lower : Type0 -> *`).
+            let mut inv_map = HashMap::new();
+            for &l in &levels {
+                let pos = seen.iter().position(|&p| p == l).expect("scope-checked above");
+                if pos >= octx.len()
+                    || !matches!(octx.values.get(pos), Some(Value::Var(k)) if *k == pos)
+                {
+                    let a = self.zonk_value(&Value::Meta { id, span, spine: spine.to_vec() })?;
+                    self.postpone(ctx, a, zrhs, eq_ty.cloned());
+                    return Ok(UOut::Defer);
+                }
+                inv_map.insert(l, Value::Var(pos));
+            }
+            let remapped = subst_vars_value(&zrhs, &inv_map);
             let ckpt = self.ucheckpoint();
             let mut fuel_q = FUEL_LIMIT;
-            match self.quote(ctx.len(), &zrhs, &mut fuel_q) {
+            match self.quote(octx.len(), &remapped, &mut fuel_q) {
                 Ok(core) => {
-                    if self.check(&core, &zty, ctx).is_err() {
-                        self.urollback(ckpt);
+                    if self.check(&core, &zty, &octx).is_err() {
+                        self.urollback(&ckpt);
                         return Ok(UOut::Mismatch);
                     }
                 }
                 Err(_) => {
-                    self.urollback(ckpt);
+                    self.urollback(&ckpt);
                     return Ok(UOut::Mismatch);
                 }
             }
@@ -2257,7 +2673,7 @@ impl Checker {
     }
 
     fn assign_meta(&self, id: u32, sol: MetaSolution) {
-        if let Some(e) = self.metas.borrow_mut().get_mut(id as usize).and_then(|o| o.as_mut()) {
+        if let Some(e) = self.metas.borrow_mut().get_mut(&id) {
             debug_assert!(e.assigned.is_none(), "reassignment of hole {id}");
             e.assigned = Some(sol);
         }
@@ -2278,7 +2694,7 @@ impl Checker {
                 for e in spine {
                     s2.push(self.zonk_value_in(e, depth + 1)?);
                 }
-                let solved = self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()).and_then(|e| e.assigned.clone());
+                let solved = self.metas.borrow().get(id).and_then(|e| e.assigned.clone());
                 match solved {
                     Some(sol) => match self.instantiate_meta_sol(&sol, &s2) {
                         Some(inst) => self.zonk_value_in(&inst, depth + 1),
@@ -2328,14 +2744,36 @@ impl Checker {
 
     fn zonk_core_in(&self, t: &Core, depth: usize) -> Result<Core, EvalError> {
         match t {
-            Core::Hole { id, span } => {
-                let solved = self.metas.borrow().get(*id as usize).and_then(|o| o.as_ref()).and_then(|e| e.assigned.clone());
+            Core::Hole { id, span, spine } => {
+                let solved = self.metas.borrow().get(id).and_then(|e| e.assigned.clone());
+                if let Some(sp_c) = spine {
+                    let mut zsp_c = Vec::with_capacity(sp_c.len());
+                    for e in sp_c {
+                        zsp_c.push(self.zonk_core_in(e, depth)?);
+                    }
+                    let Some(sol) = solved else {
+                        return Ok(Core::Hole { id: *id, span: *span, spine: Some(zsp_c) });
+                    };
+                    let env: Env = (0..depth).map(Value::Var).collect();
+                    let mut sp_v = Vec::with_capacity(zsp_c.len());
+                    for e in &zsp_c {
+                        sp_v.push(self.eval(e, &env)?);
+                    }
+                    if let Some(inst) = self.instantiate_meta_sol(&sol, &sp_v) {
+                        let zinst = self.zonk_value(&inst)?;
+                        if !contains_meta(&zinst) {
+                            let mut fuel = FUEL_LIMIT;
+                            return self.quote(depth, &zinst, &mut fuel);
+                        }
+                    }
+                    return Ok(Core::Hole { id: *id, span: *span, spine: Some(zsp_c) });
+                }
                 let Some(sol) = solved else {
-                    return Ok(Core::Hole { id: *id, span: *span });
+                    return Ok(Core::Hole { id: *id, span: *span, spine: None });
                 };
                 let zbody = self.zonk_value(&sol.body)?;
                 if contains_meta(&zbody) {
-                    return Ok(Core::Hole { id: *id, span: *span });
+                    return Ok(Core::Hole { id: *id, span: *span, spine: None });
                 }
                 let mut fuel = FUEL_LIMIT;
                 if sol.params.len() == depth {
@@ -2413,7 +2851,9 @@ impl Checker {
 
     fn zonk_closure(&self, c: &Closure, depth: u32) -> Result<Closure, EvalError> {
         let env: Vec<Value> = c.env.iter().map(|e| self.zonk_value_in(e, depth)).collect::<Result<Vec<_>, _>>()?;
-        let term = self.zonk_core_in(&c.term, env.len())?;
+        // A closure's term lives under `env.len() + 1` binders (its captured
+        // environment plus its own pending argument slot).
+        let term = self.zonk_core_in(&c.term, env.len() + 1)?;
         Ok(Closure { env, term: Box::new(term) })
     }
 
@@ -2507,17 +2947,19 @@ impl Checker {
     }
 
     /// Re-run postponed equations until no assignment lands.
+    /// Every `UOut::Defer` from `unify_inner` already pushes its remaining
+    /// deferred constraint(s) into `self.postponed`; new constraints pushed
+    /// during `solve_meta`'s type check stay in `self.postponed` too and are
+    /// never discarded.
     fn drain_postponed(&self) -> Result<(), CheckError> {
         loop {
             let before = self.assigned_count();
-            let mut kept = Vec::new();
             let mut failed: Option<CheckError> = None;
             let queue = std::mem::take(&mut *self.postponed.borrow_mut());
-            for (pctx, a, b) in queue {
+            for (pctx, a, b, ty) in queue {
                 let level = pctx.len().max(self.above(&a, &b));
-                match self.unify_inner(&a, &b, &pctx, level) {
-                    Ok(UOut::Eq) => {}
-                    Ok(UOut::Defer) => kept.push((pctx, a, b)),
+                match self.unify_inner(&a, &b, ty.as_ref(), &pctx, level) {
+                    Ok(UOut::Eq) | Ok(UOut::Defer) => {}
                     Ok(UOut::Mismatch) => {
                         let za = self.zonk_value(&a)?;
                         let zb = self.zonk_value(&b)?;
@@ -2527,7 +2969,7 @@ impl Checker {
                             pretty_value(&za, lv, &self.gvals, &self.gnames),
                             pretty_value(&zb, lv, &self.gvals, &self.gnames),
                         )));
-                        kept.push((pctx, a, b));
+                        self.postpone(&pctx, a, b, ty);
                         break;
                     }
                     Err(e) => {
@@ -2536,7 +2978,6 @@ impl Checker {
                     }
                 }
             }
-            *self.postponed.borrow_mut() = kept;
             if let Some(e) = failed {
                 return Err(e);
             }
@@ -2546,6 +2987,25 @@ impl Checker {
         }
     }
 
+    /// Reject any deferred unification equations that remain unresolved even
+    /// after draining (safety gate so no postponed constraint can vanish).
+    fn unresolved_postponed(&self) -> Result<(), CheckError> {
+        let post = self.postponed.borrow();
+        if post.is_empty() {
+            return Ok(());
+        }
+        let (pctx, a, b, _) = &post[0];
+        let za = self.zonk_value(a).unwrap_or_else(|_| a.clone());
+        let zb = self.zonk_value(b).unwrap_or_else(|_| b.clone());
+        let lv = pctx.len().max(self.above(&za, &zb));
+        Err(CheckError::new(format!(
+            "unresolved deferred equation ({} remaining): {} :! {}",
+            post.len(),
+            pretty_value(&za, lv, &self.gvals, &self.gnames),
+            pretty_value(&zb, lv, &self.gvals, &self.gnames),
+        )))
+    }
+
     /// Report every unassigned hole (id order) with its location and
     /// expected type. Called after draining: anything listed here is
     /// genuinely undetermined, and the definition fails.
@@ -2553,11 +3013,7 @@ impl Checker {
         let metas = self.metas.borrow();
         let mut ids: Vec<u32> = metas
             .iter()
-            .enumerate()
-            .filter_map(|(i, e)| match e {
-                Some(m) if m.assigned.is_none() => Some(i as u32),
-                _ => None,
-            })
+            .filter_map(|(&id, m)| if m.assigned.is_none() { Some(id) } else { None })
             .collect();
         ids.sort_unstable();
         if ids.is_empty() {
@@ -2565,7 +3021,7 @@ impl Checker {
         }
         let mut parts = Vec::new();
         for id in ids {
-            let e = metas[id as usize].as_ref().expect("listed");
+            let e = metas.get(&id).expect("listed");
             let ty_s = match &e.ty {
                 Some(t) => {
                     let zt = self.zonk_value(t).unwrap_or_else(|_| t.clone());
@@ -2582,14 +3038,14 @@ impl Checker {
     }
 
     fn assigned_count(&self) -> usize {
-        self.metas.borrow().iter().filter(|e| e.as_ref().is_some_and(|m| m.assigned.is_some())).count()
+        self.metas.borrow().values().filter(|m| m.assigned.is_some()).count()
     }
 
     /// Elaborate a `_` hole against a known expected type: fill it when the
     /// type determines the term (functions eta-expand, `()` inhabits `Unit`),
     /// otherwise record an unsolved metavariable and succeed.
     fn check_hole(&self, id: u32, span: Span, expected: &Value, ctx: &Ctx) -> Result<(), CheckError> {
-        let assigned = self.metas.borrow().get(id as usize).and_then(|o| o.as_ref()).is_some_and(|e| e.assigned.is_some());
+        let assigned = self.metas.borrow().get(&id).is_some_and(|e| e.assigned.is_some());
         if assigned {
             return self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx);
         }
@@ -2602,7 +3058,7 @@ impl Checker {
                 ctx2.push((**dom).clone(), fresh.clone());
                 let cod_v = self.apply_closure(cod, fresh)?;
                 let inner = self.fresh_hole();
-                let inner_core = Core::Hole { id: inner, span };
+                let inner_core = Core::Hole { id: inner, span, spine: None };
                 self.ensure_meta(inner, span, Some(cod_v.clone()), ctx2.len(), &ctx2)?;
                 self.check(&inner_core, &cod_v, &ctx2)?;
                 let lam = Value::Lam {
@@ -2638,16 +3094,6 @@ impl Checker {
         format!("line {l}, col {c}")
     }
 
-    /// Oldest occurrence context length for a hole id.
-    fn meta_origin(&self, id: u32) -> usize {
-        self.metas
-            .borrow()
-            .get(id as usize)
-            .and_then(|o| o.as_ref())
-            .map(|e| e.origin_len)
-            .unwrap_or(0)
-    }
-
     // -- checking -----------------------------------------------------------
 
     fn check(&self, val: &Core, expected: &Value, ctx: &Ctx) -> Result<(), CheckError> {
@@ -2662,7 +3108,14 @@ impl Checker {
             return self.expect_conv(&t_v, expected, ctx, val);
         }
         // Holes elaborate against the expected type (synthesis or deferral).
-        if let Core::Hole { id, span } = val {
+        // Quoted holes with an explicit occurrence spine already have a
+        // recorded type; check them via `infer` + `expect_conv` without
+        // mutating their entry.
+        if let Core::Hole { id, span, spine } = val {
+            if spine.is_some() {
+                let inferred = self.infer(val, ctx)?;
+                return self.expect_conv(&inferred, expected, ctx, val);
+            }
             return self.check_hole(*id, *span, expected, ctx);
         }
         // Lets in value position: check items, then tail (never just unfold).
@@ -2712,8 +3165,7 @@ impl Checker {
             Core::App(_, _) | Core::Bound(_) | Core::Global(_, _)
             | Core::Fst(_) | Core::Snd(_) | Core::EitherRect | Core::Pt => {
                 let inferred = self.infer(val, ctx)?;
-                let ucons_snapshot = self.ucons.borrow().len();
-                let postponed_snapshot = self.postponed.borrow().len();
+                let ckpt = self.ucheckpoint();
                 match self.expect_conv(&inferred, expected, ctx, val) {
                     Ok(()) => return Ok(()),
                     Err(e) => {
@@ -2726,8 +3178,7 @@ impl Checker {
                                 if !contains_meta(&inferred)
                                     && (!inferred_is_sort || !self.meta_leak_core(val)) =>
                             {
-                                self.ucons.borrow_mut().truncate(ucons_snapshot);
-                                self.postponed.borrow_mut().truncate(postponed_snapshot);
+                                self.urollback(&ckpt);
                                 let actual = self.infer_sort(val, ctx)?;
                                 return self.require_sort_le(&actual, &s).map_err(|_| {
                                     CheckError::new(format!(
@@ -2788,7 +3239,8 @@ impl Checker {
             Ok(false) => self.ucons.borrow_mut().truncate(ucons_snapshot),
             Err(e) => return Err(e),
         }
-        self.unify(inferred, expected, ctx, val)
+        let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+        self.unify(inferred, expected, Some(&sort_ty), ctx, val)
     }
 
     fn subsumes(&self, inferred: &Value, expected: &Value, ctx: &Ctx) -> Result<bool, CheckError> {
@@ -2808,7 +3260,10 @@ impl Checker {
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
                 let fresh = Value::Var(fresh_ix);
-                ctx2.push((*d1).clone(), fresh.clone());
+                // Bind `fresh` at the subtype `d2` (the caller's argument type),
+                // NOT the supertype `d1`, so codomain conversion cannot assume
+                // small-predicate PMCT eta on a large-domain argument.
+                ctx2.push((*d2).clone(), fresh.clone());
                 let v1 = self.apply_closure(&c1, fresh.clone())?;
                 let v2 = self.apply_closure(&c2, fresh)?;
                 self.subsumes(&v1, &v2, &ctx2)
@@ -2820,7 +3275,7 @@ impl Checker {
                 let mut fuel3 = FUEL_LIMIT;
                 let mut ucs = self.ucons.borrow_mut();
                 let mut var_types = ctx.conv_types(ctx.len());
-                match self.conv(ctx.len(), &wi, &we, &mut var_types, &mut fuel3, &mut ucs, true) {
+                match self.conv_type(ctx.len(), &wi, &we, &mut var_types, &mut fuel3, &mut ucs, true) {
                     Ok(b) => Ok(b),
                     Err(e) => Err(CheckError::from(e)),
                 }
@@ -2965,6 +3420,19 @@ impl Checker {
 fn whnfed(v: &Value, c: &Checker) -> Value {
     let mut fuel = FUEL_LIMIT;
     c.whnf(v, &mut fuel).unwrap_or_else(|_| v.clone())
+}
+
+fn is_type_head(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Sort(_)
+            | Value::Void
+            | Value::Unit
+            | Value::Pi { .. }
+            | Value::Sigma { .. }
+            | Value::Either(_, _)
+            | Value::Quotient(_, _)
+    )
 }
 
 /// Fresh ambiguous sort core (`Type(?a)`, typical ambiguity). Every call mints
@@ -3528,7 +3996,7 @@ fn snippet(src: &str, span: Span) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::conv;
+    use crate::core::conv_type;
 
     fn ok(src: &str) -> Checker {
         let c = check_program(src).expect("parse failed");
@@ -3782,7 +4250,7 @@ mod tests {
             let surface_val = eval(&core, &empty, &checker.gvals).expect("eval W type");
             let prim_val = checker.infer(prim, &ctx).expect("infer W primitive");
             let mut fuel = FUEL_LIMIT;
-            let eq = conv(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
+            let eq = conv_type(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
                 .expect("conv W type");
             if !eq {
                 let ps = crate::core::pretty_value(&surface_val, 0, &checker.gvals, &[]);
@@ -3863,28 +4331,39 @@ mod tests {
 
     #[test]
     fn nat_ind_stuck_at_sound() {
-        // `nat_ind` into a non-collapsing type (`Bool`) does NOT reduce
-        // through `quot_sound` (stuck axiom, no iota): computation stops
-        // exactly at fully-applied `quot_sound` terms. (Unit-typed instances
-        // still convert — by Unit-eta, not by reduction.)
+        // With uniform PMCT eta, reflexive `quot_sound` transports (whose
+        // endpoints are definitionally equal, as in `funext` on equal child
+        // functions) reduce definitionally, so `nat_ind` computes on closed
+        // numerals (`wtwo`) even into `Bool`!
         let base = include_str!("../examples/nat.sig");
+        let comp_src = format!(
+            "{base}\ndef indBool : WNat -> Bool = nat_ind (\\_. Bool) (inl () : Bool) (\\_ _. (inr () : Bool));\ndef indBoolComp : path Bool (indBool wtwo) (inr () : Bool) = id_path Bool (inr () : Bool);"
+        );
+        let checker = check_program(&comp_src).expect("must parse");
+        assert!(
+            !checker.has_errors(),
+            "uniform PMCT eta must let `nat_ind` compute on closed `wtwo`:\n{}",
+            checker.report()
+        );
+        // Non-reflexive `quot_sound` (distinct endpoints `inl ()` vs `inr ()`)
+        // does NOT satisfy PMCT eta and stays genuinely stuck on `Bool`.
         let stuck_src = format!(
-            "{base}\ndef indBool : WNat -> Bool = nat_ind (\\_. Bool) (inl () : Bool) (\\_ _. (inr () : Bool));\ndef stuck : path Bool (indBool wtwo) (inr () : Bool) = id_path Bool (inr () : Bool);"
+            "{base}\ndef stuck : path Bool (quot_sound Bool (\\_ _. Unit) (inl () : Bool) (inr () : Bool) () (\\_. Bool) (inl () : Bool)) (inl () : Bool) = id_path Bool (inl () : Bool);"
         );
         let checker = check_program(&stuck_src).expect("must parse");
         assert!(
             checker.has_errors(),
-            "induction into Bool must get stuck at `quot_sound`"
+            "non-reflexive `quot_sound` into Bool must stay stuck"
         );
-        // Control: the same computation into `Unit` converts (Unit-eta
-        // collapses the stuck chain with `()` — no reduction needed).
+        // Control: non-reflexive `quot_sound` into `Unit` still converts via
+        // Unit-eta (no reduction needed).
         let ok_src = format!(
-            "{base}\ndef indUnit : WNat -> Unit = nat_ind (\\_. Unit) () (\\_ _. ());\ndef indCompTest : path Unit (indUnit wtwo) () = id_path Unit ();"
+            "{base}\ndef unitOk : path Unit (quot_sound Bool (\\_ _. Unit) (inl () : Bool) (inr () : Bool) () (\\_. Unit) ()) () = id_path Unit ();"
         );
         let checker = check_program(&ok_src).expect("must parse");
         assert!(
             !checker.has_errors(),
-            "induction into Unit must convert by Unit-eta:\n{}",
+            "non-reflexive `quot_sound` into Unit must convert by Unit-eta:\n{}",
             checker.report()
         );
     }
@@ -3929,9 +4408,10 @@ mod tests {
         let pi2 = Value::Pi {
             name: "_".to_string(),
             dom: Box::new(Value::Void),
-            cod: Closure::new(vec![], Core::Hole { id: 0, span: Span::empty(0) }),
+            cod: Closure::new(vec![], Core::Hole { id: 0, span: Span::empty(0), spine: None }),
         };
-        assert_eq!(c.unify_inner(&pi1, &pi2, &ctx, 0).unwrap(), UOut::Mismatch);
+        let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+        assert_eq!(c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(), UOut::Mismatch);
     }
 
     #[test]
@@ -3943,7 +4423,7 @@ mod tests {
         c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
         let m = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
         let rhs = Value::App(Box::new(m.clone()), Box::new(Value::Pt));
-        assert_eq!(c.unify_inner(&m, &rhs, &ctx, 0).unwrap(), UOut::Mismatch);
+        assert_eq!(c.unify_inner(&m, &rhs, None, &ctx, 0).unwrap(), UOut::Mismatch);
     }
 
     #[test]
@@ -3954,7 +4434,7 @@ mod tests {
         let ctx = Ctx::default();
         c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
         let m = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
-        assert_eq!(c.unify_inner(&m, &Value::Var(5), &ctx, 0).unwrap(), UOut::Mismatch);
+        assert_eq!(c.unify_inner(&m, &Value::Var(5), None, &ctx, 0).unwrap(), UOut::Mismatch);
     }
 
     #[test]
@@ -3967,9 +4447,9 @@ mod tests {
         c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
         let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
         let m1 = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
-        assert_eq!(c.unify_inner(&m0, &m1, &ctx, 0).unwrap(), UOut::Defer);
+        assert_eq!(c.unify_inner(&m0, &m1, Some(&Value::Unit), &ctx, 0).unwrap(), UOut::Defer);
         assert_eq!(c.postponed.borrow().len(), 1);
-        assert_eq!(c.unify_inner(&m1, &Value::Pt, &ctx, 0).unwrap(), UOut::Eq);
+        assert_eq!(c.unify_inner(&m1, &Value::Pt, Some(&Value::Unit), &ctx, 0).unwrap(), UOut::Eq);
         c.drain_postponed().unwrap();
         assert!(c.postponed.borrow().is_empty());
     }
@@ -3983,7 +4463,7 @@ mod tests {
         c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
         let l = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Var(0)] };
         let r = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Var(1)] };
-        assert_eq!(c.unify_inner(&l, &r, &ctx, 1).unwrap(), UOut::Eq);
+        assert_eq!(c.unify_inner(&l, &r, None, &ctx, 1).unwrap(), UOut::Eq);
         assert!(c.postponed.borrow().is_empty());
     }
 
@@ -3996,7 +4476,7 @@ mod tests {
         let ctx = Ctx::default();
         c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
         let m = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Pt] };
-        assert_eq!(c.unify_inner(&m, &Value::Unit, &ctx, 0).unwrap(), UOut::Defer);
+        assert_eq!(c.unify_inner(&m, &Value::Unit, None, &ctx, 0).unwrap(), UOut::Defer);
         c.drain_postponed().unwrap();
         let err = c.unsolved_holes().expect_err("must report the hole");
         assert!(format!("{err}").contains("unsolved hole"), "got: {err}");
@@ -4174,7 +4654,10 @@ mod tests {
             ("fail_ann", include_str!("../examples/fail_ann.sig")),
             ("fail_letann", include_str!("../examples/fail_letann.sig")),
             ("fail_hole_universe", include_str!("../examples/fail_hole_universe.sig")),
+            ("fail_hole_subtyping", include_str!("../examples/fail_hole_subtyping.sig")),
+            ("fail_subsumes_pmct", include_str!("../examples/fail_subsumes_pmct.sig")),
             ("fail_leib_lift", include_str!("../examples/fail_leib_lift.sig")),
+            ("fail_quot_stuck", include_str!("../examples/fail_quot_stuck.sig")),
         ] {
             let checker = check_program(src).unwrap_or_else(|e| panic!("{name}.sig must parse: {e}"));
             assert!(checker.has_errors(), "{name}.sig must fail");
@@ -4373,7 +4856,7 @@ mod tests {
         let prim_val = checker.infer(&Core::UnitRect, &ctx).expect("infer unit_rect");
         let mut fuel = FUEL_LIMIT;
         assert!(
-            conv(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
+            conv_type(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
                 .expect("conv unit_rect type"),
             "hand-built unit_rect type differs from surface spelling"
         );
@@ -4431,7 +4914,7 @@ mod tests {
         let prim_val = checker.infer(&Core::EitherRect, &ctx).expect("infer either_rect");
         let mut fuel = FUEL_LIMIT;
         assert!(
-            conv(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
+            conv_type(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
                 .expect("conv either_rect type"),
             "hand-built either_rect type differs from surface spelling"
         );
@@ -4493,7 +4976,7 @@ mod tests {
         let prim_val = checker.infer(&Core::QuotLift, &ctx).expect("infer quot_lift");
         let mut fuel = FUEL_LIMIT;
         assert!(
-            conv(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
+            conv_type(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
                 .expect("conv quot_lift type"),
             "hand-built quot_lift type differs from surface spelling"
         );
@@ -4516,7 +4999,7 @@ mod tests {
         let prim_val = checker.infer(&Core::QuotSound, &ctx).expect("infer quot_sound");
         let mut fuel = FUEL_LIMIT;
         assert!(
-            conv(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
+            conv_type(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
                 .expect("conv quot_sound type"),
             "hand-built quot_sound type differs from surface spelling"
         );
@@ -4590,7 +5073,7 @@ mod tests {
         let prim_val = checker.infer(&Core::QuotInd, &ctx).expect("infer quot_ind");
         let mut fuel = FUEL_LIMIT;
         assert!(
-            conv(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
+            conv_type(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
                 .expect("conv quot_ind type"),
             "hand-built quot_ind type differs from surface spelling"
         );
@@ -4627,7 +5110,7 @@ mod tests {
         let prim_val = checker.infer(&Core::SigRect, &ctx).expect("infer sig_rect");
         let mut fuel = FUEL_LIMIT;
         assert!(
-            conv(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
+            conv_type(0, &surface_val, &prim_val, &mut Vec::new(), &checker.gvals, &mut fuel, 0, &mut Vec::new(), true)
                 .expect("conv sig_rect type"),
             "hand-built sig_rect type differs from surface spelling"
         );
@@ -4791,6 +5274,220 @@ mod tests {
              def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
              def u_trans : (x:Unit) -> (y:Unit) -> path Unit x y = \\x y. id_path Unit x; \
              def s_trans : (x:(a:Unit) and Unit) -> (y:(a:Unit) and Unit) -> path ((a:Unit) and Unit) x y = \\x y. id_path ((a:Unit) and Unit) x;",
+        );
+    }
+
+    #[test]
+    fn hole_subtyping_and_second_order_rejected() {
+        // Every attack in `fail_hole_subtyping.sig` must fail individually
+        // while the helper definitions (`path`, `id_path`, `U_big`) succeed.
+        let src = include_str!("../examples/fail_hole_subtyping.sig");
+        let checker = check_program(src).expect("fail_hole_subtyping.sig must parse");
+        for d in &checker.decls {
+            if d.name.starts_with("bad_") || d.name == "lower_U" {
+                assert!(
+                    !d.ok,
+                    "attack '{}' must be rejected, but checked OK!",
+                    d.name
+                );
+            } else {
+                assert!(
+                    d.ok,
+                    "helper '{}' must check OK, got: {:?}",
+                    d.name, d.error
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn subsumes_binds_subtype_domain_and_allows_small_congruence() {
+        // Large-predicate PMCT bypass via contravariant Pi subsumption fails.
+        let src = include_str!("../examples/fail_subsumes_pmct.sig");
+        let checker = check_program(src).expect("fail_subsumes_pmct.sig must parse");
+        let bad = checker.decls.iter().find(|d| d.name == "bad_large_pmct").expect("decl present");
+        assert!(!bad.ok, "bad_large_pmct must be rejected");
+        // Conversely, congruence at a small-PMCT argument position succeeds
+        // even when the passed function `q` has a larger domain `(Q : T -> Type0)`.
+        ok(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def cong : (T:*) -> (v:T) -> (R:*) -> (f:(((Q:(T -> *)) -> Q v -> Q v) -> R)) \
+               -> (q:(Q:(T -> Type0)) -> Q v -> Q v) -> path R (f q) (f (\\P x. x)) = \
+               \\T v R f q. id_path R (f (\\P x. x));",
+        );
+    }
+
+    #[test]
+    fn pmct_eta_lambda_transitivity_and_reflexive_sound() {
+        // Type-directed Lam/Lam conversion pushes `Some(dom)` so PMCT eta
+        // is transitive across lambda abstractions.
+        ok(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def trans1 : (T:*) -> (v:T) -> (R:*) -> (f:(((P:(T -> *)) -> P v -> P v) -> R)) \
+               -> path (((P:(T -> *)) -> P v -> P v) -> R) (\\p. f p) f = \
+               \\T v R f. id_path (((P:(T -> *)) -> P v -> P v) -> R) f; \
+             def trans2 : (T:*) -> (v:T) -> (R:*) -> (f:(((P:(T -> *)) -> P v -> P v) -> R)) \
+               -> path (((P:(T -> *)) -> P v -> P v) -> R) f (\\p. f (\\P x. x)) = \
+               \\T v R f. id_path (((P:(T -> *)) -> P v -> P v) -> R) f; \
+             def trans3 : (T:*) -> (v:T) -> (R:*) -> (f:(((P:(T -> *)) -> P v -> P v) -> R)) \
+               -> path (((P:(T -> *)) -> P v -> P v) -> R) (\\p. f p) (\\p. f (\\P x. x)) = \
+               \\T v R f. id_path (((P:(T -> *)) -> P v -> P v) -> R) (\\p. f (\\P x. x));",
+        );
+        // Reflexive `quot_sound` (equal endpoints) obeys uniform PMCT eta
+        // both directly and under eta-expansion `\P x. e P x`.
+        ok(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def Bool : * = Unit or Unit; \
+             def Q : * = Quot Unit (\\_ _. Unit); \
+             def e : path Q (quot_mk () : Q) (quot_mk () : Q) = quot_sound Unit (\\_ _. Unit) () () (); \
+             def refl_direct : path Bool (e (\\_. Bool) (inl () : Bool)) (inl () : Bool) = id_path Bool (inl () : Bool); \
+             def refl_eta : path (path Q (quot_mk () : Q) (quot_mk () : Q)) e (\\P x. x) = id_path (path Q (quot_mk () : Q) (quot_mk () : Q)) (\\P x. x); \
+             def refl_wrap : path (path Q (quot_mk () : Q) (quot_mk () : Q)) (\\P x. e P x) (\\P x. x) = id_path (path Q (quot_mk () : Q) (quot_mk () : Q)) (\\P x. x);",
+        );
+    }
+
+    #[test]
+    fn dependent_hole_shifted_levels_accepted() {
+        // A dependent hole whose binders appear at shifted levels at the
+        // unification site must succeed after inverting back into `origin_ctx`.
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def ok_dep : (d:Unit) -> (A:*) -> A -> A = \
+               let k : (d:Unit) -> (A:*) -> A -> A = \\d A x. _ in \
+               let solve : (d:Unit) -> (A:*) -> (x:A) -> path A (k d A x) x = \
+                 \\d A x. id_path A x in \
+               k;",
+        );
+    }
+
+    #[test]
+    fn zonk_closure_binder_depth_ok() {
+        // Eta-expanding a multi-argument Pi hole produces nested closures
+        // whose bodies sit at `env.len() + 1` (not `env.len()`).
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def id_via_hole : (A:*) -> A -> A = \
+               let f : (A:*) -> A -> A = _ in \
+               let solve : (A:*) -> (x:A) -> path A (f A x) x = \\A x. id_path A x in \
+               f;",
+        );
+    }
+
+    #[test]
+    fn whnf_loops_through_iota_redexes() {
+        // `whnf` must keep normalizing after an eliminator iota reduction so
+        // checking a lambda against `myF (inl ())` sees the resulting `Pi`.
+        ok(
+            "def myF : (Unit or Unit) -> * = \\e. either_rect Unit Unit (\\_. *) (\\_. Unit -> Unit) (\\_. Void) e; \
+             def ok_fn : myF (inl () : Unit or Unit) = \\x. x;",
+        );
+    }
+
+    #[test]
+    fn w_rect_iota_fires_after_either_rect() {
+        // `w_rect` iota fires uniformly via `elim_redex`/`whnf`, even when
+        // its `sup` scrutinee only appears after an `either_rect` reduction.
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def T : * = W Unit (\\_. Void); \
+             def leaf : T = sup Unit (\\_. Void) () (\\v. absurd T v); \
+             def pick : (Unit or Unit) -> T = \\e. either_rect Unit Unit (\\_. T) (\\_. leaf) (\\_. leaf) e; \
+             def via_either : path (Unit or Unit) \
+               (w_rect Unit (\\_. Void) (\\_. Unit or Unit) (\\_ _ _. (inl () : Unit or Unit)) (pick (inl () : Unit or Unit))) \
+               (inl () : Unit or Unit) = id_path (Unit or Unit) (inl () : Unit or Unit);",
+        );
+    }
+
+    #[test]
+    fn infer_sort_value_accepts_pair_type_projections() {
+        // Neutral `fst p` / `snd p` denoting types must sort-check cleanly,
+        // while non-type pair projections are still rejected.
+        ok("def proj_fst_ty : (p:(T:*) and T) -> fst p = \\p. snd p;");
+        ok("def proj_snd_ty : (p:(u:Unit) and *) -> snd p -> snd p = \\p x. x;");
+        fails("def bad_proj_ty : (p:Unit and Unit) -> fst p = \\p. ();");
+    }
+
+    #[test]
+    fn unit_eta_no_spurious_universe_cycle() {
+        // Failed structural conversion before Unit-eta must roll back any
+        // universe constraints pushed on the failed branch.
+        ok(
+            "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+             def no_cycle1 : (k:(A:Type) -> Unit) -> path Unit (k Type0) (k Type1) = \
+               \\k. id_path Unit (k Type0); \
+             def no_cycle2 : (A:Type) -> (k:(X:Type) -> (Y:Type) -> Unit) \
+               -> path Unit (k A Type0) (k Type0 Type1) \
+               -> path Unit (k A Type1) (k Type1 Type0) = \
+               \\A k _. id_path Unit (k A Type1);",
+        );
+    }
+
+    #[test]
+    fn universe_level_overflow_rejected_in_type_annotation() {
+        // `Type4294967295` has no representable successor level and must fail
+        // even in bare type annotation position (`is_type_value`).
+        fails("def huge : Type4294967295 = Unit;");
+    }
+
+    #[test]
+    fn check_ty_typed_holes() {
+        // Bare `_` in `check_ty` elaborates as a typed hole of sort `Type(?l)`:
+        // valid types solve it; unsolved holes error; non-types and cycles fail.
+        ok("def good_ty_hole : (x:_) -> (let y : Unit = x in Unit) = \\x. ();");
+        ok("def good_sort_hole : (A:_) -> (let B : Type0 = A in Unit) = \\A. ();");
+        fails("def unsolved_ty_hole : (x:_) -> Unit = \\x. ();");
+        fails("def bad_nontype_hole : (A:_) -> (x:A) -> Unit = \\A x. ();");
+    }
+
+    #[test]
+    fn drain_postponed_preserves_newly_pushed_and_rejects_unresolved() {
+        // Unresolved postponed equations must be rejected by `unresolved_postponed`,
+        // and `drain_postponed` must never discard constraints pushed during solving.
+        let c = Checker::new();
+        let ctx = Ctx::default();
+        c.ensure_meta(0, Span::empty(0), Some(Value::Unit), 0, &ctx).unwrap();
+        let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Pt] };
+        assert_eq!(c.unify_inner(&m0, &Value::Pt, Some(&Value::Unit), &ctx, 0).unwrap(), UOut::Defer);
+        c.drain_postponed().unwrap();
+        assert_eq!(c.postponed.borrow().len(), 1);
+        assert!(c.unresolved_postponed().is_err());
+    }
+
+    #[test]
+    fn urollback_restores_preexisting_meta_assignments() {
+        // Rolling back to a checkpoint must undo mutations (`assigned`/`ty`) on
+        // metavariables that already existed before the checkpoint.
+        let c = Checker::new();
+        let ctx = Ctx::default();
+        c.ensure_meta(0, Span::empty(0), Some(Value::Unit), 0, &ctx).unwrap();
+        let ckpt = c.ucheckpoint();
+        c.assign_meta(0, MetaSolution { params: vec![], body: Value::Pt });
+        assert!(c.metas.borrow().get(&0).unwrap().assigned.is_some());
+        c.urollback(&ckpt);
+        assert!(c.metas.borrow().get(&0).unwrap().assigned.is_none());
+    }
+
+    #[test]
+    fn codomain_inference_quantifies_body_level_vars() {
+        // Level variables occurring only inside a codomain-inferred body (like
+        // `Type` in the impredicative domain of a `*`-valued Pi, where the
+        // inferred type `Unit -> *` mentions no level vars) must be quantified
+        // in the recorded scheme so distinct uses stay independent.
+        ok(
+            "def path : (T:Type0) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+             def id_path : (T:Type0) -> (v:T) -> path T v v = \\T v P h. h; \
+             def PolyProp (u:Unit) = (A:Type) -> A -> Unit; \
+             def use0 : path * (PolyProp ()) ((A:Type0) -> A -> Unit) = \
+               id_path * ((A:Type0) -> A -> Unit); \
+             def use1 : path * (PolyProp ()) ((A:Type1) -> A -> Unit) = \
+               id_path * ((A:Type1) -> A -> Unit);",
         );
     }
 }

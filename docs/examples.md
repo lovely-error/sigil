@@ -37,14 +37,16 @@ convention is sampled by the tour below.
 | `fail_either.sig` | Non-sum scrutinees, bad motives, bare injections rejected. |
 | `fail_forward.sig`, `fail_self.sig` | Forward/self references rejected. |
 | `fail_hole.sig` | Undetermined holes fail with typed-hole errors; infer-position holes need annotations. |
+| `fail_hole_subtyping.sig` | Creation-context hole checking blocks `* : *`, `Type0 : Type0`, second-order spine smuggling, path lifting, and closed Hurkens `Void`. |
 | `fail_hole_universe.sig` | Unchecked hole solutions against universe levels rejected. |
 | `fail_hurkens_star.sig` | Consistency gate: Hurkens' `V` in `*` rejected (must stay `Type0`). |
 | `fail_k_conv.sig` | Non-convertible branches rejected. |
 | `fail_leib_lift.sig` | Small-to-large proof ascriptions (`liftPath`) rejected. |
 | `fail_levels.sig`, `fail_pi_level.sig`, `fail_typetype.sig` | `Type0 : Type0`-style stratification enforced. |
 | `fail_proj.sig`, `fail_sigma.sig` | Term projections as types, bad Sigma formation rejected. |
+| `fail_subsumes_pmct.sig` | Contravariant Pi subsumption cannot leak small-predicate PMCT eta onto large predicates (`P : T -> Type0`). |
 | `fail_tele.sig` | Bad telescope binders rejected. |
-| `fail_quot*.sig` | Bad carrier/relation shape, stuck eliminations rejected. |
+| `fail_quot*.sig` | Bad carrier/relation shape, stuck non-reflexive `quot_sound` eliminations rejected. |
 | `fail_unit.sig`, `fail_void.sig`, `fail_w.sig` | `() : Void`, `Unit : Unit`, bad `W` shapes rejected. |
 
 Run the whole tour:

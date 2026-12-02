@@ -74,46 +74,50 @@ still requires.
 Each item: the rule's sound premise, the argument, the enforcement point,
 and the pin.
 
-### Beta, delta, eta (Pi)
+### Beta, delta, eta (Pi, Sigma, Unit)
 
 - **Premise**: beta/delta preserve typing (standard application-calculus
-  fact); eta is sound *for well-typed inputs only* — `conv` never sees
-  types (`src/core.rs:1062` signature), so comparing ill-typed terms can
-  over-identify (e.g. any neutral with `()`).
-- **Why it holds**: bidirectional checking guarantees the invariant —
-  `conv` (and `unify`) are only ever called on elaborated, well-typed,
-  meta-zonked values (`expect_conv` `src/check.rs:2789`; `conv` runs only
-  on meta-free pairs, `src/check.rs:2820`). Under that contract, eta and
-  Unit-eta (`src/check.rs:113-115`) identify terms of the *same* type.
-- **Enforcement**: the caller contract above; pinned by the whole
-  checking suite passing and by `examples/prelude.sig` `etaDemo`.
-- **Known limitation** (see *Not claimed* below): the contract is
-  enforced by code paths and tests, not by an engine-internal argument.
+  fact); eta (`Pi`, `Sigma`, `Unit`) is **type-directed**: conversion
+  (`conv_type_m`, `conv_at_m`, `conv_neutral_m`, `src/core.rs`) threads
+  the comparison type through every recursive step, so Unit-eta fires
+  solely at type `Unit`, Pair-eta solely at `Sigma`, and Pi-eta (pushing
+  `Some(dom)` into `var_types`) solely at `Pi` — with no untyped
+  `None => true` fallbacks.
+- **Why it holds**: every entry point supplies either type-level
+  equality (`conv_type_m`) or a concrete comparison type (`conv_at_m`),
+  and failed comparisons roll back any speculative universe constraints
+  pushed into `ucs`. Contravariant function subsumption (`subsumes`,
+  `src/check.rs`) binds the fresh variable at the subtype domain `d2`
+  (never the supertype `d1`) when comparing codomains.
+- **Enforcement**: the typed conversion engine in `src/core.rs` plus
+  type-directed unification in `src/check.rs`; pinned by the full
+  checking suite, `examples/prelude.sig` `etaDemo`,
+  `unit_and_sigma_neutral_transitivity`, `unit_eta_no_spurious_universe_cycle`,
+  and `✗ examples/fail_subsumes_pmct.sig`.
 
 ### PMCT eta (parametricity)
 
-- **Rule**: any `p : (P:T -> *) -> P v -> P v` converts with `\P x. x`;
-  consequently `p P x ≡ x` for all `P` and `x : P v`.
+- **Rule**: at any small-predicate type `(P:T -> *) -> P v -> P v`,
+  every inhabitant converts uniformly with `\P x. x`; consequently
+  `p P x ≡ x` for all `P : T -> *` and `x : P v` (including reflexive
+  `quot_sound A R a b h` when `a ≡ b`).
 - **Premise**: this is the parametricity/free-theorem principle behind
   `axiom pmct_eta_1` in Lean — a uniformity property of polymorphic
   terms, not an ordinary beta/delta/eta computation. It is an *adopted
   trusted rule*, alongside `quot_sound`. The rule is restricted to small
   predicate families `P : T -> *`; `P : T -> Type` is deliberately not
-  identified.
-- **Enforcement**: unlike the shape-only etas, this arm is type-directed
-  (`conv` / `pmct_eta_normalize`, `src/core.rs`). Conversion is
-  threaded with the context's variable types and each global's recorded
-  type (`GlobalDef.ty`), and normalizes a neutral of that type to the
-  identity before comparing, plus applications rooted at it to their
-  second argument. Pins: `pmct_eta_holds` (`src/check.rs`) checks the
-  positive claims and rejects the analogous claims for `f : A -> A` and
-  for `P : T -> Type`.
-- **Known limitation**: the value-level type oracle only reconstructs
-  types for neutral forms it knows (`Var`, `Global`, `App`, `Fst`,
-  `Snd`); binder types introduced inside conversion's own
-  lambda-eta expansion are unknown. That can make the rule miss an
-  exotic nested occurrence, but never fires it on the wrong type:
-  missing a reduction only loses completeness.
+  identified (`✗ examples/fail_subsumes_pmct.sig`).
+- **Enforcement**: `conv_at_m` and `pmct_eta_step` (`src/core.rs`) use
+  the threaded comparison type, context variable types (including domain
+  types pushed under `Lam`/`Lam`), primitive constant types
+  (`prim_conv_type`), and recorded global types (`GlobalDef.ty`),
+  comparing endpoints type-directed at `T` (with `allow_pmct = false` to
+  prevent recursion). Because `Lam`/`Lam` pushes `Some(dom)` and
+  `subsumes` binds `d2`, `PMCT eta` is transitive, congruent under Pi
+  subsumption, and never leaks onto `P : T -> Type0`. Pins:
+  `pmct_eta_holds`, `pmct_eta_preserves_extra_args`,
+  `pmct_eta_lambda_transitivity_and_reflexive_sound`,
+  `subsumes_binds_subtype_domain_and_allows_small_congruence`.
 
 ### Sigma (pairs)
 
@@ -161,16 +165,18 @@ and the pin.
   in `*`. ✗ `examples/fail_w.sig`.
 - **Introduction**: `sup` has an explicit, validated Pi type
   (`sup_type`). ✗ malformed uses in `fail_w.sig`, `fail_bogus_rec.sig`.
-- **Iota and the environment problem** (`w_rect_env_redex`,
-  `src/core.rs:638-666`): the IH closure needs an environment, so W-iota
-  fires only in `eval` — and *only there*: any redex `eval` leaves stuck
-  has a truly neutral scrutinee, which later `whnf` calls over the same
-  globals leave stuck too, so the eval-only firing is sound and complete
-  given fixed globals (`src/core.rs:648-655`). IH components are quoted
-  one level above the environment (quoting at `level + 1` lifts past the
-  new binder for free — no explicit lift pass to get wrong).
+- **Iota (`w_rect_reduce` inside `elim_redex`, `src/core.rs`)**:
+  `w_rect` iota fires uniformly across `eval`, `do_apply`, and `whnf`
+  (looping in `whnf_in` so chained eliminator reductions such as
+  `either_rect` followed by `w_rect` reduce cleanly). The IH closure
+  quotes its components one level above the maximum free level appearing
+  in `A, B, P, s, f` and evaluates in a mirror environment `[Var(0)..Var(L-1)]`,
+  preserving outer binders without capture (`w_rect_outer_binder_no_capture`,
+  `w_rect_iota_fires_after_either_rect`).
 - **Pin**: `examples/nat.sig` runs full `nat_ind` end-to-end (formation,
-  iota, transport, eta interplay all exercised).
+  iota, transport, eta interplay all exercised), and `nat_ind_stuck_at_sound`
+  verifies that closed `indBool wtwo` computes via uniform PMCT eta while
+  non-reflexive `quot_sound` stays stuck.
 
 ### Quotients and truncation
 
@@ -184,8 +190,10 @@ and the pin.
   non-dependent `B`; the dependent eliminator `quot_ind` is pinned to
   `*`-motives with transport-stated coherence, the same shape that makes
   Lean's `Quot.ind` sound.
-- **`quot_sound`** is the system's primitive axiom (stuck-neutral, no
-  iota, no exactness/reflection ✗ `examples/fail_quot_stuck.sig`):
+- **`quot_sound`** is the system's primitive axiom (no iota, no
+  exactness/reflection; non-reflexive `quot_sound` with `a ≢ b` stays
+  stuck-neutral ✗ `examples/fail_quot_stuck.sig`, while reflexive
+  `quot_sound` with `a ≡ b` satisfies uniform PMCT eta):
   relation proofs become `path` proofs between classes. Consistency is
   *relative to* the set-quotient model — the same standing
   Lean-type-theoretic axiom, not a computation rule. The only other
@@ -198,14 +206,24 @@ and the pin.
 
 ### Metas and holes
 
-- **`unify`** (`src/check.rs:2017/2042/2088`): Miller-pattern solving only,
-  with occurs check and the instance bound to the oldest context it
-  mentions (an approximation of the standard pattern fragment), plus
-  postponement-with-drain and zoned reporting; unsolved holes fail the
-  def. Recorded globals are asserted meta-free before recording
-  (`src/check.rs:1946`, `src/main.rs:60`), so no live meta can escape
-  into a global's value. Pins: `examples/holes.sig`,
-  ✗ `fail_hole*.sig`, `fail_alias` family.
+- **`unify` and `solve_meta`** (`src/check.rs`): Miller-pattern solving
+  only, with occurs check, level scope bound to `origin_len`, and
+  **creation-context typechecking**: candidate solutions are inverted
+  back into the hole's `origin_ctx` and checked against its recorded type
+  under an atomic `Checkpoint`/`urollback` (which snapshots `ucons`, the
+  full `metas` table, and `postponed`). Quoting preserves metavariable
+  spines (`Core::Hole { spine: Some(..) }`), and re-inferring a quoted
+  hole validates every spine argument against `origin_ctx.types` (blocking
+  both direct and second-order universe/subtyping smuggling).
+- Bare `_` in type position (`check_ty`) elaborates as a typed hole of
+  sort `Type(?l)` (so non-type or cyclic solutions fail).
+- `drain_postponed` preserves any constraints pushed while solving, and
+  both `check_decl_plain` and `check_decl_infer` reject definitions with
+  any unsolved hole (`unsolved_holes`) OR any remaining deferred equation
+  (`unresolved_postponed`), then zonk and assert meta-freedom before
+  recording globals. Pins: `examples/holes.sig`,
+  ✗ `fail_hole*.sig` (including `fail_hole_subtyping.sig`),
+  `fail_alias` family.
 - Conservative by design: postponement costs completeness, never
   soundness.
 
@@ -221,9 +239,10 @@ Every known attack path is pinned; run them as part of `cargo test`
 | `fail_alias*.sig`, `fail_tele.sig` | Saturated families smuggled as terms (via aliases, lets, projections, telescopes) |
 | `fail_k_conv.sig` | K-as-conversion over-identifying branches |
 | `fail_leib_lift.sig` | Leibniz proofs lifted into large motives |
-| `fail_quot*.sig` | Bad carrier/relation shapes; stuck eliminations |
+| `fail_subsumes_pmct.sig` | Contravariant Pi subsumption leaking small-predicate PMCT eta onto large predicates |
+| `fail_quot*.sig` | Bad carrier/relation shapes; stuck non-reflexive `quot_sound` eliminations |
 | `fail_forward.sig`, `fail_self.sig`, `fail_bogus_rec.sig` | Non-terminating or self-referential unfolding |
-| `fail_hole*.sig` | Unchecked/meta solutions escaping |
+| `fail_hole*.sig`, `fail_hole_subtyping.sig` | Unchecked/meta solutions escaping, context/subtyping mismatch (`* : *`, `Type0 : Type0`, second-order spine smuggling, closed Hurkens `Void`) |
 | `fail_void.sig`, `fail_unit.sig` | Sort confusion (`() : Void`, `Unit : Unit`) |
 | `fail_either.sig` | Bare injections, non-sum scrutinees, bad motives |
 
@@ -235,10 +254,11 @@ W-iota + transport + eta machinery.
 
 Honest boundaries of the current assurance:
 
-1. **`conv`'s well-typedness contract is enforced socially, not
-   mechanically.** The engine cannot locally prove it is only fed
-   well-typed values. Mitigation on the roadmap: debug-mode guards, or
-   eventual typed conversion.
+1. **Conversion is type-directed, not independently proof-checked.**
+   `conv_at_m` / `conv_type_m` / `conv_neutral_m` enforce eta rules from
+   the threaded comparison type with no untyped fallbacks, but there is
+   still no independent kernel proof-term re-checker verifying that every
+   caller passes a well-typed comparison type.
 2. **Strong normalization is not proven.** Divergence is prevented
    operationally (fuel/depth caps make the checker total); the terms' own
    normalizability is empirical, backed by no fixpoints/no
@@ -252,11 +272,10 @@ Honest boundaries of the current assurance:
 
 ## Roadmap to full assurance
 
-1. **Engine invariants** (days): debug assertions on the conv/unify input
-   contract; property tests — generated well-typed conversions must be
-   symmetric and transitive in outcome; the `Void`-search oracle: a
-   fuel-bounded generator enumerating candidate closed `Void` inhabitants
-   must fail on every one.
+1. **Engine invariants** (days): property tests — generated well-typed
+   conversions must be symmetric and transitive in outcome; the
+   `Void`-search oracle: a fuel-bounded generator enumerating candidate
+   closed `Void` inhabitants must fail on every one.
 2. **Grow the corpus** (ongoing): port the remaining standard paradoxes
    (Russell/Girard encodings, Coquand-style domain attacks) as new
    `fail_*` pins.
@@ -264,7 +283,7 @@ Honest boundaries of the current assurance:
    context well-formedness, validity, subject reduction per reduction
    kind (beta, delta, each iota, eta, W closure), then normalization.
    The genuinely nonstandard delta is W-iota's environment quoting
-   (`src/core.rs:662-665`).
+   (`w_rect_reduce`, `src/core.rs`).
 4. **Mechanization** (months, definitive): embed the core in Lean or
    Isabelle — syntax, typing, small-step reduction, Progress, Subject
    Reduction; then consistency by model. Given impredicative `*` plus large

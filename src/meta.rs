@@ -141,7 +141,9 @@ fn occurs_meta_closure(id: u32, c: &Closure) -> bool {
 
 fn occurs_meta_core(id: u32, t: &Core) -> bool {
     match t {
-        Core::Hole { id: j, .. } => *j == id,
+        Core::Hole { id: j, spine, .. } => {
+            *j == id || spine.as_ref().is_some_and(|sp| sp.iter().any(|e| occurs_meta_core(id, e)))
+        }
         Core::Bound(_)
         | Core::Global(_, _)
         | Core::QuotLift
@@ -256,7 +258,13 @@ fn free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
                 _ => free_levels_value(entry, out),
             }
         }
-        Core::Hole { .. } => {}
+        Core::Hole { spine, .. } => {
+            if let Some(sp) = spine {
+                for e in sp {
+                    free_levels_core(e, env, c, out);
+                }
+            }
+        }
         Core::Global(_, _)
         | Core::QuotLift
         | Core::QuotInd

@@ -20,10 +20,11 @@ boundary is pinned in an `examples/fail_*.sig` file (tour in
   `(P : (X -> *)) -> P u -> P v` (the statement `path X u v` makes;
   `src/check.rs` header). Primitives inline it rather than depending on
   the derived `path` — that is why the notation exists.
-- `≡` — definitional equality: holds in `conv` (`src/core.rs:1062`, NbE —
-  beta + delta + iota + eta, including the type-directed PMCT eta), so it
+- `≡` — definitional equality: holds in type-directed conversion
+  (`conv_type_m` / `conv_at_m` / `conv_neutral_m`, `src/core.rs`, NbE —
+  beta + delta + iota + eta, including uniform PMCT eta), so it
   needs no proof term. `quot_sound` is the primitive axiom: equations
-  between classes go through that proof.
+  between distinct classes go through that proof.
 
 ## Checking direction
 
@@ -248,9 +249,8 @@ u : Unit          ≡  ()        -- eta: every neutral converts with ()
 ```
 
   Unit-eta is what discharges payload equalities in the `WNat` `inl`-case
-  (`examples/funext.sig`, `examples/nat.sig`). Sound for well-typed inputs
-  — same approximation class as cumulativity-in-conversion
-  (`src/check.rs:113`).
+  (`examples/funext.sig`, `examples/nat.sig`). Enforced type-directed by
+  `conv_at_m` exclusively at type `Unit`.
 
 ```sigil
 def unitVal : Unit = ();
@@ -291,11 +291,11 @@ def leftIsUnit : Unit = either_rect Unit Unit (\_. Unit) (\_. ()) (\_. ()) (inl 
 w_rect A B P s (sup A B a f)  ≡  s a f (\b. w_rect A B P s (f b))
 ```
 
-  The reduct builds an induction-hypothesis closure, so (unlike every
-  other iota) this one needs an environment: it fires in `eval`
-  (`src/core.rs:350`), never in `do_apply`/`whnf`; sound and complete
-  given fixed globals — anything left stuck has a truly neutral scrutinee
-  that later `whnf` calls leave stuck too.
+  The reduct builds an induction-hypothesis closure by quoting components
+  one level above the maximum free level appearing in `A, B, P, s, f`
+  inside `w_rect_reduce` (`elim_redex`, `src/core.rs`), so W-iota fires
+  uniformly across `eval`, `do_apply`, and `whnf` (including when `sup`
+  only emerges after another eliminator reduces).
 
 ```sigil
 def Bool : * = Unit or Unit;
@@ -333,7 +333,7 @@ def wzero : WNat = sup Bool Bf (inl ()) (\x. absurd WNat x);
 
 ```text
 quot_lift A R B f h (quot_mk a)  ≡  f a        -- iota (same on quot_ind)
-quot_sound A R a b h             — no iota: stuck-neutral (no exactness)
+quot_sound A R a b h             — no iota: stuck-neutral when a ≢ b (reflexive a ≡ b reduces by uniform PMCT eta)
 ```
 
   Derived truncation: `Squash A := Quot A (\_ _. Unit)`; `squash_rect`
@@ -363,23 +363,24 @@ path_subst T v v (id_path T v) M h  ≡  h
 - ✗ a large-family lift (`P : T -> Type`) is rejected — conversion is
   equality, not lifting (`examples/fail_leib_lift.sig`).
 
-- **Eta** (type-directed, `conv` / `pmct_eta_normalize`
-  `src/core.rs`): any `p` whose type unfolds to
-  `(P:T -> *) -> P v -> P v` converts with `\P x. x`; consequently
-  `p P x ≡ x` for every `P` and `x : P v`.
+- **Eta** (type-directed, `conv_at_m` / `pmct_eta_step`, `src/core.rs`):
+  any term `p` whose type unfolds to `(P:T -> *) -> P v -> P v` converts
+  uniformly with `\P x. x` (including reflexive `quot_sound` when
+  `a ≡ b`); consequently `p P x ≡ x` for every `P : T -> *` and
+  `x : P v`.
 - This is the parametricity/free-theorem principle behind the Lean axiom
   `axiom pmct_eta_1 {v:T} (p : (P:T -> Sort _) -> P v -> P v) :
   p = fun _ x => x`. It is stronger than ordinary function eta and is an
   adopted trusted rule, not a derivable computation rule. It is
   deliberately restricted to `P : T -> *`; the large-family version
-  (`P : T -> Type`) is not identified.
-- Unlike the shape-only Sigma/Unit arms, this rule needs the type of the
-  neutral, so the single conversion entry point (`conv`) is always
-  threaded with variable types and global recorded types; there is no
-  untyped conversion API.
-- **Pin**: `pmct_eta_holds` (`src/check.rs`) checks both
-  `p ≡ \P x. x` and `p P x ≡ x`, and rejects the same claims for
-  `f : A -> A` and for `P : T -> Type`.
+  (`P : T -> Type`) is not identified (`✗ examples/fail_subsumes_pmct.sig`).
+- Every eta rule (`Unit`, `Sigma`, `Pi`, `PMCT`) is driven by the
+  comparison type threaded through `conv_at_m` alongside variable types
+  (including domains pushed under `Lam`/`Lam`), primitive constant types,
+  and global recorded types; there is no untyped conversion API.
+- **Pin**: `pmct_eta_holds`, `pmct_eta_lambda_transitivity_and_reflexive_sound`,
+  and `subsumes_binds_subtype_domain_and_allows_small_congruence`
+  (`src/check.rs`).
 
 ```sigil
 def pmct_beta : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) ->

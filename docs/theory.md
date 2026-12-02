@@ -84,34 +84,39 @@ primitive `Eq`, no `Prop` sort.
 
 ## Conversion vs subsumption
 
-Conversion (`src/core.rs:conv`) is *equality*: beta/delta + eta for
-functions, pairs, and Unit, plus the type-directed PMCT eta; sorts by
-equality (distinct concrete levels fail; variable-involving sorts
-record both-direction `<=` and hold). `*` does *not* lift inside `conv`.
+Conversion (`src/core.rs:conv_type_m`, `conv_at_m`, `conv_neutral_m`) is
+**type-directed equality**: beta/delta + eta for functions, pairs, and
+Unit, plus uniform PMCT eta; sorts compare by equality (distinct concrete
+levels fail; variable-involving sorts record both-direction `<=` and
+hold). `*` does *not* lift inside conversion, and failed comparisons roll
+back any speculative universe constraints.
 
 One-directional cumulativity (`*` and lower levels lift) and function
-subsumption (contravariant domains, covariant codomains) live in the
-checker's `expect_conv` / `require_sort_le`, not in `conv`. This keeps small
-and large motive families from being equated inside conversion
-(`liftPath`-shaped ascriptions stay rejected) while `*`-motives still check
-against level-general primitives through subsumption.
+subsumption (contravariant domains, covariant codomains, binding the
+fresh variable at the subtype domain `d2`) live in the checker's
+`expect_conv` / `subsumes` / `require_sort_le`, not in conversion. This
+keeps small and large motive families from being equated inside conversion
+(`liftPath`-shaped ascriptions and large-predicate PMCT bypasses stay
+rejected) while `*`-motives still check against level-general primitives
+through subsumption.
 
-PMCT eta is the one type-directed conversion arm (`conv`,
-`pmct_eta_normalize`). Conversion is threaded with the variable types of
-the checker's context and with each global's recorded type (`GlobalDef.ty`).
-A neutral whose type unfolds to `(P:T -> *) -> P v -> P v` normalizes to
-`\P x. x`, so an application rooted at it drops to its second argument
+PMCT eta applies uniformly across `conv_at_m` and `pmct_eta_step`.
+Conversion threads the comparison type, the context's variable types
+(pushing `Some(dom)` under `Lam`/`Lam`), primitive constant types
+(`prim_conv_type`), and each global's recorded type (`GlobalDef.ty`).
+Any term of type `(P:T -> *) -> P v -> P v` (including reflexive
+`quot_sound A R a b h` when `a ≡ b`) converts with `\P x. x`, and any
+application rooted at such a neutral reduces to its second argument
 (`p P x ≡ x`). This is a parametricity/free-theorem premise, stronger than
 ordinary function eta, and is deliberately restricted to small predicates
-`P : T -> *`; `P : T -> Type` does not get the rule. There is no untyped
-conversion entry point: every caller supplies the ambient variable-type
-vector (empty only for genuinely closed queries).
+`P : T -> *`; `P : T -> Type` does not get the rule.
 
 Evaluation is fuel-bounded (`FUEL_LIMIT = 400_000`) with nesting caps
 (`EVAL_DEPTH_LIMIT`, `DEPTH_LIMIT`). Divergence and hostile nesting become
 checked errors, never hangs or host overflows. `whnf` unfolds globals
-(backwards-only references, so unfolding is well-founded) and fires
-eliminator iota for redexes completed by unfolding.
+(backwards-only references, so unfolding is well-founded) and loops over
+eliminator iota redexes (including `w_rect`) completed by unfolding or
+prior eliminator reductions.
 
 ## Dependent functions
 
@@ -177,10 +182,11 @@ truncation sound. Computation holds definitionally.
 (`src/check.rs:w_type` — the only hand-built type recording constraints).
 Complete `W A B` spines compute their level from the actuals, so small-data
 trees still live in `*`. `sup` introduction, dependent `w_rect` with iota
-`s a f (λb. w_rect ... (f b))`. The IH closure needs an environment, so
-W-iota fires in `eval` (which has one), never in `do_apply`/`whnf`; it
-quotes components one level above the environment and evaluates in a mirror
-environment so free variables keep their levels.
+`s a f (λb. w_rect ... (f b))`. W-iota (`w_rect_reduce` inside `elim_redex`)
+fires uniformly across `eval`, `do_apply`, and `whnf`; it quotes the IH
+components one level above the maximum free level in `A, B, P, s, f` and
+evaluates in a mirror environment so free variables keep their levels
+without capture.
 
 Nat is derived two ways (`examples/nat.sig`): structurally via `W` over a
 split Bool family (formation, intro, `nat_rec` computing definitionally via
@@ -200,13 +206,18 @@ transport + iota-under-eta, no exactness.
 
 ## Holes
 
-`_` scopes to `Core::Hole` (globally unique ids). Check fills determined
+`_` scopes to `Core::Hole` (globally unique ids; quoted holes preserve
+their occurrence spine as `spine: Some(..)`). Check fills determined
 shapes (Pi eta-expansion, `()` for `Unit`) or records a metavariable;
-`expect_conv` routes through Miller-pattern `unify` (occurs check + level
-bound to the oldest context, postponement with drain, zonking). `let`-style
-`_`-annotations infer like unannotated lets. Unsolved holes fail the def
-with located errors; recorded globals are asserted meta-free
-(`examples/holes.sig`, `fail_hole*.sig`).
+bare `_` in type position (`check_ty`) elaborates as a typed hole of sort
+`Type(?l)`. `expect_conv` routes through type-directed Miller-pattern
+`unify` (occurs check, scope bound to `origin_len`, inversion and
+typechecking of candidate solutions inside `origin_ctx` under atomic
+`Checkpoint`/`urollback`, spine validation on quoted holes, postponement
+with drain, zonking). `let`-style and top-level bare `_`-annotations infer
+like unannotated lets. Unsolved holes and any unresolved deferred
+equations fail the def with located errors; recorded globals are asserted
+meta-free (`examples/holes.sig`, `fail_hole*.sig`).
 
 ## Totality and non-goals
 
