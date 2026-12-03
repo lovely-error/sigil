@@ -1,4 +1,5 @@
 mod app;
+mod dep_map;
 mod document;
 mod highlight;
 mod worker;

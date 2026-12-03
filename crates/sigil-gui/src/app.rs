@@ -6,9 +6,16 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Mo
 use sigil_neo::check::{ItemCheckReport, ItemStatus, ScratchpadOutput, ScratchpadQuery};
 use sigil_neo::lexer::{line_col, Span};
 
+use crate::dep_map::{DepEdgeKind, DepMapAction, DepMapState, NodeSnapshot, NodeStatus};
 use crate::document::{ItemKind, ProjectDoc};
 use crate::highlight::highlight_sigil;
 use crate::worker::{WorkerCmd, WorkerEvent, WorkerHandle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CenterView {
+    Editor,
+    DepMap,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutlineFilter {
@@ -21,6 +28,7 @@ enum OutlineFilter {
 enum InspectorTab {
     Holes,
     Scope,
+    Deps,
     Scratchpad,
 }
 
@@ -46,9 +54,11 @@ enum ItemRuntimeState {
     Unchecked,
     Stale {
         previous: Option<ItemCheckReport>,
+        def_slot: Option<usize>,
     },
     Checked {
         report: ItemCheckReport,
+        def_slot: Option<usize>,
         scope_preview: Vec<(String, Option<String>, bool)>,
         active_rewrites: Vec<String>,
         elapsed_ms: u64,
@@ -59,8 +69,26 @@ impl ItemRuntimeState {
     fn report(&self) -> Option<&ItemCheckReport> {
         match self {
             ItemRuntimeState::Checked { report, .. } => Some(report),
-            ItemRuntimeState::Stale { previous } => previous.as_ref(),
+            ItemRuntimeState::Stale { previous, .. } => previous.as_ref(),
             ItemRuntimeState::Unchecked => None,
+        }
+    }
+
+    fn def_slot(&self) -> Option<usize> {
+        match self {
+            ItemRuntimeState::Checked { def_slot, .. }
+            | ItemRuntimeState::Stale { def_slot, .. } => *def_slot,
+            ItemRuntimeState::Unchecked => None,
+        }
+    }
+
+    fn node_status(&self) -> NodeStatus {
+        match self.badge_kind() {
+            StatusBadgeKind::Ok => NodeStatus::Ok,
+            StatusBadgeKind::Holes(n) => NodeStatus::Holes(n),
+            StatusBadgeKind::Poisoned => NodeStatus::Poisoned,
+            StatusBadgeKind::Failed => NodeStatus::Failed,
+            StatusBadgeKind::Stale => NodeStatus::Stale,
         }
     }
 
@@ -118,9 +146,12 @@ pub struct SigilApp {
     section_editor_open: bool,
     section_draft: String,
 
-    // Editor UI state
+    // Editor & center pane UI state
+    center_view: CenterView,
     pending_cursor_jump: Option<Span>,
     show_raw_modal: bool,
+    graph_version: u64,
+    dep_map: DepMapState,
 
     // Inspector UI state
     inspector_tab: InspectorTab,
@@ -172,8 +203,11 @@ impl SigilApp {
             collapsed_sections: HashSet::new(),
             section_editor_open: false,
             section_draft: String::new(),
+            center_view: CenterView::Editor,
             pending_cursor_jump: None,
             show_raw_modal: false,
+            graph_version: 1,
+            dep_map: DepMapState::default(),
             inspector_tab: InspectorTab::Holes,
             user_pinned_tab_for_item: None,
             show_normalized_types: false,
@@ -200,6 +234,8 @@ impl SigilApp {
     fn dispatch_load_all(&mut self) {
         self.sync_states_len();
         self.states.fill(ItemRuntimeState::Unchecked);
+        self.graph_version = self.graph_version.wrapping_add(1);
+        self.dep_map.focus_on(self.active_index);
         let generation = self.worker.next_generation();
         self.current_gen = generation;
         self.checking_active = true;
@@ -249,31 +285,80 @@ impl SigilApp {
     }
 
     fn mark_stale_from(&mut self, from_index: usize) {
+        let mut changed = false;
         for state in self.states.iter_mut().skip(from_index) {
             match state {
-                ItemRuntimeState::Checked { report, .. } => {
+                ItemRuntimeState::Checked {
+                    report, def_slot, ..
+                } => {
                     *state = ItemRuntimeState::Stale {
                         previous: Some(report.clone()),
+                        def_slot: *def_slot,
                     };
+                    changed = true;
                 }
                 ItemRuntimeState::Stale { .. } | ItemRuntimeState::Unchecked => {}
             }
         }
+        if changed {
+            self.graph_version = self.graph_version.wrapping_add(1);
+        }
     }
 
     fn mark_stale_indices(&mut self, indices: &[usize]) {
+        let mut changed = false;
         for &idx in indices {
             if let Some(state) = self.states.get_mut(idx) {
                 match state {
-                    ItemRuntimeState::Checked { report, .. } => {
+                    ItemRuntimeState::Checked {
+                        report, def_slot, ..
+                    } => {
                         *state = ItemRuntimeState::Stale {
                             previous: Some(report.clone()),
+                            def_slot: *def_slot,
                         };
+                        changed = true;
                     }
                     ItemRuntimeState::Stale { .. } | ItemRuntimeState::Unchecked => {}
                 }
             }
         }
+        if changed {
+            self.graph_version = self.graph_version.wrapping_add(1);
+        }
+    }
+
+    fn ensure_dep_graph(&mut self) {
+        let show_norm = self.show_normalized_types;
+        let snapshots: Vec<NodeSnapshot<'_>> = self
+            .states
+            .iter()
+            .map(|st| {
+                let rep = st.report();
+                let elaborated_ty = rep.and_then(|r| match &r.status {
+                    ItemStatus::Ok {
+                        elaborated_ty,
+                        elaborated_ty_norm,
+                        ..
+                    } => {
+                        if show_norm {
+                            elaborated_ty_norm.clone().or_else(|| elaborated_ty.clone())
+                        } else {
+                            elaborated_ty.clone()
+                        }
+                    }
+                    _ => None,
+                });
+                NodeSnapshot {
+                    report: rep,
+                    def_slot: st.def_slot(),
+                    status: st.node_status(),
+                    elaborated_ty,
+                }
+            })
+            .collect();
+        self.dep_map
+            .sync_graph(&self.doc, &snapshots, self.graph_version);
     }
 
     fn auto_pick_inspector_tab(&mut self, idx: usize) {
@@ -300,6 +385,7 @@ impl SigilApp {
                 WorkerEvent::ItemResult {
                     index,
                     generation,
+                    def_slot,
                     report,
                     scope_preview,
                     active_rewrites,
@@ -311,10 +397,12 @@ impl SigilApp {
                     if index < self.states.len() {
                         self.states[index] = ItemRuntimeState::Checked {
                             report,
+                            def_slot,
                             scope_preview,
                             active_rewrites,
                             elapsed_ms,
                         };
+                        self.graph_version = self.graph_version.wrapping_add(1);
                         if index == self.active_index {
                             self.auto_pick_inspector_tab(index);
                         }
@@ -416,6 +504,7 @@ impl SigilApp {
         self.user_pinned_tab_for_item = None;
         self.scratch_hole_index = None;
         self.section_editor_open = false;
+        self.dep_map.focus_on(idx);
 
         if !flushed_prev {
             if self.states.get(idx).is_some_and(|s| s.is_stale()) {
@@ -624,6 +713,22 @@ impl SigilApp {
                         self.pending_edit_at = None;
                         self.dispatch_check_up_to(self.doc.items.len() - 1);
                     }
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.center_view == CenterView::DepMap, "Dep Map")
+                        .clicked()
+                    {
+                        if self.center_view != CenterView::DepMap {
+                            self.center_view = CenterView::DepMap;
+                            self.dep_map.focus_on(self.active_index);
+                        }
+                    }
+                    if ui
+                        .selectable_label(self.center_view == CenterView::Editor, "Editor")
+                        .clicked()
+                    {
+                        self.center_view = CenterView::Editor;
+                    }
                 });
             });
         });
@@ -747,7 +852,9 @@ impl SigilApp {
                         let new_idx = self.doc.insert_item(self.active_index, ItemKind::Def);
                         self.states.insert(new_idx, ItemRuntimeState::Unchecked);
                         self.mark_stale_from(new_idx + 1);
+                        self.graph_version = self.graph_version.wrapping_add(1);
                         self.active_index = new_idx;
+                        self.dep_map.focus_on(new_idx);
                         self.user_pinned_tab_for_item = None;
                         self.dispatch_edit_at(new_idx, false);
                     }
@@ -756,7 +863,9 @@ impl SigilApp {
                         let new_idx = self.doc.insert_item(pos, ItemKind::Def);
                         self.states.insert(new_idx, ItemRuntimeState::Unchecked);
                         self.mark_stale_from(new_idx + 1);
+                        self.graph_version = self.graph_version.wrapping_add(1);
                         self.active_index = new_idx;
+                        self.dep_map.focus_on(new_idx);
                         self.user_pinned_tab_for_item = None;
                         self.dispatch_edit_at(new_idx, false);
                     }
@@ -765,7 +874,9 @@ impl SigilApp {
                         let new_idx = self.doc.insert_item(pos, ItemKind::Rewrite);
                         self.states.insert(new_idx, ItemRuntimeState::Unchecked);
                         self.mark_stale_from(new_idx + 1);
+                        self.graph_version = self.graph_version.wrapping_add(1);
                         self.active_index = new_idx;
+                        self.dep_map.focus_on(new_idx);
                         self.user_pinned_tab_for_item = None;
                         self.dispatch_edit_at(new_idx, false);
                     }
@@ -778,7 +889,9 @@ impl SigilApp {
                             let st = self.states.remove(from);
                             self.states.insert(to, st);
                             self.mark_stale_from(to);
+                            self.graph_version = self.graph_version.wrapping_add(1);
                             self.active_index = to;
+                            self.dep_map.focus_on(to);
                             self.dispatch_edit_at(to, self.auto_check_downstream);
                         }
                     }
@@ -791,7 +904,9 @@ impl SigilApp {
                             let st = self.states.remove(from);
                             self.states.insert(to, st);
                             self.mark_stale_from(from);
+                            self.graph_version = self.graph_version.wrapping_add(1);
                             self.active_index = to;
+                            self.dep_map.focus_on(to);
                             self.dispatch_edit_at(from, self.auto_check_downstream);
                         }
                     }
@@ -810,7 +925,9 @@ impl SigilApp {
                             self.states.remove(del_idx);
                             let check_from = del_idx.min(self.doc.items.len() - 1);
                             self.mark_stale_from(check_from);
+                            self.graph_version = self.graph_version.wrapping_add(1);
                             self.active_index = next_idx;
+                            self.dep_map.focus_on(next_idx);
                             self.user_pinned_tab_for_item = None;
                             self.dispatch_edit_at(check_from, self.auto_check_downstream);
                         }
@@ -827,6 +944,7 @@ impl SigilApp {
                         if ui.small_button("Set").clicked() {
                             self.doc
                                 .set_section(self.active_index, Some(self.section_draft.clone()));
+                            self.graph_version = self.graph_version.wrapping_add(1);
                             self.section_editor_open = false;
                         }
                     });
@@ -1053,12 +1171,24 @@ impl SigilApp {
                     });
             } else {
                 ui.label(
-                    RichText::new("Ctrl+S Save  |  Ctrl+O Open  |  Ctrl+Enter Check Now")
+                    RichText::new("Ctrl+S Save  |  Ctrl+O Open  |  Ctrl+Enter Check Now  |  Ctrl+M Dep Map")
                         .small()
                         .weak(),
                 );
             }
         });
+    }
+
+    fn render_dep_map(&mut self, ctx: &egui::Context) {
+        self.ensure_dep_graph();
+        let active_idx = self.active_index;
+        let action = egui::CentralPanel::default()
+            .show(ctx, |ui| self.dep_map.render_center(ui, active_idx))
+            .inner;
+        if let DepMapAction::OpenInEditor(idx) = action {
+            self.select_item(idx);
+            self.center_view = CenterView::Editor;
+        }
     }
 
     fn render_inspector(&mut self, ctx: &egui::Context) {
@@ -1103,6 +1233,13 @@ impl SigilApp {
                         self.user_pinned_tab_for_item = Some(idx);
                     }
                     if ui
+                        .selectable_label(self.inspector_tab == InspectorTab::Deps, "Deps")
+                        .clicked()
+                    {
+                        self.inspector_tab = InspectorTab::Deps;
+                        self.user_pinned_tab_for_item = Some(idx);
+                    }
+                    if ui
                         .selectable_label(
                             self.inspector_tab == InspectorTab::Scratchpad,
                             "Scratchpad",
@@ -1113,16 +1250,22 @@ impl SigilApp {
                         self.user_pinned_tab_for_item = Some(idx);
                     }
                 });
-                if self.inspector_tab != InspectorTab::Scratchpad {
+                if matches!(self.inspector_tab, InspectorTab::Holes | InspectorTab::Scope) {
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.show_normalized_types, "Show normalized");
+                        if ui
+                            .checkbox(&mut self.show_normalized_types, "Show normalized")
+                            .changed()
+                        {
+                            self.graph_version = self.graph_version.wrapping_add(1);
+                        }
                     });
                 }
                 ui.separator();
 
                 match self.inspector_tab {
                     InspectorTab::Holes => self.render_holes_tab(ui, idx, &item_state),
-                    InspectorTab::Scope => self.render_scope_tab(ui, &item_state),
+                    InspectorTab::Scope => self.render_scope_tab(ui, idx, &item_state),
+                    InspectorTab::Deps => self.render_deps_tab(ui, idx),
                     InspectorTab::Scratchpad => self.render_scratchpad_tab(ui, idx),
                 }
             });
@@ -1341,7 +1484,12 @@ impl SigilApp {
         }
     }
 
-    fn render_scope_tab(&mut self, ui: &mut egui::Ui, state: &ItemRuntimeState) {
+    fn render_scope_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        idx: usize,
+        state: &ItemRuntimeState,
+    ) {
         let Some(rep) = state.report() else {
             ui.label("Type & scope information will appear once checked.");
             return;
@@ -1385,15 +1533,25 @@ impl SigilApp {
         }
 
         ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!(
-                "Dependencies: {} type, {} unfolded",
-                rep.deps.type_deps.len(),
-                rep.deps.body_deps.len()
-            ))
-            .small()
-            .weak(),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Dependencies: {} type, {} unfolded",
+                    rep.deps.type_deps.len(),
+                    rep.deps.body_deps.len()
+                ))
+                .small()
+                .weak(),
+            );
+            if ui.small_button("Inspect Deps").clicked() {
+                self.inspector_tab = InspectorTab::Deps;
+                self.user_pinned_tab_for_item = Some(idx);
+            }
+            if ui.small_button("Dep Map").clicked() {
+                self.center_view = CenterView::DepMap;
+                self.dep_map.focus_on(idx);
+            }
+        });
 
         ui.add_space(6.0);
         ui.label(
@@ -1464,6 +1622,117 @@ impl SigilApp {
                     }
                 }
             });
+    }
+
+    fn render_deps_tab(&mut self, ui: &mut egui::Ui, idx: usize) {
+        self.ensure_dep_graph();
+        if idx >= self.dep_map.graph.nodes.len() {
+            ui.label("No definition selected.");
+            return;
+        }
+
+        let dir_up = self.dep_map.graph.direct_upstream(idx, true, true);
+        let dir_down = self.dep_map.graph.direct_downstream(idx, true, true);
+        let tr_up = self.dep_map.graph.transitive_upstream(idx, true, true);
+        let tr_down = self.dep_map.graph.transitive_downstream(idx, true, true);
+
+        let up_rows: Vec<(usize, String, bool, NodeStatus, DepEdgeKind)> = dir_up
+            .iter()
+            .filter_map(|e| {
+                self.dep_map.graph.nodes.get(e.from).map(|n| {
+                    (e.from, n.name.clone(), n.is_rewrite, n.status, e.kind())
+                })
+            })
+            .collect();
+        let down_rows: Vec<(usize, String, bool, NodeStatus, DepEdgeKind)> = dir_down
+            .iter()
+            .filter_map(|e| {
+                self.dep_map.graph.nodes.get(e.to).map(|n| {
+                    (e.to, n.name.clone(), n.is_rewrite, n.status, e.kind())
+                })
+            })
+            .collect();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} up ({} total)  |  {} down ({} total)",
+                    up_rows.len(),
+                    tr_up.len(),
+                    down_rows.len(),
+                    tr_down.len()
+                ))
+                .small()
+                .weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("View in Dep Map").clicked() {
+                    self.center_view = CenterView::DepMap;
+                    self.dep_map.focus_on(idx);
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let mut jump_to: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("deps_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("Depends on ({} direct)", up_rows.len())).strong(),
+                );
+                if up_rows.is_empty() {
+                    ui.label(RichText::new("None (leaf definition)").small().weak());
+                } else {
+                    for &(u, ref name, is_rw, status, kind) in &up_rows {
+                        ui.horizontal(|ui| {
+                            paint_dot(ui, status.color(), status.is_filled());
+                            let tag = if is_rw { "rw" } else { "def" };
+                            if ui
+                                .selectable_label(false, format!("#{} {tag} {name}", u + 1))
+                                .clicked()
+                            {
+                                jump_to = Some(u);
+                            }
+                            render_edge_kind_pill(ui, kind);
+                        });
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Used by ({} direct, {} transitive)",
+                        down_rows.len(),
+                        tr_down.len()
+                    ))
+                    .strong(),
+                );
+                if down_rows.is_empty() {
+                    ui.label(RichText::new("None (no downstream dependents)").small().weak());
+                } else {
+                    for &(v, ref name, is_rw, status, kind) in &down_rows {
+                        ui.horizontal(|ui| {
+                            paint_dot(ui, status.color(), status.is_filled());
+                            let tag = if is_rw { "rw" } else { "def" };
+                            if ui
+                                .selectable_label(false, format!("#{} {tag} {name}", v + 1))
+                                .clicked()
+                            {
+                                jump_to = Some(v);
+                            }
+                            render_edge_kind_pill(ui, kind);
+                        });
+                    }
+                }
+            });
+
+        if let Some(target) = jump_to {
+            self.select_item(target);
+        }
     }
 
     fn render_scratchpad_tab(&mut self, ui: &mut egui::Ui, idx: usize) {
@@ -1610,17 +1879,32 @@ impl eframe::App for SigilApp {
 
         let ctrl_s = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
         let ctrl_o = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
+        let ctrl_m = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::M));
         if ctrl_s {
             self.save_file(false);
         }
         if ctrl_o {
             self.open_file_dialog();
         }
+        if ctrl_m {
+            match self.center_view {
+                CenterView::Editor => {
+                    self.center_view = CenterView::DepMap;
+                    self.dep_map.focus_on(self.active_index);
+                }
+                CenterView::DepMap => {
+                    self.center_view = CenterView::Editor;
+                }
+            }
+        }
 
         self.render_top_bar(ctx);
         self.render_outline(ctx);
         self.render_inspector(ctx);
-        self.render_editor(ctx);
+        match self.center_view {
+            CenterView::Editor => self.render_editor(ctx),
+            CenterView::DepMap => self.render_dep_map(ctx),
+        }
 
         // Global Ctrl+Enter recheck (runs after Scratchpad had first chance to consume it)
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
@@ -1665,6 +1949,15 @@ fn paint_dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
         ui.painter()
             .circle_stroke(center, 3.8, Stroke::new(1.3_f32, color));
     }
+}
+
+fn render_edge_kind_pill(ui: &mut egui::Ui, kind: DepEdgeKind) {
+    let (label, color) = match kind {
+        DepEdgeKind::BodyUnfolded => ("unfolded", Color32::from_rgb(238, 165, 65)),
+        DepEdgeKind::RewriteProof => ("rewrite", Color32::from_rgb(185, 130, 235)),
+        DepEdgeKind::TypeOnly => ("type", Color32::from_rgb(125, 165, 215)),
+    };
+    ui.label(RichText::new(label).small().monospace().color(color));
 }
 
 fn render_outline_badge(ui: &mut egui::Ui, kind: StatusBadgeKind) {

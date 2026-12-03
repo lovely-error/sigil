@@ -45,6 +45,7 @@ pub enum WorkerEvent {
     ItemResult {
         index: usize,
         generation: u64,
+        def_slot: Option<usize>,
         report: ItemCheckReport,
         scope_preview: Vec<(String, Option<String>, bool)>,
         active_rewrites: Vec<String>,
@@ -342,12 +343,14 @@ fn check_and_emit_append(
     ctx_ref: Option<&egui::Context>,
 ) {
     let (report, scope_preview, active_rewrites, elapsed_ms) = state.check_one_append(index, src);
+    let def_slot = state.items.get(index).and_then(|m| m.def_slot);
     emit(
         evt_tx,
         ctx_ref,
         WorkerEvent::ItemResult {
             index,
             generation,
+            def_slot,
             report,
             scope_preview,
             active_rewrites,
@@ -393,12 +396,14 @@ fn process_dirty_range(
 
         let (report, scope_preview, active_rewrites, elapsed_ms, newly_dirty) =
             state.check_def_in_place(j, &sources[j]);
+        let def_slot = state.items.get(j).and_then(|m| m.def_slot);
         emit(
             evt_tx,
             ctx_ref,
             WorkerEvent::ItemResult {
                 index: j,
                 generation,
+                def_slot,
                 report,
                 scope_preview,
                 active_rewrites,
@@ -479,12 +484,14 @@ fn worker_loop(
                 if can_edit_in_place(&state, index, &sources) {
                     let (report, scope_preview, active_rewrites, elapsed_ms, _newly_dirty) =
                         state.check_def_in_place(index, &sources[index]);
+                    let def_slot = state.items.get(index).and_then(|m| m.def_slot);
                     emit(
                         &evt_tx,
                         ctx_ref,
                         WorkerEvent::ItemResult {
                             index,
                             generation,
+                            def_slot,
                             report,
                             scope_preview,
                             active_rewrites,
