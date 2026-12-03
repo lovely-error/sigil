@@ -1,15 +1,16 @@
 //! Top-level declaration checking, telescope desugaring, codomain inference,
 //! and shared finalization/rollback.
 
-use std::collections::HashMap;
 use crate::core::{
-    pretty_value, level_vars_constraint, level_vars_value,
-    Core, Env, GlobalDef, Sort, Value, FUEL_LIMIT,
+    pretty_core_human, pretty_value_display, level_vars_constraint, level_vars_value, Core, Env,
+    GlobalDef, RewriteTable, Sort, Value, FUEL_LIMIT,
 };
 use crate::lexer::Span;
 use crate::meta::contains_meta;
 use crate::parser::{SDecl, SExpr, SItem};
-use super::{Checker, Checkpoint, Ctx, Decl, Scheme};
+use super::{
+    Checker, Checkpoint, Ctx, Decl, ItemCheckReport, ItemDeps, ItemStatus, Scheme,
+};
 use super::scope::{display_name, fresh_wild};
 
 struct DeclCommit {
@@ -24,52 +25,250 @@ struct DeclCommit {
 impl Checker {
     /// Check a whole program. Continues past failures (poisoning later refs).
     pub fn check_program(&mut self, items: Vec<SItem>) {
-        // Duplicate top-level def names are rejected up front (all later dups fail).
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        let mut dup_count: HashMap<String, usize> = HashMap::new();
-        let mut def_idx = 0usize;
-        for item in &items {
-            if let SItem::Def(d) = item {
-                seen.entry(d.name.clone()).or_insert(def_idx);
-                *dup_count.entry(d.name.clone()).or_insert(0) += 1;
-                def_idx += 1;
+        for item in items {
+            let _ = self.check_item_inner(item);
+        }
+    }
+
+    /// Check a single top-level item incrementally against the current prefix
+    /// state, returning a structured report with elaborated type, holes, or errors.
+    pub fn check_item(&mut self, item: SItem, item_src: &str) -> ItemCheckReport {
+        self.source = item_src.to_string();
+        self.check_item_inner(item)
+    }
+
+    pub(super) fn check_item_inner(&mut self, item: SItem) -> ItemCheckReport {
+        match item {
+            SItem::Rewrite { name, name_span, span } => {
+                self.last_type_deps.clear();
+                self.last_ref_names.clear();
+                self.last_ref_names.push(name.clone());
+                let limit = self.visible_defs_limit.unwrap_or(self.gnames.len());
+                if let Some(ix) = self.gnames.iter().take(limit).position(|n| n == &name) {
+                    self.last_type_deps.push(ix);
+                }
+                self.gvals.start_unfold_tracking();
+                self.check_rewrite(name.clone(), name_span, span);
+                let deps = self.take_item_deps(limit);
+
+                let entry = self.rewrites.last().expect("rewrite pushed");
+                let status = match &entry.outcome {
+                    Ok(rule_id) => ItemStatus::Ok {
+                        elaborated_ty: None,
+                        elaborated_ty_norm: None,
+                        rule_id: Some(*rule_id),
+                        solved_holes: Vec::new(),
+                    },
+                    Err(rej) => ItemStatus::Failed {
+                        error: format!("{rej}"),
+                        span: Some(span),
+                        rewrite_reject: Some(rej.clone()),
+                    },
+                };
+                ItemCheckReport {
+                    name,
+                    is_rewrite: true,
+                    status,
+                    deps,
+                }
+            }
+            SItem::Def(d) => {
+                let limit = self.visible_defs_limit.unwrap_or(self.gnames.len());
+                let (def_name, early_err_span, early_failed) = self.run_def_into_tail(d, limit);
+                let deps = self.take_item_deps(limit);
+                let slot_idx = self.decls.len() - 1;
+                let status = if early_failed {
+                    let decl = &self.decls[slot_idx];
+                    ItemStatus::Failed {
+                        error: decl.error.clone().unwrap_or_default(),
+                        span: early_err_span,
+                        rewrite_reject: None,
+                    }
+                } else {
+                    self.build_def_status(slot_idx)
+                };
+                ItemCheckReport {
+                    name: def_name,
+                    is_rewrite: false,
+                    status,
+                    deps,
+                }
             }
         }
-        for item in items {
-            match item {
-                SItem::Rewrite { name, name_span, span } => {
-                    self.check_rewrite(name, name_span, span);
-                }
-                SItem::Def(d) => {
-                    if dup_count.get(&d.name).copied().unwrap_or(0) > 1 {
-                        // Only the first occurrence is checked; the rest fail.
-                        let first = *seen.get(&d.name).expect("seen");
-                        let this_index = self.gnames.len();
-                        if self.gnames.iter().any(|n| n == &d.name) && first < this_index + 1 {
-                            // This is a repeat occurrence: record failure without checking.
-                            let dup_name = d.name.clone();
-                            self.push_failed(
-                                d.name,
-                                Core::Sort(Sort::Star),
-                                Core::Sort(Sort::Star),
-                                format!("duplicate definition '{dup_name}' (first at decl {first})"),
-                            );
-                            continue;
-                        }
-                    }
-                    // Reserved names that would clash with syntax.
-                    if matches!(d.name.as_str(), "Type" | "def" | "rewrite" | "let" | "in" | "fun")
-                    {
-                        self.push_failed(
-                            d.name,
-                            Core::Sort(Sort::Star),
-                            Core::Sort(Sort::Star),
-                            "reserved name (clashes with a keyword)".to_string(),
-                        );
-                        continue;
-                    }
-                    self.check_decl(d);
-                }
+    }
+
+    /// Check a single `def` in place at `slot_idx`, preserving all downstream
+    /// global slot indices while restricting visibility strictly to `0..slot_idx`
+    /// and `rules_before`.
+    pub fn check_def_at(
+        &mut self,
+        slot_idx: usize,
+        d: SDecl,
+        item_src: &str,
+        rules_before: &RewriteTable,
+    ) -> ItemCheckReport {
+        assert!(slot_idx < self.gnames.len(), "slot_idx out of bounds");
+        let old_limit = self.visible_defs_limit.replace(slot_idx);
+        let old_rules = std::mem::replace(&mut self.gvals.rules, rules_before.clone());
+        let old_ucons = std::mem::take(&mut self.ucons);
+        let old_source = std::mem::replace(&mut self.source, item_src.to_string());
+
+        let (def_name, early_err_span, early_failed) = self.run_def_into_tail(d, slot_idx);
+        let deps = self.take_item_deps(slot_idx);
+
+        // Pop the appended result and write it into `slot_idx`.
+        let gname = self.gnames.pop().expect("pushed");
+        let gtype = self.gtypes.pop().expect("pushed");
+        let gval = self.gvals.pop().expect("pushed");
+        let gscheme = self.gschemes.pop().expect("pushed");
+        let failed = self.failed.pop().expect("pushed");
+        let decl = self.decls.pop().expect("pushed");
+
+        self.gnames[slot_idx] = gname;
+        self.gtypes[slot_idx] = gtype;
+        self.gvals.set(slot_idx, gval);
+        self.gschemes[slot_idx] = gscheme;
+        self.failed[slot_idx] = failed;
+        self.decls[slot_idx] = decl;
+
+        let status = if early_failed {
+            let decl = &self.decls[slot_idx];
+            ItemStatus::Failed {
+                error: decl.error.clone().unwrap_or_default(),
+                span: early_err_span,
+                rewrite_reject: None,
+            }
+        } else {
+            self.build_def_status(slot_idx)
+        };
+
+        self.visible_defs_limit = old_limit;
+        self.gvals.rules = old_rules;
+        self.ucons = old_ucons;
+        self.source = old_source;
+
+        ItemCheckReport {
+            name: def_name,
+            is_rewrite: false,
+            status,
+            deps,
+        }
+    }
+
+    /// Mark an existing `def` slot as parse-failed in place without shifting
+    /// downstream slot indices.
+    pub fn mark_def_parse_failed_at(
+        &mut self,
+        slot_idx: usize,
+        keep_name: String,
+        err_msg: String,
+        span: Option<Span>,
+    ) -> ItemCheckReport {
+        assert!(slot_idx < self.gnames.len(), "slot_idx out of bounds");
+        self.gnames[slot_idx] = keep_name.clone();
+        self.gtypes[slot_idx] = None;
+        self.gvals.set(slot_idx, None);
+        self.gschemes[slot_idx] = Scheme::default();
+        self.failed[slot_idx] = true;
+        self.decls[slot_idx] = Decl {
+            name: keep_name.clone(),
+            ty: Core::Sort(Sort::Star),
+            val: Core::Sort(Sort::Star),
+            ok: false,
+            error: Some(err_msg.clone()),
+        };
+        ItemCheckReport {
+            name: keep_name,
+            is_rewrite: false,
+            status: ItemStatus::Failed {
+                error: err_msg,
+                span,
+                rewrite_reject: None,
+            },
+            deps: ItemDeps::default(),
+        }
+    }
+
+    fn run_def_into_tail(&mut self, d: SDecl, limit: usize) -> (String, Option<Span>, bool) {
+        self.last_type_deps.clear();
+        self.last_ref_names.clear();
+        self.gvals.start_unfold_tracking();
+        let def_name = d.name.clone();
+
+        if let Some(first) = self.gnames.iter().take(limit).position(|n| n == &d.name) {
+            let msg = format!("duplicate definition '{def_name}' (first at decl {first})");
+            self.push_failed(
+                d.name,
+                Core::Sort(Sort::Star),
+                Core::Sort(Sort::Star),
+                msg,
+            );
+            return (def_name, Some(d.name_span), true);
+        }
+        if matches!(d.name.as_str(), "Type" | "def" | "rewrite" | "let" | "in" | "fun") {
+            self.push_failed(
+                d.name,
+                Core::Sort(Sort::Star),
+                Core::Sort(Sort::Star),
+                "reserved name (clashes with a keyword)".to_string(),
+            );
+            return (def_name, Some(d.name_span), true);
+        }
+
+        self.check_decl(d);
+        (def_name, None, false)
+    }
+
+    fn take_item_deps(&mut self, limit: usize) -> ItemDeps {
+        let mut body_deps = self.gvals.stop_and_take_unfolds();
+        body_deps.retain(|&g| g < limit);
+        let mut type_deps = std::mem::take(&mut self.last_type_deps);
+        type_deps.retain(|&g| g < limit);
+        type_deps.sort_unstable();
+        type_deps.dedup();
+        let mut ref_names = std::mem::take(&mut self.last_ref_names);
+        ref_names.sort();
+        ref_names.dedup();
+        ItemDeps {
+            type_deps,
+            body_deps,
+            ref_names,
+        }
+    }
+
+    fn build_def_status(&mut self, slot_idx: usize) -> ItemStatus {
+        let decl = &self.decls[slot_idx];
+        if decl.ok {
+            let ty_str = if matches!(decl.ty, Core::Hole { .. }) {
+                self.gtypes
+                    .get(slot_idx)
+                    .and_then(|o| o.as_ref())
+                    .map(|tv| pretty_value_display(tv, 0, &[], &self.gvals, &self.gnames, false))
+                    .unwrap_or_else(|| pretty_core_human(&decl.ty, &[], &self.gnames))
+            } else {
+                pretty_core_human(&decl.ty, &[], &self.gnames)
+            };
+            let ty_norm = self
+                .gtypes
+                .get(slot_idx)
+                .and_then(|o| o.as_ref())
+                .map(|tv| pretty_value_display(tv, 0, &[], &self.gvals, &self.gnames, true));
+            ItemStatus::Ok {
+                elaborated_ty: Some(ty_str),
+                elaborated_ty_norm: ty_norm,
+                rule_id: None,
+                solved_holes: std::mem::take(&mut self.last_solved_holes),
+            }
+        } else if !self.last_holes.is_empty() {
+            ItemStatus::HasHoles {
+                holes: std::mem::take(&mut self.last_holes),
+                error: decl.error.clone().unwrap_or_default(),
+            }
+        } else {
+            ItemStatus::Failed {
+                error: decl.error.clone().unwrap_or_default(),
+                span: None,
+                rewrite_reject: None,
             }
         }
     }
@@ -119,6 +318,9 @@ impl Checker {
         // so `Checkpoint` clones only this def's entries.
         self.metas.clear();
         self.postponed.clear();
+        self.last_holes.clear();
+        self.last_hole_snapshots.clear();
+        self.last_solved_holes.clear();
         // Universe checkpoint: anything recorded while checking this def is
         // rolled back on failure (a failed comparison must leave no trace).
         let ckpt = self.ucheckpoint();
@@ -209,8 +411,12 @@ impl Checker {
                 self.gschemes.push(scheme);
                 self.failed.push(false);
                 self.decls.push(Decl { name, ty: ty_core, val: val_core, ok: true, error: None });
+                self.last_solved_holes = self.collect_solved_hole_reports();
             }
             Err(msg) => {
+                let (holes, snaps) = self.collect_hole_reports_and_snapshots();
+                self.last_holes = holes;
+                self.last_hole_snapshots = snaps;
                 self.urollback(ckpt);
                 self.push_failed(name, ty_core, fail_val, msg);
             }
@@ -267,6 +473,9 @@ impl Checker {
         }
         // The value must check against the annotation.
         if let Err(e) = self.check(&val_core, &ty_val, &ctx) {
+            let (holes, snaps) = self.collect_hole_reports_and_snapshots();
+            self.last_holes = holes;
+            self.last_hole_snapshots = snaps;
             self.urollback(&ckpt);
             self.push_failed(name, ty_core, val_core, format!("{e}"));
             return;
@@ -348,7 +557,7 @@ impl Checker {
                 pname.clone()
             };
             locals.push(internal.clone());
-            ctx.push(dom_v, Value::Var(ctx.len()));
+            ctx.push_named(display_name(&internal), dom_v, Value::Var(ctx.len()));
             dom_cores.push(dom_c);
             names.push(internal);
         }
@@ -376,7 +585,7 @@ impl Checker {
         let mut fuel_body = FUEL_LIMIT;
         match self.whnf(&body_ty, &mut fuel_body) {
             Ok(Value::Sort(_)) => {}
-            Ok(other) => {
+            Ok(_) => {
                 self.urollback(&ckpt);
                 self.push_failed(
                     name,
@@ -384,7 +593,7 @@ impl Checker {
                     body_c,
                     format!(
                         "inferred codomain is not a type: body has type {}",
-                        pretty_value(&other, ctx.len(), &self.gvals, &self.gnames),
+                        self.fmt_val_in(&body_ty, &ctx),
                     ),
                 );
                 return;

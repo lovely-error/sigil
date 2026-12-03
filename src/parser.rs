@@ -110,6 +110,22 @@ pub enum SItem {
     Rewrite { name: String, name_span: Span, span: Span },
 }
 
+impl SItem {
+    pub fn span(&self) -> Span {
+        match self {
+            SItem::Def(d) => d.span,
+            SItem::Rewrite { span, .. } => *span,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            SItem::Def(d) => &d.name,
+            SItem::Rewrite { name, .. } => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SDecl {
     pub name: String,
@@ -720,6 +736,42 @@ pub fn parse_program(src: &str) -> Result<Vec<SItem>, ParseError> {
     }
 }
 
+/// Parse a single top-level `def` or `rewrite` item (consuming an optional trailing `;`).
+pub fn parse_item(src: &str) -> Result<SItem, ParseError> {
+    use crate::lexer::lex;
+    match lex(src) {
+        Ok(toks) => {
+            let mut p = Parser::new(toks, src.len());
+            while p.check(&TokKind::Semi) {
+                p.next();
+            }
+            if p.at_end() {
+                return Err(ParseError {
+                    span: p.eof_span(),
+                    msg: "expected 'def' or 'rewrite', found end of input".to_string(),
+                });
+            }
+            let item = if p.check(&TokKind::Rewrite) {
+                p.parse_rewrite()?
+            } else {
+                SItem::Def(p.parse_decl()?)
+            };
+            while p.check(&TokKind::Semi) {
+                p.next();
+            }
+            if !p.at_end() {
+                let t = p.peek().expect("not end");
+                return Err(ParseError {
+                    span: t.span,
+                    msg: format!("unexpected trailing token '{}'", t.text),
+                });
+            }
+            Ok(item)
+        }
+        Err(e) => Err(ParseError { span: e.span, msg: e.msg }),
+    }
+}
+
 /// Parse a single expression (for tests / REPL snippets).
 pub fn parse_expr(src: &str) -> Result<SExpr, ParseError> {
     use crate::lexer::lex;
@@ -1058,5 +1110,24 @@ mod tests {
         }
         s.push(';');
         assert!(parse_program(&s).is_err());
+    }
+
+    #[test]
+    fn parse_item_single_def_and_rewrite() {
+        let d1 = parse_item("def id (A : *) (x : A) : A = x;").expect("def with semi");
+        assert_eq!(d1.name(), "id");
+        assert!(matches!(d1, SItem::Def(_)));
+
+        let d2 = parse_item("def id2 : * = *").expect("def without semi");
+        assert_eq!(d2.name(), "id2");
+
+        let rw = parse_item("rewrite foo;").expect("rewrite");
+        assert_eq!(rw.name(), "foo");
+        assert!(matches!(rw, SItem::Rewrite { .. }));
+
+        assert!(parse_item("").is_err());
+        assert!(parse_item(";").is_err());
+        assert!(parse_item("def a : * = *; def b : * = *;").is_err());
+        assert!(parse_item("rewrite a; extra").is_err());
     }
 }

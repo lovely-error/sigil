@@ -20,6 +20,8 @@ pub(super) struct Scope<'a> {
     pub(super) wild_counter: &'a mut u32,
     pub(super) holes: &'a mut u32,
     pub(super) levels: &'a mut LevelSupply,
+    pub(super) type_deps: &'a mut Vec<usize>,
+    pub(super) ref_names: &'a mut Vec<String>,
 }
 
 impl<'a> Scope<'a> {
@@ -30,7 +32,9 @@ impl<'a> Scope<'a> {
                 return Some(Core::Bound(i));
             }
         }
+        self.ref_names.push(name.to_string());
         if let Some((ix, arity)) = self.globals.get(name) {
+            self.type_deps.push(*ix);
             // Fresh universe instance per reference (typical ambiguity:
             // each use varies independently; the checker records the
             // scheme's retained constraints, substituted).
@@ -56,6 +60,8 @@ impl Checker {
             wild_counter: &mut self.wild_counter,
             holes: &mut self.hole_supply,
             levels: &mut self.levels,
+            type_deps: &mut self.last_type_deps,
+            ref_names: &mut self.last_ref_names,
         };
         scope_expr(&mut scope, e)
     }

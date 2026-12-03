@@ -122,7 +122,7 @@ impl<'a> EvalCtx<'a> {
             Core::App(f, a) => {
                 let fv = self.eval_in(f, env, depth - 1)?;
                 let av = self.eval_in(a, env, depth - 1)?;
-                self.do_apply(fv, av, depth - 1)
+                self.do_apply_lazy(fv, av, depth - 1)
             }
             Core::Let { val, body, .. } => {
                 let vv = self.eval_in(val, env, depth - 1)?;
@@ -193,6 +193,42 @@ impl<'a> EvalCtx<'a> {
         } else {
             Ok(Value::App(Box::new(fun), Box::new(arg)))
         }
+    }
+
+    /// Lazy application for `eval_in`: performs beta-reduction and syntactic
+    /// eliminator iota-reduction without eagerly unfolding `Global` definitions,
+    /// preserving readable global names in evaluated values until `whnf` needs them.
+    fn do_apply_lazy(
+        &mut self,
+        fun: Value,
+        arg: Value,
+        depth: u32,
+    ) -> Result<Value, EvalError> {
+        if depth == 0 {
+            return Err(EvalError {
+                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                    .to_string(),
+            });
+        }
+        if let Value::Lam { body, .. } = &fun {
+            return self.apply_closure(body, arg, depth - 1);
+        }
+        let should_iota = match syntactic_app_head(&fun) {
+            (Value::Prim(Prim::SigRect), 4) => matches!(arg, Value::Pair(_, _)),
+            (Value::Prim(Prim::EitherRect), 5) => matches!(arg, Value::Inl(_) | Value::Inr(_)),
+            (Value::Prim(Prim::UnitRect), 2) => matches!(arg, Value::Prim(Prim::Pt)),
+            (Value::Prim(Prim::QuotLift | Prim::QuotInd), 5) => matches!(arg, Value::QuotMk(_)),
+            (Value::Prim(Prim::WRect), 4) => {
+                matches!(syntactic_app_head(&arg), (Value::Prim(Prim::Sup), 4))
+            }
+            _ => false,
+        };
+        if should_iota {
+            if let Some(v) = self.elim_redex(&fun, &arg, depth)? {
+                return Ok(v);
+            }
+        }
+        Ok(Value::App(Box::new(fun), Box::new(arg)))
     }
 
     /// Detect an eliminator iota redex: `fun` must unfold (fuel-bounded, so a
@@ -616,6 +652,7 @@ impl Closure {
 /// evaluation stays stuck (never fails on stuck terms); the checker rejects
 /// mismatches with a clean error when inferring the same node.
 pub(super) fn unfold_global(g: usize, inst: &[Level], globals: &GlobalVals) -> Option<Value> {
+    globals.record_unfold(g);
     let def = globals.get(g)?.as_ref()?;
     if def.levels.len() != inst.len() {
         return None;
@@ -623,6 +660,16 @@ pub(super) fn unfold_global(g: usize, inst: &[Level], globals: &GlobalVals) -> O
     let m: HashMap<u32, Level> =
         def.levels.iter().copied().zip(inst.iter().copied()).collect();
     Some(subst_level_value(&def.value, &m))
+}
+
+fn syntactic_app_head(v: &Value) -> (&Value, usize) {
+    let mut cur = v;
+    let mut argc = 0usize;
+    while let Value::App(f, _) = cur {
+        argc += 1;
+        cur = f;
+    }
+    (cur, argc)
 }
 
 fn lookup(env: &Env, ix: usize) -> Result<Value, EvalError> {

@@ -1,6 +1,7 @@
 //! Core IR (de Bruijn indices), NbE runtime values (de Bruijn levels),
 //! closures, globals, and evaluation error/limit constants.
 
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use crate::levels::{Level, Sort};
 use crate::lexer::Span;
@@ -248,11 +249,24 @@ use super::rewrite::RewriteTable;
 
 /// Values of already-checked globals, by def index. `None` = failed/unknown
 /// (never unfolded; referencing one is a scope/check error raised earlier).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct GlobalVals {
     vals: Vec<Option<GlobalDef>>,
     /// Active proof-gated rewrite rules consulted by `whnf_in` on stuck neutrals.
     pub rules: RewriteTable,
+    tracking_unfolds: Cell<bool>,
+    unfold_log: RefCell<Vec<usize>>,
+}
+
+impl Clone for GlobalVals {
+    fn clone(&self) -> Self {
+        Self {
+            vals: self.vals.clone(),
+            rules: self.rules.clone(),
+            tracking_unfolds: Cell::new(false),
+            unfold_log: RefCell::new(Vec::new()),
+        }
+    }
 }
 
 /// One global definition: its value plus its scheme level-variables in
@@ -266,10 +280,21 @@ pub struct GlobalDef {
 
 impl GlobalVals {
     pub fn new() -> Self {
-        Self { vals: Vec::new(), rules: RewriteTable::new() }
+        Self {
+            vals: Vec::new(),
+            rules: RewriteTable::new(),
+            tracking_unfolds: Cell::new(false),
+            unfold_log: RefCell::new(Vec::new()),
+        }
     }
     pub fn push(&mut self, v: Option<GlobalDef>) {
         self.vals.push(v);
+    }
+    pub fn pop(&mut self) -> Option<Option<GlobalDef>> {
+        self.vals.pop()
+    }
+    pub fn set(&mut self, ix: usize, v: Option<GlobalDef>) {
+        self.vals[ix] = v;
     }
     pub fn get(&self, ix: usize) -> Option<&Option<GlobalDef>> {
         self.vals.get(ix)
@@ -279,6 +304,26 @@ impl GlobalVals {
     }
     pub fn is_empty(&self) -> bool {
         self.vals.is_empty()
+    }
+    pub fn truncate(&mut self, defs_len: usize, rules_len: usize) {
+        self.vals.truncate(defs_len);
+        self.rules.truncate(rules_len);
+    }
+    pub fn start_unfold_tracking(&self) {
+        self.unfold_log.borrow_mut().clear();
+        self.tracking_unfolds.set(true);
+    }
+    pub fn stop_and_take_unfolds(&self) -> Vec<usize> {
+        self.tracking_unfolds.set(false);
+        let mut log = std::mem::take(&mut *self.unfold_log.borrow_mut());
+        log.sort_unstable();
+        log.dedup();
+        log
+    }
+    pub(crate) fn record_unfold(&self, g: usize) {
+        if self.tracking_unfolds.get() {
+            self.unfold_log.borrow_mut().push(g);
+        }
     }
 }
 

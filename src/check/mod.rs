@@ -157,16 +157,19 @@ mod universes;
 mod typing;
 mod unify;
 mod zonk;
+mod query;
 
 #[cfg(test)]
 mod tests;
 
+pub use query::{ScratchpadOutput, ScratchpadQuery};
+
 use crate::core::{
-    eval_m, pretty_core, quote_m, subst_vars_value, value_type, whnf_m,
-    Closure, ConvCtx, Core, Env, EvalCtx, EvalError, GlobalVals, RewriteReject, Sort, Value,
-    DEPTH_LIMIT, FUEL_LIMIT,
+    eval_m, pretty_core, pretty_core_display, pretty_value_display, quote, quote_m,
+    subst_level_value, subst_vars_value, value_type, whnf_m, Closure, ConvCtx, Core, Env, EvalCtx,
+    EvalError, GlobalVals, RewriteReject, RewriteTable, Sort, Value, DEPTH_LIMIT, FUEL_LIMIT,
 };
-use crate::levels::{Constraint, Level, LevelSupply};
+use crate::levels::{subst_level_constraint, Constraint, Level, LevelSupply};
 use crate::lexer::{Span, line_col};
 use crate::meta::free_levels_value;
 use std::collections::HashMap;
@@ -232,6 +235,116 @@ pub struct RewriteEntry {
     pub outcome: Result<usize, RewriteReject>,
 }
 
+/// Prefix checkpoint covering all append-only global checker state before an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemCheckpoint {
+    pub defs_len: usize,
+    pub rewrites_len: usize,
+    pub rules_len: usize,
+    pub ucons_len: usize,
+}
+
+/// One local hypothesis visible at a typed hole `_`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoleContextEntry {
+    pub name: String,
+    pub ty: String,
+    pub ty_norm: String,
+}
+
+/// Structured report for an unsolved typed hole `_`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoleReport {
+    pub id: u32,
+    pub span: Span,
+    pub context: Vec<HoleContextEntry>,
+    pub expected_ty: String,
+    pub expected_ty_norm: String,
+}
+
+/// Structured report for a solved typed hole `_`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolvedHoleReport {
+    pub id: u32,
+    pub span: Span,
+    pub ty: String,
+    pub ty_norm: String,
+    pub solution: String,
+    pub solution_norm: String,
+}
+
+/// Outcome of checking a single top-level `def` or `rewrite` item.
+#[derive(Debug, Clone)]
+pub enum ItemStatus {
+    Ok {
+        elaborated_ty: Option<String>,
+        elaborated_ty_norm: Option<String>,
+        rule_id: Option<usize>,
+        solved_holes: Vec<SolvedHoleReport>,
+    },
+    HasHoles {
+        holes: Vec<HoleReport>,
+        error: String,
+    },
+    Failed {
+        error: String,
+        span: Option<Span>,
+        rewrite_reject: Option<RewriteReject>,
+    },
+}
+
+/// Dependency summary captured while checking a single item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemDeps {
+    /// Global def slots whose type/scheme/status were referenced during checking.
+    pub type_deps: Vec<usize>,
+    /// Global def slots whose bodies were actually delta-unfolded via `unfold_global`.
+    pub body_deps: Vec<usize>,
+    /// Surface global/unresolved names referenced (catches renames & duplicate collisions).
+    pub ref_names: Vec<String>,
+}
+
+/// Canonicalized type/scheme signature of a definition slot for sound interface equality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefInterface {
+    pub name: String,
+    pub ok: bool,
+    pub arity: usize,
+    pub canon_constraints: Vec<Constraint>,
+    pub canon_ty: Option<Core>,
+}
+
+/// Canonicalized interface + body fingerprint of a definition slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefFingerprint {
+    pub interface: DefInterface,
+    pub canon_val: Option<Core>,
+}
+
+impl DefFingerprint {
+    pub fn interface_eq(&self, other: &Self) -> bool {
+        self.interface.ok
+            && other.interface.ok
+            && self.interface.canon_ty.is_some()
+            && self.interface == other.interface
+    }
+
+    pub fn body_eq(&self, other: &Self) -> bool {
+        self.interface_eq(other)
+            && self.canon_val.is_some()
+            && self.canon_val == other.canon_val
+    }
+}
+
+/// Structured check report for a single top-level item.
+#[derive(Debug, Clone)]
+pub struct ItemCheckReport {
+    pub name: String,
+    pub is_rewrite: bool,
+    pub status: ItemStatus,
+    pub deps: ItemDeps,
+}
+
 /// A universe scheme: the level variables a definition was generalized over
 /// (in instance order) plus the constraints mentioning them. Uses freshen
 /// every variable and re-add retained constraints (substituted), so one
@@ -250,9 +363,10 @@ impl Scheme {
     }
 }
 
-/// Typing context: parallel stacks for types and values of locals.
+/// Typing context: parallel stacks for names, types, and values of locals.
 #[derive(Debug, Clone, Default)]
 struct Ctx {
+    names: Vec<String>,        // binder names (outermost first)
     types: Vec<Option<Value>>, // types of levels (`None` only for untyped padding)
     values: Env,               // values of levels
 }
@@ -262,10 +376,16 @@ impl Ctx {
         self.types.len()
     }
     fn push(&mut self, ty: Value, val: Value) {
+        self.push_named("_", ty, val);
+    }
+    fn push_named(&mut self, name: impl Into<String>, ty: Value, val: Value) {
+        self.names.push(name.into());
         self.types.push(Some(ty));
         self.values.push(val);
     }
     fn push_untyped(&mut self, val: Value) {
+        let idx = self.names.len();
+        self.names.push(format!("x{idx}"));
         self.types.push(None);
         self.values.push(val);
     }
@@ -278,6 +398,7 @@ impl Ctx {
     }
 }
 
+#[derive(Clone)]
 pub struct Checker {
     /// Global names in source order.
     pub gnames: Vec<String>,
@@ -315,8 +436,29 @@ pub struct Checker {
     /// conversion, binder types, and scope.
     postponed: Vec<(Ctx, Value, Value, Option<Value>)>,
     /// Program source, for rendering hole spans as line:col in error
-    /// messages (set once per `check_program`).
+    /// messages (set once per `check_program` or per `check_item`).
     source: String,
+    /// Structured hole reports captured during the most recent `check_decl`
+    /// before per-definition rollback clears `metas`.
+    last_holes: Vec<HoleReport>,
+    /// Raw (zonked) hole context/type snapshots parallel to `last_holes`
+    /// for ephemeral hole-context scratchpad probing.
+    last_hole_snapshots: Vec<HoleSnapshot>,
+    /// Solved hole reports captured on a successful `check_decl`.
+    last_solved_holes: Vec<SolvedHoleReport>,
+    /// Optional visibility cap for in-place slot checking (`globals_map` only
+    /// exposes slots `< limit`).
+    visible_defs_limit: Option<usize>,
+    /// Global def slots referenced during the most recent scope resolution.
+    last_type_deps: Vec<usize>,
+    /// Surface global/unresolved names referenced during the most recent scope resolution.
+    last_ref_names: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct HoleSnapshot {
+    ty: Option<Value>,
+    origin_ctx: Ctx,
 }
 
 /// Checkpoint covering every mutable checking store: universe constraints,
@@ -393,7 +535,142 @@ impl Checker {
             metas: HashMap::new(),
             postponed: Vec::new(),
             source: String::new(),
+            last_holes: Vec::new(),
+            last_hole_snapshots: Vec::new(),
+            last_solved_holes: Vec::new(),
+            visible_defs_limit: None,
+            last_type_deps: Vec::new(),
+            last_ref_names: Vec::new(),
         }
+    }
+
+    /// Snapshot the current append-only global state before checking the next item.
+    pub fn item_checkpoint(&self) -> ItemCheckpoint {
+        ItemCheckpoint {
+            defs_len: self.gnames.len(),
+            rewrites_len: self.rewrites.len(),
+            rules_len: self.gvals.rules.len(),
+            ucons_len: self.ucons.len(),
+        }
+    }
+
+    /// Roll back all global checker state to `ckpt` in O(1), leaving monotonic
+    /// ID supplies (`wild_counter`, `hole_supply`, `levels`) intact.
+    pub fn truncate_to(&mut self, ckpt: ItemCheckpoint) {
+        self.gnames.truncate(ckpt.defs_len);
+        self.gtypes.truncate(ckpt.defs_len);
+        self.gschemes.truncate(ckpt.defs_len);
+        self.failed.truncate(ckpt.defs_len);
+        self.decls.truncate(ckpt.defs_len);
+        self.gvals.truncate(ckpt.defs_len, ckpt.rules_len);
+        self.rewrites.truncate(ckpt.rewrites_len);
+        self.ucons.truncate(ckpt.ucons_len);
+        self.metas.clear();
+        self.postponed.clear();
+        self.last_holes.clear();
+        self.last_hole_snapshots.clear();
+        self.last_solved_holes.clear();
+        self.visible_defs_limit = None;
+        self.last_type_deps.clear();
+        self.last_ref_names.clear();
+    }
+
+    /// Read-only summary of all definitions currently in scope: `(name, pretty_ty, failed)`.
+    pub fn scope_summary(&self) -> Vec<(String, Option<String>, bool)> {
+        self.scope_summary_up_to(self.gnames.len())
+    }
+
+    /// Read-only summary of definitions in slots `0..defs_len`.
+    pub fn scope_summary_up_to(&self, defs_len: usize) -> Vec<(String, Option<String>, bool)> {
+        let len = defs_len.min(self.gnames.len());
+        self.gnames[..len]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let is_failed = self.failed.get(i).copied().unwrap_or(true);
+                let ty = if is_failed {
+                    None
+                } else {
+                    self.gtypes
+                        .get(i)
+                        .and_then(|t| t.as_ref())
+                        .map(|tv| pretty_value_display(tv, 0, &[], &self.gvals, &self.gnames, false))
+                };
+                (name.clone(), ty, is_failed)
+            })
+            .collect()
+    }
+
+    /// Clone the current active rewrite table (for in-place item snapshots).
+    pub fn rewrite_table(&self) -> RewriteTable {
+        self.gvals.rules.clone()
+    }
+
+    /// Replace the active rewrite table (e.g. before running a prefix scratchpad query).
+    pub fn set_rewrite_table(&mut self, table: RewriteTable) {
+        self.gvals.rules = table;
+    }
+
+    /// Compute a canonicalized interface & body fingerprint for def slot `slot_idx`.
+    pub fn def_fingerprint(&self, slot_idx: usize) -> Option<DefFingerprint> {
+        let name = self.gnames.get(slot_idx)?.clone();
+        let ok = !self.failed.get(slot_idx).copied().unwrap_or(true);
+        if !ok {
+            return Some(DefFingerprint {
+                interface: DefInterface {
+                    name,
+                    ok: false,
+                    arity: 0,
+                    canon_constraints: Vec::new(),
+                    canon_ty: None,
+                },
+                canon_val: None,
+            });
+        }
+        let scheme = self.gschemes.get(slot_idx)?;
+        let ty_v = self.gtypes.get(slot_idx)?.as_ref()?;
+        let val_v = &self.gvals.get(slot_idx)?.as_ref()?.value;
+
+        let map: HashMap<u32, Level> = scheme
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, Level::Var(i as u32)))
+            .collect();
+        let canon_constraints: Vec<Constraint> = scheme
+            .constraints
+            .iter()
+            .map(|c| subst_level_constraint(c, &map))
+            .collect();
+        let canon_ty_v = subst_level_value(ty_v, &map);
+        let canon_val_v = subst_level_value(val_v, &map);
+
+        let empty_globals = GlobalVals::new();
+        let mut fuel_t = FUEL_LIMIT;
+        let canon_ty = quote(0, &canon_ty_v, &empty_globals, &mut fuel_t, 0).ok();
+        let mut fuel_v = FUEL_LIMIT;
+        let canon_val = quote(0, &canon_val_v, &empty_globals, &mut fuel_v, 0).ok();
+
+        Some(DefFingerprint {
+            interface: DefInterface {
+                name,
+                ok: true,
+                arity: scheme.arity(),
+                canon_constraints,
+                canon_ty,
+            },
+            canon_val,
+        })
+    }
+
+    /// Names of all admitted rewrite rules currently active.
+    pub fn active_rewrite_names(&self) -> Vec<String> {
+        self.gvals
+            .rules
+            .rules()
+            .iter()
+            .map(|r| r.proof_name.clone())
+            .collect()
     }
 
     pub fn has_errors(&self) -> bool {
@@ -523,8 +800,9 @@ impl Checker {
         // the original — pointing them at the failed duplicate entry would
         // poison uses of a good definition (fail-closed either way, but the
         // error would blame the wrong def).
+        let limit = self.visible_defs_limit.unwrap_or(self.gnames.len());
         let mut m = HashMap::new();
-        for (i, n) in self.gnames.iter().enumerate() {
+        for (i, n) in self.gnames.iter().take(limit).enumerate() {
             let arity = self.gschemes.get(i).map(|s| s.arity()).unwrap_or(0);
             m.entry(n.clone()).or_insert((i, arity));
         }
@@ -579,6 +857,51 @@ impl Checker {
         }
         let (l, c) = line_col(&self.source, span.start);
         format!("line {l}, col {c}")
+    }
+
+    fn fmt_core_in(&self, term: &Core, ctx: &Ctx) -> String {
+        pretty_core_display(term, ctx.len(), &ctx.names, &self.gnames)
+    }
+
+    fn fmt_val_in(&self, v: &Value, ctx: &Ctx) -> String {
+        let zv = self.zonk_value(v).unwrap_or_else(|_| v.clone());
+        let mut ls = Vec::new();
+        free_levels_value(&zv, &mut ls);
+        let lv = ctx.len().max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
+        pretty_value_display(&zv, lv, &ctx.names, &self.gvals, &self.gnames, false)
+    }
+
+    fn fmt_mismatch_at(
+        &self,
+        a: &Value,
+        b: &Value,
+        ctx: &Ctx,
+        level: usize,
+    ) -> (String, String) {
+        let za = self.zonk_value(a).unwrap_or_else(|_| a.clone());
+        let zb = self.zonk_value(b).unwrap_or_else(|_| b.clone());
+        let mut ls = Vec::new();
+        free_levels_value(&za, &mut ls);
+        free_levels_value(&zb, &mut ls);
+        let lv = level
+            .max(ctx.len())
+            .max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
+        let sa = pretty_value_display(&za, lv, &ctx.names, &self.gvals, &self.gnames, false);
+        let sb = pretty_value_display(&zb, lv, &ctx.names, &self.gvals, &self.gnames, false);
+        if sa != sb {
+            return (sa, sb);
+        }
+        let na = pretty_value_display(&za, lv, &ctx.names, &self.gvals, &self.gnames, true);
+        let nb = pretty_value_display(&zb, lv, &ctx.names, &self.gvals, &self.gnames, true);
+        if na != nb {
+            (na, nb)
+        } else {
+            (sa, sb)
+        }
+    }
+
+    fn fmt_mismatch(&self, a: &Value, b: &Value, ctx: &Ctx) -> (String, String) {
+        self.fmt_mismatch_at(a, b, ctx, ctx.len())
     }
 }
 

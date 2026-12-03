@@ -2046,3 +2046,430 @@ fn rewrite_fst_projection_neutral_head() {
     assert_eq!(c.rewrite_rules().len(), 1);
     assert_eq!(c.rewrite_rules()[0].head, crate::core::RewriteHead::Fst);
 }
+
+#[test]
+fn incremental_truncate_matches_fresh_check() {
+    let items_before = [
+        RW_PRELUDE,
+        "def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b = \
+           \\b. either_rect Unit Unit (\\x. path Bool (bnot (bnot x)) x) \
+                 (\\u. id_path Bool (inl u)) (\\u. id_path Bool (inr u)) b;",
+        "rewrite bnot_bnot;",
+        "def fg_eq : path (Bool -> Bool) (\\b. bnot (bnot b)) (\\b. b) = id_path (Bool -> Bool) (\\b. b);",
+        "def bad : Void = ();",
+    ];
+    let mut prefix_items = crate::parser::parse_program(items_before[0]).unwrap();
+    let tail_items: Vec<(String, crate::parser::SItem)> = items_before[1..]
+        .iter()
+        .map(|s| ((*s).to_string(), crate::parser::parse_item(s).unwrap()))
+        .collect();
+
+    let mut inc = Checker::new();
+    let mut ckpts = Vec::new();
+    for it in prefix_items.drain(..) {
+        inc.check_item(it, items_before[0]);
+    }
+    for (src, it) in &tail_items {
+        ckpts.push(inc.item_checkpoint());
+        inc.check_item(it.clone(), src);
+    }
+    assert!(inc.has_errors()); // `bad` failed
+
+    // Truncate back before `rewrite bnot_bnot;` (index 1 in tail_items), drop the rewrite,
+    // fix `bad` to `good_unit`, and recheck.
+    inc.truncate_to(ckpts[1]);
+    let edited_tail = [
+        "def good_unit : Unit = ();",
+        "def uses_good : Unit = good_unit;",
+    ];
+    for s in edited_tail {
+        let it = crate::parser::parse_item(s).unwrap();
+        let rep = inc.check_item(it, s);
+        assert!(matches!(rep.status, super::ItemStatus::Ok { .. }));
+    }
+    assert!(!inc.has_errors());
+    assert!(inc.rewrite_rules().is_empty());
+
+    // Compare against a fresh full program check.
+    let full_src = format!(
+        "{}\n{}\n{}\n{}",
+        items_before[0], items_before[1], edited_tail[0], edited_tail[1]
+    );
+    let fresh = crate::check::check_program(&full_src).unwrap();
+    assert_eq!(inc.has_errors(), fresh.has_errors());
+    assert_eq!(inc.gnames, fresh.gnames);
+    assert_eq!(inc.decls.len(), fresh.decls.len());
+    assert_eq!(inc.rewrite_rules().len(), fresh.rewrite_rules().len());
+    for (a, b) in inc.decls.iter().zip(fresh.decls.iter()) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.ok, b.ok);
+    }
+}
+
+#[test]
+fn hole_reports_include_named_context_and_eta_binders() {
+    let mut checker = Checker::new();
+
+    // 1. Plain def with lambda binders
+    let s1 = "def plain_hole : (alpha : *) -> (x : alpha) -> alpha = \\alpha x. _;";
+    let rep1 = checker.check_item(crate::parser::parse_item(s1).unwrap(), s1);
+    match rep1.status {
+        super::ItemStatus::HasHoles { holes, .. } => {
+            assert_eq!(holes.len(), 1);
+            assert_eq!(holes[0].context.len(), 2);
+            assert_eq!(holes[0].context[0].name, "alpha");
+            assert_eq!(holes[0].context[0].ty, "*");
+            assert_eq!(holes[0].context[1].name, "x");
+            assert_eq!(holes[0].context[1].ty, "alpha");
+            assert_eq!(holes[0].expected_ty, "alpha");
+        }
+        other => panic!("expected HasHoles, got {other:?}"),
+    }
+
+    // 2. Telescope def with `_`
+    let s2 = "def tele_hole (T : *) (v : T) : T = _;";
+    let rep2 = checker.check_item(crate::parser::parse_item(s2).unwrap(), s2);
+    match rep2.status {
+        super::ItemStatus::HasHoles { holes, .. } => {
+            assert_eq!(holes.len(), 1);
+            assert_eq!(holes[0].context.len(), 2);
+            assert_eq!(holes[0].context[0].name, "T");
+            assert_eq!(holes[0].context[1].name, "v");
+            assert_eq!(holes[0].expected_ty, "T");
+        }
+        other => panic!("expected HasHoles, got {other:?}"),
+    }
+
+    // 3. Eta-expanded Pi-typed hole introduces the Pi binder name into context
+    let s3 = "def eta_hole : (u : Unit) -> (T : *) -> T = _;";
+    let rep3 = checker.check_item(crate::parser::parse_item(s3).unwrap(), s3);
+    match rep3.status {
+        super::ItemStatus::HasHoles { holes, .. } => {
+            assert_eq!(holes.len(), 1);
+            assert_eq!(holes[0].context.len(), 2);
+            assert_eq!(holes[0].context[0].name, "u");
+            assert_eq!(holes[0].context[0].ty, "Unit");
+            assert_eq!(holes[0].context[1].name, "T");
+            assert_eq!(holes[0].context[1].ty, "*");
+            assert_eq!(holes[0].expected_ty, "T");
+        }
+        other => panic!("expected HasHoles, got {other:?}"),
+    }
+}
+
+#[test]
+fn scratchpad_queries_and_hole_context_preserve_state() {
+    let prog = format!(
+        r#"{RW_PRELUDE}
+        def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bnot x)) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        rewrite bnot_bnot;
+        "#
+    );
+    let mut checker = ok(&prog);
+    let snap_ckpt = checker.item_checkpoint();
+    let snap_holes = checker.hole_supply;
+
+    // 1. TypeOf
+    let t_res = checker
+        .eval_scratchpad(&super::ScratchpadQuery::TypeOf("bnot btrue".to_string()))
+        .expect("TypeOf");
+    assert_eq!(t_res.ty.as_deref(), Some("(Unit or Unit)"));
+
+    // 2. Norm reduces beta/iota + active rewrite rule
+    let n_res = checker
+        .eval_scratchpad(&super::ScratchpadQuery::Norm(
+            "((\\b. bnot (bnot b)) : Bool -> Bool)".to_string(),
+        ))
+        .expect("Norm");
+    assert!(n_res.value.as_deref().is_some_and(|v| v.contains("\\b") && !v.contains("bnot")));
+
+    // 3. Whnf
+    let w_res = checker
+        .eval_scratchpad(&super::ScratchpadQuery::Whnf("bnot btrue".to_string()))
+        .expect("Whnf");
+    assert_eq!(w_res.value.as_deref(), Some("(inr ())"));
+
+    // 4. Conv (true and false)
+    let c_true = checker
+        .eval_scratchpad(&super::ScratchpadQuery::Conv {
+            lhs: "((\\b. bnot (bnot b)) : Bool -> Bool)".to_string(),
+            rhs: "((\\b. b) : Bool -> Bool)".to_string(),
+        })
+        .expect("Conv true");
+    assert_eq!(c_true.convertible, Some(true));
+
+    let c_false = checker
+        .eval_scratchpad(&super::ScratchpadQuery::Conv {
+            lhs: "btrue".to_string(),
+            rhs: "bfalse".to_string(),
+        })
+        .expect("Conv false");
+    assert_eq!(c_false.convertible, Some(false));
+
+    // 5. Failing query leaves state untouched
+    assert!(checker
+        .eval_scratchpad(&super::ScratchpadQuery::TypeOf("unknown_sym".to_string()))
+        .is_err());
+    assert_eq!(checker.item_checkpoint(), snap_ckpt);
+
+    // 6. Hole-context probe resolves local binder and checks fit
+    let hole_src = "def test_hole (b : Bool) : Bool = _;";
+    let hole_item = crate::parser::parse_item(hole_src).unwrap();
+    let h_good = checker
+        .eval_scratchpad_in_item_hole(
+            hole_item.clone(),
+            hole_src,
+            0,
+            &super::ScratchpadQuery::TypeOf("bnot b".to_string()),
+        )
+        .expect("hole TypeOf");
+    assert_eq!(h_good.ty.as_deref(), Some("(Unit or Unit)"));
+    assert_eq!(h_good.detail.as_deref(), Some("fits hole expected type"));
+
+    let h_bad = checker
+        .eval_scratchpad_in_item_hole(
+            hole_item,
+            hole_src,
+            0,
+            &super::ScratchpadQuery::TypeOf("()".to_string()),
+        )
+        .expect("hole TypeOf mismatch");
+    assert_eq!(h_bad.ty.as_deref(), Some("Unit"));
+    assert!(h_bad
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.starts_with("does not fit hole")));
+
+    // State checkpoint strictly preserved after hole probing too.
+    assert_eq!(checker.item_checkpoint(), snap_ckpt);
+    let _ = snap_holes;
+}
+
+#[test]
+fn solved_holes_reported_for_holes_sig() {
+    let src = include_str!("../../examples/holes.sig");
+    let items = crate::parser::parse_program(src).unwrap();
+    let mut checker = Checker::new();
+    let mut by_name = std::collections::HashMap::new();
+    for it in items {
+        let rep = checker.check_item(it, src);
+        by_name.insert(rep.name.clone(), rep.status);
+    }
+
+    match by_name.get("u").expect("u") {
+        super::ItemStatus::Ok { solved_holes, .. } => {
+            assert_eq!(solved_holes.len(), 1);
+            assert_eq!(solved_holes[0].ty, "Unit");
+            assert_eq!(solved_holes[0].solution, "()");
+        }
+        other => panic!("expected Ok for u, got {other:?}"),
+    }
+
+    match by_name.get("k").expect("k") {
+        super::ItemStatus::Ok { solved_holes, .. } => {
+            // Outer eta-expanded Pi hole deduplicates child hole at the same span
+            assert_eq!(solved_holes.len(), 1);
+            assert_eq!(solved_holes[0].solution, "\\_. ()");
+        }
+        other => panic!("expected Ok for k, got {other:?}"),
+    }
+
+    match by_name.get("m").expect("m") {
+        super::ItemStatus::Ok { solved_holes, .. } => {
+            assert_eq!(solved_holes.len(), 1);
+            assert_eq!(solved_holes[0].solution, "Unit");
+        }
+        other => panic!("expected Ok for m, got {other:?}"),
+    }
+}
+
+#[test]
+fn deps_distinguish_type_only_vs_body_unfold() {
+    let mut checker = Checker::new();
+    let s0 = "def f : Unit -> Unit = \\x. x;";
+    let s1 = "def g : Unit -> Unit = \\x. f x;";
+    let s2 = "def h : Unit = f ();";
+    let s3 = "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);";
+    let s4 = "def id_path : (T:*) -> (v:T) -> path T v v = \\T v P x. x;";
+    let s5 = "def p : path Unit (f ()) () = id_path Unit ();";
+
+    let r0 = checker.check_item(crate::parser::parse_item(s0).unwrap(), s0);
+    let r1 = checker.check_item(crate::parser::parse_item(s1).unwrap(), s1);
+    let r2 = checker.check_item(crate::parser::parse_item(s2).unwrap(), s2);
+    let _r3 = checker.check_item(crate::parser::parse_item(s3).unwrap(), s3);
+    let _r4 = checker.check_item(crate::parser::parse_item(s4).unwrap(), s4);
+    let r5 = checker.check_item(crate::parser::parse_item(s5).unwrap(), s5);
+
+    assert!(matches!(r0.status, super::ItemStatus::Ok { .. }));
+    assert!(r1.deps.type_deps.contains(&0));
+    assert!(!r1.deps.body_deps.contains(&0));
+
+    assert!(r2.deps.type_deps.contains(&0));
+    assert!(!r2.deps.body_deps.contains(&0));
+
+    assert!(r5.deps.body_deps.contains(&0));
+}
+
+#[test]
+fn in_place_check_def_at_matches_fresh_program() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Checker>();
+
+    let defs = [
+        "def Bool : * = Unit or Unit;",
+        "def btrue : Bool = inl ();",
+        "def bfalse : Bool = inr ();",
+        "def f : Bool -> Bool = \\x. btrue;",
+        "def g : Bool -> Bool = \\x. f x;",
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);",
+        "def id_path : (T:*) -> (v:T) -> path T v v = \\T v P x. x;",
+        "def h : path (Bool -> Bool) f (\\x. btrue) = id_path (Bool -> Bool) (\\x. btrue);",
+    ];
+    let mut c = Checker::new();
+    for s in defs {
+        let rep = c.check_item(crate::parser::parse_item(s).unwrap(), s);
+        assert!(matches!(rep.status, super::ItemStatus::Ok { .. }));
+    }
+    let fp_before = c.def_fingerprint(3).unwrap();
+    let empty_rules = crate::core::RewriteTable::new();
+
+    // Body-only change on slot 3 (`\x. bfalse` vs `\x. btrue`): interface stays
+    // identical, body fingerprint changes, `g` keeps checking, `h` fails when
+    // rechecked in-place.
+    let new_f = "def f : Bool -> Bool = \\x. bfalse;";
+    let d_f = match crate::parser::parse_item(new_f).unwrap() {
+        crate::parser::SItem::Def(d) => d,
+        _ => unreachable!(),
+    };
+    let rep_f = c.check_def_at(3, d_f, new_f, &empty_rules);
+    assert!(matches!(rep_f.status, super::ItemStatus::Ok { .. }));
+    let fp_after = c.def_fingerprint(3).unwrap();
+    assert!(fp_before.interface_eq(&fp_after));
+    assert!(!fp_before.body_eq(&fp_after));
+
+    let d_h = match crate::parser::parse_item(defs[7]).unwrap() {
+        crate::parser::SItem::Def(d) => d,
+        _ => unreachable!(),
+    };
+    let rep_h = c.check_def_at(7, d_h, defs[7], &empty_rules);
+    assert!(matches!(rep_h.status, super::ItemStatus::Failed { .. }));
+
+    // Compare entire state against a fresh check_program
+    let full = format!(
+        "{}\n{}\n{}\n{new_f}\n{}\n{}\n{}\n{}",
+        defs[0], defs[1], defs[2], defs[4], defs[5], defs[6], defs[7]
+    );
+    let fresh = crate::check::check_program(&full).unwrap();
+    assert_eq!(c.gnames, fresh.gnames);
+    for (a, b) in c.decls.iter().zip(fresh.decls.iter()) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.ok, b.ok);
+    }
+}
+
+#[test]
+fn hole_reports_keep_folded_alias_names() {
+    let nat_src = include_str!("../../examples/nat.sig");
+    let mut checker = Checker::new();
+    for item in crate::parser::parse_program(nat_src).unwrap() {
+        let _ = checker.check_item(item, nat_src);
+    }
+    // Check a `succ_inj`-shaped definition with a `_` hole at the end.
+    let probe_src = "def succ_inj_probe : (n:WNat) -> (m:WNat) -> path WNat (wsucc n) (wsucc m) -> path WNat n m = \
+                     \\n m p. p (\\x. path _ n (copy x)) _;";
+    let rep = checker.check_item(crate::parser::parse_item(probe_src).unwrap(), probe_src);
+    match rep.status {
+        super::ItemStatus::HasHoles { holes, .. } => {
+            assert!(!holes.is_empty());
+            let h = &holes[0];
+            assert_eq!(h.context[0].name, "n");
+            assert_eq!(h.context[0].ty, "WNat");
+            assert!(h.context[0].ty_norm.contains("W (Unit or Unit)"));
+            assert_eq!(h.context[2].name, "p");
+            assert_eq!(h.context[2].ty, "path WNat (wsucc n) (wsucc m)");
+        }
+        other => panic!("expected HasHoles, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_diagnostics_are_folded_and_context_named() {
+    let nat_src = include_str!("../../examples/nat.sig");
+    let mut checker = Checker::new();
+    for item in crate::parser::parse_program(nat_src).unwrap() {
+        let _ = checker.check_item(item, nat_src);
+    }
+
+    // 1. Mismatch against `path WNat n m` under binders prints folded alias & local names.
+    let mismatch_src = "def err_path : (n:WNat) -> (m:WNat) -> path WNat (wsucc n) (wsucc m) -> path WNat n m = \\n m p. ();";
+    let rep1 = checker.check_item(crate::parser::parse_item(mismatch_src).unwrap(), mismatch_src);
+    match &rep1.status {
+        super::ItemStatus::Failed { error, .. } => {
+            assert!(
+                error.contains("() : Unit :! path WNat n m"),
+                "unexpected error: {error}"
+            );
+            assert!(!error.contains("?b"), "raw de Bruijn leaked: {error}");
+            assert!(!error.contains("either_rect"), "unfolded alias leaked: {error}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+
+    // 2. Application return type mismatch keeps both sides folded with local names.
+    let app_src = "def err_app : (n:WNat) -> (m:WNat) -> path WNat n m = \\n m. id_path WNat n;";
+    let rep2 = checker.check_item(crate::parser::parse_item(app_src).unwrap(), app_src);
+    match &rep2.status {
+        super::ItemStatus::Failed { error, .. } => {
+            assert!(
+                error.contains("id_path WNat n : path WNat n n :! path WNat n m"),
+                "unexpected error: {error}"
+            );
+            assert!(!error.contains("?b"), "raw de Bruijn leaked: {error}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+
+    // 3. Lambda against non-function folded alias and non-function head in app.
+    let lam_src = "def err_lam : (n:WNat) -> WNat = \\n. \\x. x;";
+    let rep3 = checker.check_item(crate::parser::parse_item(lam_src).unwrap(), lam_src);
+    match &rep3.status {
+        super::ItemStatus::Failed { error, .. } => {
+            assert!(
+                error.contains("does not fit non-function type WNat"),
+                "unexpected error: {error}"
+            );
+            assert!(!error.contains("either_rect"), "unfolded alias leaked: {error}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+
+    let head_src = "def err_head : (n:WNat) -> WNat = \\n. n n;";
+    let rep4 = checker.check_item(crate::parser::parse_item(head_src).unwrap(), head_src);
+    match &rep4.status {
+        super::ItemStatus::Failed { error, .. } => {
+            assert!(
+                error.contains("head n has non-function type WNat (in application n n)"),
+                "unexpected error: {error}"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_mismatch_falls_back_to_normalized_when_folded_prints_identically() {
+    let src = "\
+        def T : * = Unit;\n\
+        def makeT : T = ();\n\
+        def bad : (T : *) -> T -> T = \\T x. makeT;\n";
+    let checker = crate::check::check_program(src).unwrap();
+    let bad = checker.decls.last().unwrap();
+    assert!(!bad.ok);
+    let err = bad.error.as_deref().unwrap();
+    assert!(
+        err.contains("makeT : Unit :! T"),
+        "expected normalized fallback distinguishing global T and local T, got: {err}"
+    );
+}

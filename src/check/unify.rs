@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 use crate::core::{
-    pretty_core, pretty_value, subst_vars_value, Closure, Core, Prim, Sort, Value, FUEL_LIMIT,
+    pretty_value_display, subst_vars_value, Closure, Core, Prim, Sort, Value, FUEL_LIMIT,
 };
 use crate::levels::Level;
 use crate::lexer::Span;
 use crate::meta::{contains_meta, free_levels_value, occurs_meta};
 use super::{
-    CheckError, Checker, Ctx, MetaEntry, MetaSolution, UOut, instantiate_meta_sol, is_type_head,
+    CheckError, Checker, Ctx, HoleContextEntry, HoleReport, HoleSnapshot, MetaEntry,
+    MetaSolution, SolvedHoleReport, UOut, instantiate_meta_sol, is_type_head,
 };
 
 impl Checker {
@@ -82,13 +83,12 @@ impl Checker {
     pub(super) fn unify(&mut self, a: &Value, b: &Value, ty: Option<&Value>, ctx: &Ctx, val: &Core) -> Result<(), CheckError> {
         match self.unify_inner(a, b, ty, ctx, ctx.len())? {
             UOut::Mismatch => {
-                let za = self.zonk_value(a)?;
-                let zb = self.zonk_value(b)?;
+                let (sa, sb) = self.fmt_mismatch(a, b, ctx);
                 Err(CheckError::new(format!(
                     "{} : {} :! {}",
-                    pretty_core(val, &self.gnames),
-                    pretty_value(&za, ctx.len(), &self.gvals, &self.gnames),
-                    pretty_value(&zb, ctx.len(), &self.gvals, &self.gnames),
+                    self.fmt_core_in(val, ctx),
+                    sa,
+                    sb,
                 )))
             }
             _ => Ok(()),
@@ -272,7 +272,7 @@ impl Checker {
     ) -> Result<UOut, CheckError> {
         let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
         match (a, b) {
-            (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
+            (Value::Pi { name: n1, dom: d1, cod: c1 }, Value::Pi { name: n2, dom: d2, cod: c2 }) => {
                 let p_ckpt = self.postponed.len();
                 match self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)? {
                     UOut::Mismatch => Ok(UOut::Mismatch),
@@ -289,14 +289,15 @@ impl Checker {
                         }
                         let fresh = Value::Var(level);
                         let zd1 = self.zonk_value(d1)?;
-                        ctx2.push(zd1, fresh.clone());
+                        let binder = if n1 != "_" && !n1.is_empty() { n1.as_str() } else { n2.as_str() };
+                        ctx2.push_named(binder, zd1, fresh.clone());
                         let v1 = self.apply_closure(c1, fresh.clone())?;
                         let v2 = self.apply_closure(c2, fresh)?;
                         self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)
                     }
                 }
             }
-            (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
+            (Value::Sigma { name: n1, dom: d1, cod: c1 }, Value::Sigma { name: n2, dom: d2, cod: c2 }) => {
                 let p_ckpt = self.postponed.len();
                 match self.unify_inner(d1.as_ref(), d2.as_ref(), Some(&sort_ty), ctx, level)? {
                     UOut::Mismatch => Ok(UOut::Mismatch),
@@ -313,7 +314,8 @@ impl Checker {
                         }
                         let fresh = Value::Var(level);
                         let zd1 = self.zonk_value(d1)?;
-                        ctx2.push(zd1, fresh.clone());
+                        let binder = if n1 != "_" && !n1.is_empty() { n1.as_str() } else { n2.as_str() };
+                        ctx2.push_named(binder, zd1, fresh.clone());
                         let v1 = self.apply_closure(c1, fresh.clone())?;
                         let v2 = self.apply_closure(c2, fresh)?;
                         self.unify_inner(&v1, &v2, Some(&sort_ty), &ctx2, level + 1)
@@ -429,8 +431,8 @@ impl Checker {
             (Value::Fst(p1), Value::Fst(p2)) | (Value::Snd(p1), Value::Snd(p2)) => {
                 self.unify_inner(p1.as_ref(), p2.as_ref(), None, ctx, level)
             }
-            (Value::Lam { body: b1, .. }, Value::Lam { body: b2, .. }) => {
-                if let Some(Value::Pi { dom, cod, .. }) = ty {
+            (Value::Lam { name: l1, body: b1 }, Value::Lam { name: l2, body: b2 }) => {
+                if let Some(Value::Pi { name: pn, dom, cod }) = ty {
                     let mut ctx2 = ctx.clone();
                     while ctx2.len() < level {
                         let lv = ctx2.len();
@@ -438,7 +440,14 @@ impl Checker {
                     }
                     let fresh = Value::Var(level);
                     let zdom = self.zonk_value(dom)?;
-                    ctx2.push(zdom, fresh.clone());
+                    let binder = if l1 != "_" && !l1.is_empty() {
+                        l1.as_str()
+                    } else if l2 != "_" && !l2.is_empty() {
+                        l2.as_str()
+                    } else {
+                        pn.as_str()
+                    };
+                    ctx2.push_named(binder, zdom, fresh.clone());
                     let v1 = self.apply_closure(b1, fresh.clone())?;
                     let v2 = self.apply_closure(b2, fresh.clone())?;
                     let cod_v = self.apply_closure(cod, fresh)?;
@@ -610,13 +619,10 @@ impl Checker {
                 match self.unify_inner(&a, &b, ty.as_ref(), &pctx, level) {
                     Ok(UOut::Eq) | Ok(UOut::Defer) => {}
                     Ok(UOut::Mismatch) => {
-                        let za = self.zonk_value(&a)?;
-                        let zb = self.zonk_value(&b)?;
-                        let lv = pctx.len().max(self.above(&za, &zb));
+                        let lv = pctx.len().max(self.above(&a, &b));
+                        let (sa, sb) = self.fmt_mismatch_at(&a, &b, &pctx, lv);
                         failed = Some(CheckError::new(format!(
-                            "deferred equation failed: {} :! {}",
-                            pretty_value(&za, lv, &self.gvals, &self.gnames),
-                            pretty_value(&zb, lv, &self.gvals, &self.gnames),
+                            "deferred equation failed: {sa} :! {sb}",
                         )));
                         self.postpone(&pctx, a, b, ty);
                         break;
@@ -643,44 +649,237 @@ impl Checker {
             return Ok(());
         }
         let (pctx, a, b, _) = &self.postponed[0];
-        let za = self.zonk_value(a).unwrap_or_else(|_| a.clone());
-        let zb = self.zonk_value(b).unwrap_or_else(|_| b.clone());
-        let lv = pctx.len().max(self.above(&za, &zb));
+        let lv = pctx.len().max(self.above(a, b));
+        let (sa, sb) = self.fmt_mismatch_at(a, b, pctx, lv);
         Err(CheckError::new(format!(
-            "unresolved deferred equation ({} remaining): {} :! {}",
+            "unresolved deferred equation ({} remaining): {sa} :! {sb}",
             self.postponed.len(),
-            pretty_value(&za, lv, &self.gvals, &self.gnames),
-            pretty_value(&zb, lv, &self.gvals, &self.gnames),
         )))
     }
 
-    /// Report every unassigned hole (id order) with its location and
-    /// expected type. Called after draining: anything listed here is
-    /// genuinely undetermined, and the definition fails.
-    pub(super) fn unsolved_holes(&self) -> Result<(), CheckError> {
+    /// Build structured reports (and zonked context snapshots) for all currently
+    /// unassigned holes in id order, before per-definition rollback clears `metas`.
+    pub(super) fn collect_hole_reports_and_snapshots(&self) -> (Vec<HoleReport>, Vec<HoleSnapshot>) {
         let mut ids: Vec<u32> = self
             .metas
             .iter()
             .filter_map(|(&id, m)| if m.assigned.is_none() { Some(id) } else { None })
             .collect();
         ids.sort_unstable();
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut parts = Vec::new();
+        let mut reports = Vec::with_capacity(ids.len());
+        let mut snapshots = Vec::with_capacity(ids.len());
         for id in ids {
             let e = self.metas.get(&id).expect("listed");
-            let ty_s = match &e.ty {
+            let mut ctx_names: Vec<String> = Vec::new();
+            let mut context: Vec<HoleContextEntry> = Vec::new();
+            let mut z_ctx = Ctx::default();
+            if let Some(ref origin_ctx) = e.origin_ctx {
+                z_ctx.values = origin_ctx.values.clone();
+                for i in 0..origin_ctx.len() {
+                    let raw = origin_ctx.names.get(i).map(|s| s.as_str()).unwrap_or("");
+                    let disp = if raw.is_empty() || raw == "_" {
+                        "_".to_string()
+                    } else if !ctx_names.iter().any(|n| n == raw) {
+                        raw.to_string()
+                    } else {
+                        let mut k = 1u32;
+                        loop {
+                            let cand = format!("{raw}{k}");
+                            if !ctx_names.iter().any(|n| n == &cand) {
+                                break cand;
+                            }
+                            k += 1;
+                        }
+                    };
+                    z_ctx.names.push(disp.clone());
+                    if let Some(Some(ty_v)) = origin_ctx.types.get(i) {
+                        let zty = self.zonk_value(ty_v).unwrap_or_else(|_| ty_v.clone());
+                        let mut ls = Vec::new();
+                        free_levels_value(&zty, &mut ls);
+                        let lv = i.max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
+                        let ty_s = pretty_value_display(
+                            &zty,
+                            lv,
+                            &ctx_names,
+                            &self.gvals,
+                            &self.gnames,
+                            false,
+                        );
+                        let ty_norm = pretty_value_display(
+                            &zty,
+                            lv,
+                            &ctx_names,
+                            &self.gvals,
+                            &self.gnames,
+                            true,
+                        );
+                        context.push(HoleContextEntry {
+                            name: disp.clone(),
+                            ty: ty_s,
+                            ty_norm,
+                        });
+                        z_ctx.types.push(Some(zty));
+                    } else {
+                        z_ctx.types.push(None);
+                    }
+                    ctx_names.push(disp);
+                }
+            }
+            let z_expected_val = e
+                .ty
+                .as_ref()
+                .map(|t| self.zonk_value(t).unwrap_or_else(|_| t.clone()));
+            let (expected_ty, expected_ty_norm) = match &z_expected_val {
+                Some(zt) => {
+                    let mut ls = Vec::new();
+                    free_levels_value(zt, &mut ls);
+                    let lv = ctx_names
+                        .len()
+                        .max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
+                    (
+                        pretty_value_display(zt, lv, &ctx_names, &self.gvals, &self.gnames, false),
+                        pretty_value_display(zt, lv, &ctx_names, &self.gvals, &self.gnames, true),
+                    )
+                }
+                None => (
+                    "(type unknown)".to_string(),
+                    "(type unknown)".to_string(),
+                ),
+            };
+            reports.push(HoleReport {
+                id,
+                span: e.span,
+                context,
+                expected_ty,
+                expected_ty_norm,
+            });
+            snapshots.push(HoleSnapshot {
+                ty: z_expected_val,
+                origin_ctx: z_ctx,
+            });
+        }
+        (reports, snapshots)
+    }
+
+    pub(super) fn collect_hole_reports(&self) -> Vec<HoleReport> {
+        self.collect_hole_reports_and_snapshots().0
+    }
+
+    /// Build structured reports for all solved surface holes in id order,
+    /// keeping the outermost hole per surface span (so Pi eta-expansion reports once).
+    pub(super) fn collect_solved_hole_reports(&self) -> Vec<SolvedHoleReport> {
+        let mut ids: Vec<u32> = self
+            .metas
+            .iter()
+            .filter_map(|(&id, m)| if m.assigned.is_some() { Some(id) } else { None })
+            .collect();
+        ids.sort_unstable();
+
+        let mut seen_spans: Vec<(usize, usize)> = Vec::new();
+        let mut reports = Vec::new();
+        for id in ids {
+            let e = self.metas.get(&id).expect("listed");
+            let sp_key = (e.span.start, e.span.end);
+            if seen_spans.contains(&sp_key) {
+                continue;
+            }
+            seen_spans.push(sp_key);
+
+            let mut ctx_names: Vec<String> = Vec::new();
+            if let Some(ref origin_ctx) = e.origin_ctx {
+                for i in 0..origin_ctx.len() {
+                    let raw = origin_ctx.names.get(i).map(|s| s.as_str()).unwrap_or("");
+                    let disp = if raw.is_empty() || raw == "_" {
+                        "_".to_string()
+                    } else if !ctx_names.iter().any(|n| n == raw) {
+                        raw.to_string()
+                    } else {
+                        let mut k = 1u32;
+                        loop {
+                            let cand = format!("{raw}{k}");
+                            if !ctx_names.iter().any(|n| n == &cand) {
+                                break cand;
+                            }
+                            k += 1;
+                        }
+                    };
+                    ctx_names.push(disp);
+                }
+            }
+
+            let sol = e.assigned.as_ref().expect("filtered assigned");
+            let id_spine: Vec<Value> = sol.params.iter().map(|&p| Value::Var(p)).collect();
+            let sol_val = instantiate_meta_sol(sol, &id_spine).unwrap_or_else(|| sol.body.clone());
+            let z_sol = self.zonk_value(&sol_val).unwrap_or(sol_val);
+            let mut ls_sol = Vec::new();
+            free_levels_value(&z_sol, &mut ls_sol);
+            let lv_sol = ctx_names
+                .len()
+                .max(ls_sol.into_iter().max().map(|l| l + 1).unwrap_or(0));
+            let solution = pretty_value_display(
+                &z_sol,
+                lv_sol,
+                &ctx_names,
+                &self.gvals,
+                &self.gnames,
+                false,
+            );
+            let solution_norm = pretty_value_display(
+                &z_sol,
+                lv_sol,
+                &ctx_names,
+                &self.gvals,
+                &self.gnames,
+                true,
+            );
+
+            let (ty, ty_norm) = match &e.ty {
                 Some(t) => {
                     let zt = self.zonk_value(t).unwrap_or_else(|_| t.clone());
                     let mut ls = Vec::new();
                     free_levels_value(&zt, &mut ls);
-                    let lv = ls.into_iter().max().map(|l| l + 1).unwrap_or(0);
-                    pretty_value(&zt, lv, &self.gvals, &self.gnames)
+                    let lv = ctx_names
+                        .len()
+                        .max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
+                    (
+                        pretty_value_display(&zt, lv, &ctx_names, &self.gvals, &self.gnames, false),
+                        pretty_value_display(&zt, lv, &ctx_names, &self.gvals, &self.gnames, true),
+                    )
                 }
-                None => "(type unknown)".to_string(),
+                None => (
+                    "(type unknown)".to_string(),
+                    "(type unknown)".to_string(),
+                ),
             };
-            parts.push(format!("hole `_` at {}: expected {}", self.hole_loc(e.span), ty_s));
+
+            reports.push(SolvedHoleReport {
+                id,
+                span: e.span,
+                ty,
+                ty_norm,
+                solution,
+                solution_norm,
+            });
+        }
+        reports
+    }
+
+    /// Report every unassigned hole (id order) with its location and
+    /// expected type. Called after draining: anything listed here is
+    /// genuinely undetermined, and the definition fails.
+    pub(super) fn unsolved_holes(&self) -> Result<(), CheckError> {
+        let reports = self.collect_hole_reports();
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let mut parts = Vec::new();
+        for r in reports {
+            let e = self.metas.get(&r.id).expect("listed");
+            parts.push(format!(
+                "hole `_` at {}: expected {}",
+                self.hole_loc(e.span),
+                r.expected_ty
+            ));
         }
         Err(CheckError::new(format!("unsolved hole(s): {}", parts.join("; "))))
     }
@@ -700,17 +899,17 @@ impl Checker {
         let mut fuel = FUEL_LIMIT;
         let exp = self.whnf(expected, &mut fuel)?;
         match &exp {
-            Value::Pi { dom, cod, .. } => {
+            Value::Pi { name, dom, cod } => {
                 let mut ctx2 = ctx.clone();
                 let fresh = Value::Var(ctx2.len());
-                ctx2.push((**dom).clone(), fresh.clone());
+                ctx2.push_named(name.as_str(), (**dom).clone(), fresh.clone());
                 let cod_v = self.apply_closure(cod, fresh)?;
                 let inner = self.fresh_hole();
                 let inner_core = Core::Hole { id: inner, span, spine: None };
                 self.ensure_meta(inner, span, Some(cod_v.clone()), ctx2.len(), &ctx2)?;
                 self.check(&inner_core, &cod_v, &ctx2)?;
                 let lam = Value::Lam {
-                    name: "_".to_string(),
+                    name: name.clone(),
                     body: Closure::new(ctx.values.clone(), inner_core),
                 };
                 self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx)?;

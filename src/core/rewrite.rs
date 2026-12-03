@@ -928,6 +928,15 @@ impl RewriteTable {
         self.by_head.entry(head).or_default().push(id);
         id
     }
+
+    /// Roll back the rewrite table to a prefix of `len` rules.
+    pub fn truncate(&mut self, len: usize) {
+        self.rules.truncate(len);
+        for ids in self.by_head.values_mut() {
+            ids.retain(|&id| id < len);
+        }
+        self.by_head.retain(|_, ids| !ids.is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------

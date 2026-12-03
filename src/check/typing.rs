@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use crate::core::{
-    eval_prim_type, pretty_core, pretty_value, subst_level_value, subst_vars_value,
-    Closure, Core, Prim, Sort, Value, FUEL_LIMIT,
+    eval_prim_type, subst_level_value, subst_vars_value, Closure, Core, Prim, Sort, Value,
+    FUEL_LIMIT,
 };
 use crate::levels::{Constraint, Level, Rel};
 use crate::meta::{contains_meta, contains_meta_core};
@@ -32,7 +32,7 @@ impl Checker {
     /// non-types are rejected there too).
     pub(super) fn check_ty(&mut self, ty: &Core, ctx: &Ctx) -> Result<Value, CheckError> {
         match ty {
-            Core::Let { ann, val, body, .. } => {
+            Core::Let { name, ann, val, body } => {
                 let ann_v: Value = match ann {
                     Some(a) if !matches!(a.as_ref(), Core::Hole { .. }) => {
                         let av = self.check_ty(a, ctx)?;
@@ -44,7 +44,7 @@ impl Checker {
                 };
                 let val_v = self.eval(val, &ctx.values)?;
                 let mut ctx2 = ctx.clone();
-                ctx2.push(ann_v, val_v);
+                ctx2.push_named(name, ann_v, val_v);
                 self.check_ty(body, &ctx2)
             }
             Core::Ann(e, t) => {
@@ -53,11 +53,11 @@ impl Checker {
                 self.check(e, &t_v, ctx)?;
                 self.check_ty(e, ctx)
             }
-            Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
+            Core::Pi { name, dom, cod } | Core::Sigma { name, dom, cod } => {
                 let dom_v = self.check_ty(dom, ctx)?;
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
-                ctx2.push(dom_v, Value::Var(fresh_ix));
+                ctx2.push_named(name, dom_v, Value::Var(fresh_ix));
                 self.check_ty(cod, &ctx2)?;
                 self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
@@ -97,7 +97,7 @@ impl Checker {
                                 return Err(CheckError::new(format!(
                                     "hole `_` at {} is used as a type, but has non-sort type {}",
                                     self.hole_loc(*span),
-                                    pretty_value(&ety, ctx.len(), &self.gvals, &self.gnames),
+                                    self.fmt_val_in(&ety, ctx),
                                 )));
                             }
                         }
@@ -130,22 +130,22 @@ impl Checker {
             }
             // `Void : *` and `Unit : *` (canonical small type formers).
             Value::Prim(p) if p.is_type_head() => Ok(Sort::Star),
-            Value::Pi { dom, cod, .. } => {
+            Value::Pi { name, dom, cod } => {
                 let sdom = self.infer_sort_value(&dom, ctx)?;
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
                 let fresh_val = Value::Var(fresh_ix);
-                ctx2.push((*dom).clone(), fresh_val.clone());
+                ctx2.push_named(name.as_str(), (*dom).clone(), fresh_val.clone());
                 let cod_v = self.apply_closure(&cod, fresh_val)?;
                 let scod = self.infer_sort_value(&cod_v, &ctx2)?;
                 Ok(self.pi_sort(&sdom, &scod))
             }
-            Value::Sigma { dom, cod, .. } => {
+            Value::Sigma { name, dom, cod } => {
                 let i = self.infer_sort_value(&dom, ctx)?;
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
                 let fresh_val = Value::Var(fresh_ix);
-                ctx2.push((*dom).clone(), fresh_val.clone());
+                ctx2.push_named(name.as_str(), (*dom).clone(), fresh_val.clone());
                 let cod_v = self.apply_closure(&cod, fresh_val)?;
                 let j = self.infer_sort_value(&cod_v, &ctx2)?;
                 Ok(self.predicative_max(&i, &j))
@@ -169,25 +169,25 @@ impl Checker {
                 let mut fuel3 = FUEL_LIMIT;
                 match self.whnf(&tty, &mut fuel3)? {
                     Value::Sort(s) => Ok(s),
-                    other => Err(CheckError::new(format!(
+                    _ => Err(CheckError::new(format!(
                         "expected a type (in `*` or a `Type` level), got {} : {}",
-                        pretty_value(&w, ctx.len(), &self.gvals, &self.gnames),
-                        pretty_value(&other, ctx.len(), &self.gvals, &self.gnames),
+                        self.fmt_val_in(v, ctx),
+                        self.fmt_val_in(&tty, ctx),
                     ))),
                 }
             }
             Value::Lam { .. } => Err(CheckError::new(format!(
                 "term {} is a function, not a type",
-                pretty_value(v, ctx.len(), &self.gvals, &self.gnames),
+                self.fmt_val_in(v, ctx),
             ))),
             Value::Prim(p) if p.is_callable_const() => Err(CheckError::new(format!(
                 "term {} is a function, not a type",
-                pretty_value(v, ctx.len(), &self.gvals, &self.gnames),
+                self.fmt_val_in(v, ctx),
             ))),
             Value::Inl(_) | Value::Inr(_) | Value::Prim(Prim::Pt) | Value::QuotMk(_)
             | Value::Pair(_, _) => Err(CheckError::new(format!(
                 "term {} is a value, not a type",
-                pretty_value(v, ctx.len(), &self.gvals, &self.gnames),
+                self.fmt_val_in(v, ctx),
             ))),
             Value::Prim(_) => unreachable!("all Prim variants handled above"),
         }
@@ -323,12 +323,12 @@ impl Checker {
             Core::QuotMk(_) => Err(CheckError::new(format!(
                 "cannot infer type of {}: `quot_mk` needs a known quotient type — \
                  annotate it (e.g. `(quot_mk a : Q)`)",
-                pretty_core(term, &self.gnames),
+                self.fmt_core_in(term, ctx),
             ))),
             Core::Inl(_) | Core::Inr(_) => Err(CheckError::new(format!(
                 "cannot infer type of {}: `inl`/`inr` need a known sum type — \
                  annotate it (e.g. `(inl a : S)` or `let X : S = inl a in ...`)",
-                pretty_core(term, &self.gnames),
+                self.fmt_core_in(term, ctx),
             ))),
             Core::Pi { .. } => {
                 // `infer_sort` already validated well-formedness; the Pi's
@@ -345,13 +345,13 @@ impl Checker {
                 "cannot infer type of {}: `(a, b)` is a pair value only \
                  (use `and` for product types) — annotate it \
                  (e.g. `((a, b) : S)` or `let X : S = (a, b) in ...`)",
-                pretty_core(term, &self.gnames),
+                self.fmt_core_in(term, ctx),
             ))),
             Core::Fst(p) => self.infer_fst(p, ctx),
             Core::Snd(p) => self.infer_snd(p, ctx),
             Core::Lam { .. } => Err(CheckError::new(format!(
                 "cannot infer type of {} (lambda needs an annotation)",
-                pretty_core(term, &self.gnames),
+                self.fmt_core_in(term, ctx),
             ))),
             Core::Hole { id, span, spine } => {
                 // Re-encounter (e.g. quote-then-infer of a type containing an
@@ -437,33 +437,38 @@ impl Checker {
             }
             Core::App(f, a) => {
                 let fty = self.infer(f, ctx)?;
-                // Full `W A B` spine: the result level computes from the
-                // actuals (predicative max, concrete when they are), not from
-                // the floating `w_type` variable (which only lower-bounds).
-                if let Some(ty) = self.infer_w_app(f, a, ctx)? {
-                    return Ok(ty);
-                }
                 let mut fuel = FUEL_LIMIT;
                 let w = self.whnf(&fty, &mut fuel)?;
                 match w {
                     Value::Pi { dom, cod, .. } => {
+                        // Full `W A B` spine: only check if `f`'s codomain can be a `Sort`
+                        // (`W A : (B : A -> Type(?b)) -> Type(?m)`), avoiding unfolding
+                        // ordinary term/proof functions on every application.
+                        let fresh = Value::Var(ctx.len());
+                        let probe_cod = self.apply_closure(&cod, fresh)?;
+                        let mut fuel_c = FUEL_LIMIT;
+                        let probe_w = self.whnf(&probe_cod, &mut fuel_c)?;
+                        if matches!(probe_w, Value::Sort(_) | Value::Meta { .. }) {
+                            if let Some(ty) = self.infer_w_app(f, a, ctx)? {
+                                return Ok(ty);
+                            }
+                        }
                         self.check(a, &dom, ctx)?;
                         let av = self.eval(a, &ctx.values)?;
                         let cod_v = self.apply_closure(&cod, av)?;
-                        // WHNF immediately so dependent codomains like
-                        // `motive x` beta-reduce before use.
-                        let mut fuel2 = FUEL_LIMIT;
-                        Ok(self.whnf(&cod_v, &mut fuel2)?)
+                        // Keep global aliases in the codomain folded (`apply_closure`
+                        // already beta/iota-reduces); downstream head checks run `whnf`.
+                        Ok(cod_v)
                     }
-                    other => Err(CheckError::new(format!(
+                    _ => Err(CheckError::new(format!(
                         "head {} has non-function type {} (in application {})",
-                        pretty_core(f, &self.gnames),
-                        pretty_value(&other, ctx.len(), &self.gvals, &self.gnames),
-                        pretty_core(term, &self.gnames),
+                        self.fmt_core_in(f, ctx),
+                        self.fmt_val_in(&fty, ctx),
+                        self.fmt_core_in(term, ctx),
                     ))),
                 }
             }
-            Core::Let { name: _, ann, val, body } => {
+            Core::Let { name, ann, val, body } => {
                 let mut ctx2 = ctx.clone();
                 // `let x : A = v in b`: check `A`, check `v` against it.
                 // `let x = v in b` / `let x : _ = v in b`: infer `v`'s type.
@@ -477,7 +482,7 @@ impl Checker {
                     _ => self.infer(val, ctx)?,
                 };
                 let val_v = self.eval(val, &ctx.values)?;
-                ctx2.push(ann_v, val_v);
+                ctx2.push_named(name, ann_v, val_v);
                 self.infer_under(body, &ctx2)
             }
             Core::Ann(e, t) => {
@@ -530,10 +535,10 @@ impl Checker {
         let mut fuel = FUEL_LIMIT;
         match self.whnf(&pty, &mut fuel)? {
             Value::Sigma { dom, .. } => Ok((*dom).clone()),
-            other => Err(CheckError::new(format!(
+            _ => Err(CheckError::new(format!(
                 "fst expects a pair value; {} has type {}",
-                pretty_core(p, &self.gnames),
-                pretty_value(&other, ctx.len(), &self.gvals, &self.gnames),
+                self.fmt_core_in(p, ctx),
+                self.fmt_val_in(&pty, ctx),
             ))),
         }
     }
@@ -556,10 +561,10 @@ impl Checker {
                 )?;
                 self.apply_closure(&cod, fst_v).map_err(CheckError::from)
             }
-            other => Err(CheckError::new(format!(
+            _ => Err(CheckError::new(format!(
                 "snd expects a pair value; {} has type {}",
-                pretty_core(p, &self.gnames),
-                pretty_value(&other, ctx.len(), &self.gvals, &self.gnames),
+                self.fmt_core_in(p, ctx),
+                self.fmt_val_in(&pty, ctx),
             ))),
         }
     }
@@ -634,28 +639,33 @@ impl Checker {
             return self.check_hole(*id, *span, expected, ctx);
         }
         // Lets in value position: check items, then tail (never just unfold).
-        if let Core::Let { ann, val: v, body, .. } = val {
-            return self.check_let(ann, v, body, Some(expected), ctx);
+        if let Core::Let { name, ann, val: v, body } = val {
+            return self.check_let(name, ann, v, body, Some(expected), ctx);
         }
         // Lambdas against Pi (introduce a fresh var).
-        if let Core::Lam { name: _, body } = val {
+        if let Core::Lam { name, body } = val {
             let mut fuel = FUEL_LIMIT;
             let w = self.whnf(expected, &mut fuel)?;
             match w {
-                Value::Pi { dom, cod, .. } => {
+                Value::Pi { name: pi_name, dom, cod } => {
                     let mut ctx2 = ctx.clone();
                     let fresh_ix = ctx2.len();
                     let fresh = Value::Var(fresh_ix);
-                    ctx2.push((*dom).clone(), fresh.clone());
+                    let binder = if name != "_" && !name.is_empty() {
+                        name.as_str()
+                    } else {
+                        pi_name.as_str()
+                    };
+                    ctx2.push_named(binder, (*dom).clone(), fresh.clone());
                     let cod_v = self.apply_closure(&cod, fresh)?;
                     // `body` is under one binder; check it in ctx2.
                     return self.check(body, &cod_v, &ctx2);
                 }
-                other => {
+                _ => {
                     return Err(CheckError::new(format!(
                         "lambda {} does not fit non-function type {}",
-                        pretty_core(val, &self.gnames),
-                        pretty_value(&other, ctx.len(), &self.gvals, &self.gnames),
+                        self.fmt_core_in(val, ctx),
+                        self.fmt_val_in(expected, ctx),
                     )));
                 }
             }
@@ -698,7 +708,7 @@ impl Checker {
                                 return self.require_sort_le(&actual, &s).map_err(|_| {
                                     CheckError::new(format!(
                                         "{} : {}, but expected a type in {} (large type in small universe)",
-                                        pretty_core(val, &self.gnames),
+                                        self.fmt_core_in(val, ctx),
                                         actual,
                                         s,
                                     ))
@@ -720,7 +730,7 @@ impl Checker {
                 self.require_sort_le(&actual, s).map_err(|_| {
                     CheckError::new(format!(
                         "{} : {}, but expected a type in {} (large type in small universe)",
-                        pretty_core(val, &self.gnames),
+                        self.fmt_core_in(val, ctx),
                         actual,
                         s,
                     ))
@@ -730,11 +740,11 @@ impl Checker {
                 let inferred = self.infer(val, ctx).map_err(|e| {
                     CheckError::new(format!(
                         "{} :! {} ({e})",
-                        pretty_core(val, &self.gnames),
-                        pretty_value(&exp, ctx.len(), &self.gvals, &self.gnames),
+                        self.fmt_core_in(val, ctx),
+                        self.fmt_val_in(expected, ctx),
                     ))
                 })?;
-                self.expect_conv(&inferred, &exp, ctx, val)
+                self.expect_conv(&inferred, expected, ctx, val)
             }
         }
     }
@@ -766,8 +776,8 @@ impl Checker {
         match (wi, we) {
             (Value::Sort(a), Value::Sort(b)) => Ok(self.require_sort_le(&a, &b).is_ok()),
             (
-                Value::Pi { dom: d1, cod: c1, .. },
-                Value::Pi { dom: d2, cod: c2, .. },
+                Value::Pi { name: n1, dom: d1, cod: c1 },
+                Value::Pi { name: n2, dom: d2, cod: c2 },
             ) => {
                 if !self.subsumes(&d2, &d1, ctx)? {
                     return Ok(false);
@@ -775,10 +785,15 @@ impl Checker {
                 let mut ctx2 = ctx.clone();
                 let fresh_ix = ctx2.len();
                 let fresh = Value::Var(fresh_ix);
+                let binder = if n2 != "_" && !n2.is_empty() {
+                    n2.as_str()
+                } else {
+                    n1.as_str()
+                };
                 // Bind `fresh` at the subtype `d2` (the caller's argument type),
                 // NOT the supertype `d1`, so codomain conversion cannot assume
                 // small-predicate PMCT eta on a large-domain argument.
-                ctx2.push((*d2).clone(), fresh.clone());
+                ctx2.push_named(binder, (*d2).clone(), fresh.clone());
                 let v1 = self.apply_closure(&c1, fresh.clone())?;
                 let v2 = self.apply_closure(&c2, fresh)?;
                 self.subsumes(&v1, &v2, &ctx2)
@@ -820,9 +835,9 @@ impl Checker {
                     Err(e) => Err(e),
                     Ok(_) => Err(CheckError::new(format!(
                         "({}, {}) :! {} (pair fits Sigma only)",
-                        pretty_core(a, &self.gnames),
-                        pretty_core(b, &self.gnames),
-                        pretty_value(&exp, ctx.len(), &self.gvals, &self.gnames),
+                        self.fmt_core_in(a, ctx),
+                        self.fmt_core_in(b, ctx),
+                        self.fmt_val_in(expected, ctx),
                     ))),
                 }
             }
@@ -844,23 +859,19 @@ impl Checker {
                 self.check(payload, side, ctx)
             }
             _ => {
-                let inferred = self
-                    .infer(
-                        &if is_left {
-                            Core::Inl(Box::new(payload.clone()))
-                        } else {
-                            Core::Inr(Box::new(payload.clone()))
-                        },
-                        ctx,
-                    )
-                    .map_err(|e| {
-                        CheckError::new(format!(
-                            "{} :! {} ({e})",
-                            pretty_core(payload, &self.gnames),
-                            pretty_value(&exp, ctx.len(), &self.gvals, &self.gnames),
-                        ))
-                    })?;
-                self.expect_conv(&inferred, &exp, ctx, payload)
+                let inj = if is_left {
+                    Core::Inl(Box::new(payload.clone()))
+                } else {
+                    Core::Inr(Box::new(payload.clone()))
+                };
+                let inferred = self.infer(&inj, ctx).map_err(|e| {
+                    CheckError::new(format!(
+                        "{} :! {} ({e})",
+                        self.fmt_core_in(&inj, ctx),
+                        self.fmt_val_in(expected, ctx),
+                    ))
+                })?;
+                self.expect_conv(&inferred, expected, ctx, &inj)
             }
         }
     }
@@ -878,25 +889,22 @@ impl Checker {
                 self.check(payload, dom, ctx)
             }
             _ => {
-                let inferred = self
-                    .infer(
-                        &Core::QuotMk(Box::new(payload.clone())),
-                        ctx,
-                    )
-                    .map_err(|e| {
-                        CheckError::new(format!(
-                            "{} :! {} ({e})",
-                            pretty_core(payload, &self.gnames),
-                            pretty_value(&exp, ctx.len(), &self.gvals, &self.gnames),
-                        ))
-                    })?;
-                self.expect_conv(&inferred, &exp, ctx, payload)
+                let qmk = Core::QuotMk(Box::new(payload.clone()));
+                let inferred = self.infer(&qmk, ctx).map_err(|e| {
+                    CheckError::new(format!(
+                        "{} :! {} ({e})",
+                        self.fmt_core_in(&qmk, ctx),
+                        self.fmt_val_in(expected, ctx),
+                    ))
+                })?;
+                self.expect_conv(&inferred, expected, ctx, &qmk)
             }
         }
     }
 
     pub(super) fn check_let(
         &mut self,
+        name: &str,
         ann: &Option<Box<Core>>,
         val: &Core,
         body: &Core,
@@ -914,7 +922,7 @@ impl Checker {
         };
         let val_v = self.eval(val, &ctx.values)?;
         let mut ctx2 = ctx.clone();
-        ctx2.push(ann_v, val_v);
+        ctx2.push_named(name, ann_v, val_v);
         match expected {
             Some(exp) => self.check(body, exp, &ctx2),
             None => {

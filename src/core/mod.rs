@@ -38,7 +38,10 @@ pub use subst::{
     level_vars_constraint, level_vars_core, level_vars_value,
     subst_level_core, subst_level_sort, subst_level_value, subst_vars_value,
 };
-pub use pretty::{pretty_core, pretty_value};
+pub use pretty::{
+    pretty_core, pretty_core_display, pretty_core_human, pretty_core_in_ctx, pretty_value,
+    pretty_value_display, pretty_value_in_ctx,
+};
 pub use rewrite::{
     apply_pat_subst, classify_lhs_head, core_to_pat, has_free_local, is_admissible_prim_head,
     lpo_gt, unify_pats, validate_direction, DirectionReject, Pat, PatUnify, RewriteHead,
