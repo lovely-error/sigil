@@ -62,7 +62,14 @@ def ExtEqFun : (A:*) -> (B:*) -> * =
 def ext_fun_app : (A:*) -> (B:*) -> (q:ExtEqFun A B) -> (x:A) -> B =
   \A B q x. quot_lift (A -> B) (PEq A B) B (\f. f x) (\f g pw. pw x) q;
 def fext : (A:*) -> (B:*) -> (f:(A -> B)) -> (g:(A -> B)) -> ((x:A) -> path B (f x) (g x)) -> path (A -> B) f g
-  = \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B) (quot_sound (A -> B) (PEq A B) f g p) (\c. path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c)) (id_path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+  = \A B f g p. 
+    path_subst
+      (ExtEqFun A B) 
+      (quot_mk f : ExtEqFun A B) 
+      (quot_mk g : ExtEqFun A B) 
+      (quot_sound (A -> B) (PEq A B) f g p) 
+      (\c. path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c)) 
+      (id_path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
 -- `inl`-branch transport (payload by Unit-eta, child function by funext).
 def inlTransport : (P:(WNat -> *)) -> (z:P wzero) -> (f:(Void -> WNat)) -> (u:Unit) -> P (sup Bool Bf (inl u) f)
   = \P z f u. path_subst Unit () u (path_symm Unit u () (ueta u)) (\u2. P (sup Bool Bf (inl u2) f)) (path_subst (Void -> WNat) (\x. absurd WNat x) f (path_symm (Void -> WNat) f (\x. absurd WNat x) (fext Void WNat f (\x. absurd WNat x) (\x. absurd (path WNat (f x) (absurd WNat x)) x))) (\g. P (sup Bool Bf (inl () : Unit or Unit) g)) z);
