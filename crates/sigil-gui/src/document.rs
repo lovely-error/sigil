@@ -356,7 +356,7 @@ pub fn parse_section_marker(leading_trivia: &str) -> Option<String> {
     leading_trivia
         .lines()
         .filter_map(extract_section_from_line)
-        .last()
+        .next_back()
 }
 
 #[cfg(test)]

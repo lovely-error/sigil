@@ -717,11 +717,10 @@ impl SigilApp {
                     if ui
                         .selectable_label(self.center_view == CenterView::DepMap, "Dep Map")
                         .clicked()
+                        && self.center_view != CenterView::DepMap
                     {
-                        if self.center_view != CenterView::DepMap {
-                            self.center_view = CenterView::DepMap;
-                            self.dep_map.focus_on(self.active_index);
-                        }
+                        self.center_view = CenterView::DepMap;
+                        self.dep_map.focus_on(self.active_index);
                     }
                     if ui
                         .selectable_label(self.center_view == CenterView::Editor, "Editor")

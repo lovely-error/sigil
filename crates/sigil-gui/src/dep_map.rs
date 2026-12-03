@@ -143,7 +143,7 @@ impl DepGraph {
         let mut upstream = vec![Vec::new(); n];
         let mut downstream = vec![Vec::new(); n];
 
-        for v in 0..n {
+        for (v, upstream_v) in upstream.iter_mut().enumerate() {
             let Some(report) = snapshots.get(v).and_then(|s| s.report) else {
                 continue;
             };
@@ -183,7 +183,7 @@ impl DepGraph {
                     is_body_unfolded,
                     is_rewrite,
                 };
-                upstream[v].push(edge);
+                upstream_v.push(edge);
                 downstream[u].push(edge);
             }
         }
@@ -404,8 +404,8 @@ impl DagLayout {
             }
 
             for _ in 0..3 {
-                for l in 1..layers.len() {
-                    layers[l].sort_by(|&a, &b| {
+                for layer in &mut layers[1..] {
+                    layer.sort_by(|&a, &b| {
                         let ba = barycenter_pos(
                             &graph.upstream[a],
                             true,
@@ -424,7 +424,7 @@ impl DagLayout {
                         );
                         ba.total_cmp(&bb).then_with(|| a.cmp(&b))
                     });
-                    for (i, &v) in layers[l].iter().enumerate() {
+                    for (i, &v) in layer.iter().enumerate() {
                         pos_in_layer.insert(v, i as f32);
                     }
                 }
@@ -673,21 +673,19 @@ impl DepMapState {
             if ui
                 .selectable_label(self.scope == DepMapScope::Focus, "Focus")
                 .clicked()
+                && self.scope != DepMapScope::Focus
             {
-                if self.scope != DepMapScope::Focus {
-                    self.scope = DepMapScope::Focus;
-                    self.needs_fit = true;
-                }
+                self.scope = DepMapScope::Focus;
+                self.needs_fit = true;
             }
             if ui
                 .selectable_label(self.scope == DepMapScope::Full, "Full")
                 .clicked()
+                && self.scope != DepMapScope::Full
             {
-                if self.scope != DepMapScope::Full {
-                    self.scope = DepMapScope::Full;
-                    self.selected_item = None;
-                    self.needs_fit = true;
-                }
+                self.scope = DepMapScope::Full;
+                self.selected_item = None;
+                self.needs_fit = true;
             }
 
             if self.scope == DepMapScope::Focus {
@@ -695,20 +693,18 @@ impl DepMapState {
                 if ui
                     .selectable_label(self.focus_depth == FocusDepth::Direct, "Direct")
                     .clicked()
+                    && self.focus_depth != FocusDepth::Direct
                 {
-                    if self.focus_depth != FocusDepth::Direct {
-                        self.focus_depth = FocusDepth::Direct;
-                        self.needs_fit = true;
-                    }
+                    self.focus_depth = FocusDepth::Direct;
+                    self.needs_fit = true;
                 }
                 if ui
                     .selectable_label(self.focus_depth == FocusDepth::Transitive, "Transitive")
                     .clicked()
+                    && self.focus_depth != FocusDepth::Transitive
                 {
-                    if self.focus_depth != FocusDepth::Transitive {
-                        self.focus_depth = FocusDepth::Transitive;
-                        self.needs_fit = true;
-                    }
+                    self.focus_depth = FocusDepth::Transitive;
+                    self.needs_fit = true;
                 }
             }
 

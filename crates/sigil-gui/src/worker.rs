@@ -128,6 +128,15 @@ struct ItemMeta {
     dirty: bool,
 }
 
+type ScopePreview = Vec<(String, Option<String>, bool)>;
+
+struct CheckOutcome {
+    report: ItemCheckReport,
+    scope_preview: ScopePreview,
+    active_rewrites: Vec<String>,
+    elapsed_ms: u64,
+}
+
 struct WorkerState {
     checker: Checker,
     checkpoints: Vec<ItemCheckpoint>,
@@ -162,16 +171,7 @@ impl WorkerState {
         }
     }
 
-    fn check_one_append(
-        &mut self,
-        index: usize,
-        src: &str,
-    ) -> (
-        ItemCheckReport,
-        Vec<(String, Option<String>, bool)>,
-        Vec<String>,
-        u64,
-    ) {
+    fn check_one_append(&mut self, index: usize, src: &str) -> CheckOutcome {
         let t0 = Instant::now();
         if index < self.checkpoints.len() {
             self.truncate_to_item(index);
@@ -221,22 +221,17 @@ impl WorkerState {
         });
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        (report, scope_preview, active_rewrites, elapsed_ms)
+        CheckOutcome {
+            report,
+            scope_preview,
+            active_rewrites,
+            elapsed_ms,
+        }
     }
 
     /// Re-check `index` in place (preserving all downstream def slots).
-    /// Returns `(report, scope_preview, active_rewrites, elapsed_ms, newly_dirty_indices)`.
-    fn check_def_in_place(
-        &mut self,
-        index: usize,
-        src: &str,
-    ) -> (
-        ItemCheckReport,
-        Vec<(String, Option<String>, bool)>,
-        Vec<String>,
-        u64,
-        Vec<usize>,
-    ) {
+    /// Returns `(outcome, newly_dirty_indices)`.
+    fn check_def_in_place(&mut self, index: usize, src: &str) -> (CheckOutcome, Vec<usize>) {
         let t0 = Instant::now();
         let slot_k = self.items[index].def_slot.expect("def slot");
         let rules_before = self.items[index].rules_before.clone();
@@ -279,10 +274,12 @@ impl WorkerState {
         );
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         (
-            report,
-            scope_preview,
-            active_rewrites,
-            elapsed_ms,
+            CheckOutcome {
+                report,
+                scope_preview,
+                active_rewrites,
+                elapsed_ms,
+            },
             newly_dirty,
         )
     }
@@ -327,10 +324,26 @@ impl WorkerState {
     }
 }
 
-fn emit(evt_tx: &mpsc::Sender<WorkerEvent>, ctx: Option<&egui::Context>, evt: WorkerEvent) {
-    let _ = evt_tx.send(evt);
-    if let Some(c) = ctx {
-        c.request_repaint();
+struct WorkerEmitter<'a> {
+    latest_gen: &'a AtomicU64,
+    evt_tx: &'a mpsc::Sender<WorkerEvent>,
+    ctx: Option<&'a egui::Context>,
+}
+
+impl WorkerEmitter<'_> {
+    fn emit(&self, evt: WorkerEvent) {
+        let _ = self.evt_tx.send(evt);
+        if let Some(c) = self.ctx {
+            c.request_repaint();
+        }
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.latest_gen.load(Ordering::Relaxed)
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.current_gen() == generation
     }
 }
 
@@ -339,24 +352,24 @@ fn check_and_emit_append(
     index: usize,
     src: &str,
     generation: u64,
-    evt_tx: &mpsc::Sender<WorkerEvent>,
-    ctx_ref: Option<&egui::Context>,
+    emitter: &WorkerEmitter<'_>,
 ) {
-    let (report, scope_preview, active_rewrites, elapsed_ms) = state.check_one_append(index, src);
+    let CheckOutcome {
+        report,
+        scope_preview,
+        active_rewrites,
+        elapsed_ms,
+    } = state.check_one_append(index, src);
     let def_slot = state.items.get(index).and_then(|m| m.def_slot);
-    emit(
-        evt_tx,
-        ctx_ref,
-        WorkerEvent::ItemResult {
-            index,
-            generation,
-            def_slot,
-            report,
-            scope_preview,
-            active_rewrites,
-            elapsed_ms,
-        },
-    );
+    emitter.emit(WorkerEvent::ItemResult {
+        index,
+        generation,
+        def_slot,
+        report,
+        scope_preview,
+        active_rewrites,
+        elapsed_ms,
+    });
 }
 
 /// Process dirty items in `start..=end_inclusive` in place. If a `Rewrite` item
@@ -368,13 +381,11 @@ fn process_dirty_range(
     end_inclusive: usize,
     sources: &[String],
     generation: u64,
-    latest_gen: &AtomicU64,
-    evt_tx: &mpsc::Sender<WorkerEvent>,
-    ctx_ref: Option<&egui::Context>,
+    emitter: &WorkerEmitter<'_>,
 ) {
     let mut j = start;
     while j <= end_inclusive && j < state.items.len() && j < sources.len() {
-        if latest_gen.load(Ordering::Relaxed) != generation {
+        if !emitter.is_current(generation) {
             return;
         }
         if !state.items[j].dirty {
@@ -385,40 +396,44 @@ fn process_dirty_range(
             // Rewrites alter global conversion for all subsequent items: recheck
             // the remaining prefix `j..=end_inclusive` linearly.
             state.truncate_to_item(j);
-            for k in j..=end_inclusive.min(sources.len() - 1) {
-                if latest_gen.load(Ordering::Relaxed) != generation {
+            for (k, src) in sources
+                .iter()
+                .enumerate()
+                .take(end_inclusive.saturating_add(1))
+                .skip(j)
+            {
+                if !emitter.is_current(generation) {
                     return;
                 }
-                check_and_emit_append(state, k, &sources[k], generation, evt_tx, ctx_ref);
+                check_and_emit_append(state, k, src, generation, emitter);
             }
             return;
         }
 
-        let (report, scope_preview, active_rewrites, elapsed_ms, newly_dirty) =
-            state.check_def_in_place(j, &sources[j]);
-        let def_slot = state.items.get(j).and_then(|m| m.def_slot);
-        emit(
-            evt_tx,
-            ctx_ref,
-            WorkerEvent::ItemResult {
-                index: j,
-                generation,
-                def_slot,
+        let (
+            CheckOutcome {
                 report,
                 scope_preview,
                 active_rewrites,
                 elapsed_ms,
             },
-        );
+            newly_dirty,
+        ) = state.check_def_in_place(j, &sources[j]);
+        let def_slot = state.items.get(j).and_then(|m| m.def_slot);
+        emitter.emit(WorkerEvent::ItemResult {
+            index: j,
+            generation,
+            def_slot,
+            report,
+            scope_preview,
+            active_rewrites,
+            elapsed_ms,
+        });
         if !newly_dirty.is_empty() {
-            emit(
-                evt_tx,
-                ctx_ref,
-                WorkerEvent::MarkedStale {
-                    indices: newly_dirty,
-                    generation,
-                },
-            );
+            emitter.emit(WorkerEvent::MarkedStale {
+                indices: newly_dirty,
+                generation,
+            });
         }
         j += 1;
     }
@@ -432,10 +447,15 @@ fn can_edit_in_place(state: &WorkerState, index: usize, sources: &[String]) -> b
         return false;
     }
     // Prefix `[0..index)` must match and be clean so `slot_k` sees an up-to-date prefix.
-    for i in 0..index {
-        if state.checked_sources[i] != sources[i] || state.items[i].dirty {
-            return false;
-        }
+    if state
+        .checked_sources
+        .iter()
+        .zip(sources)
+        .zip(&state.items)
+        .take(index)
+        .any(|((checked, src), meta)| checked != src || meta.dirty)
+    {
+        return false;
     }
     // Stay in-place for `Def` or partial parse errors; fall back if converted to `Rewrite`.
     !matches!(parse_item(&sources[index]), Ok(SItem::Rewrite { .. }))
@@ -448,7 +468,11 @@ fn worker_loop(
     egui_ctx: Option<egui::Context>,
 ) {
     let mut state = WorkerState::new();
-    let ctx_ref = egui_ctx.as_ref();
+    let emitter = WorkerEmitter {
+        latest_gen: &latest_gen,
+        evt_tx: &evt_tx,
+        ctx: egui_ctx.as_ref(),
+    };
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -457,18 +481,18 @@ fn worker_loop(
                 sources,
                 generation,
             } => {
-                if generation < latest_gen.load(Ordering::Relaxed) {
+                if generation < emitter.current_gen() {
                     continue;
                 }
                 state.reset();
                 for (i, src) in sources.iter().enumerate() {
-                    if latest_gen.load(Ordering::Relaxed) != generation {
+                    if !emitter.is_current(generation) {
                         break;
                     }
-                    check_and_emit_append(&mut state, i, src, generation, &evt_tx, ctx_ref);
+                    check_and_emit_append(&mut state, i, src, generation, &emitter);
                 }
-                if latest_gen.load(Ordering::Relaxed) == generation {
-                    emit(&evt_tx, ctx_ref, WorkerEvent::BatchDone { generation });
+                if emitter.is_current(generation) {
+                    emitter.emit(WorkerEvent::BatchDone { generation });
                 }
             }
             WorkerCmd::EditAt {
@@ -477,42 +501,41 @@ fn worker_loop(
                 generation,
                 check_downstream,
             } => {
-                if generation < latest_gen.load(Ordering::Relaxed) || index >= sources.len() {
+                if generation < emitter.current_gen() || index >= sources.len() {
                     continue;
                 }
 
                 if can_edit_in_place(&state, index, &sources) {
-                    let (report, scope_preview, active_rewrites, elapsed_ms, _newly_dirty) =
-                        state.check_def_in_place(index, &sources[index]);
-                    let def_slot = state.items.get(index).and_then(|m| m.def_slot);
-                    emit(
-                        &evt_tx,
-                        ctx_ref,
-                        WorkerEvent::ItemResult {
-                            index,
-                            generation,
-                            def_slot,
+                    let (
+                        CheckOutcome {
                             report,
                             scope_preview,
                             active_rewrites,
                             elapsed_ms,
                         },
-                    );
-                    if latest_gen.load(Ordering::Relaxed) != generation {
+                        _newly_dirty,
+                    ) = state.check_def_in_place(index, &sources[index]);
+                    let def_slot = state.items.get(index).and_then(|m| m.def_slot);
+                    emitter.emit(WorkerEvent::ItemResult {
+                        index,
+                        generation,
+                        def_slot,
+                        report,
+                        scope_preview,
+                        active_rewrites,
+                        elapsed_ms,
+                    });
+                    if !emitter.is_current(generation) {
                         continue;
                     }
                     let dirty_tail: Vec<usize> = ((index + 1)..state.items.len())
                         .filter(|&j| state.items[j].dirty)
                         .collect();
                     if !dirty_tail.is_empty() {
-                        emit(
-                            &evt_tx,
-                            ctx_ref,
-                            WorkerEvent::MarkedStale {
-                                indices: dirty_tail,
-                                generation,
-                            },
-                        );
+                        emitter.emit(WorkerEvent::MarkedStale {
+                            indices: dirty_tail,
+                            generation,
+                        });
                     }
                     if check_downstream && index + 1 < sources.len() {
                         process_dirty_range(
@@ -521,13 +544,11 @@ fn worker_loop(
                             sources.len() - 1,
                             &sources,
                             generation,
-                            &latest_gen,
-                            &evt_tx,
-                            ctx_ref,
+                            &emitter,
                         );
                     }
-                    if latest_gen.load(Ordering::Relaxed) == generation {
-                        emit(&evt_tx, ctx_ref, WorkerEvent::BatchDone { generation });
+                    if emitter.is_current(generation) {
+                        emitter.emit(WorkerEvent::BatchDone { generation });
                     }
                     continue;
                 }
@@ -543,42 +564,31 @@ fn worker_loop(
                 first_diff = first_diff.min(index);
                 state.truncate_to_item(first_diff);
 
-                for i in first_diff..=index {
-                    if latest_gen.load(Ordering::Relaxed) != generation {
+                for (i, src) in sources.iter().enumerate().take(index + 1).skip(first_diff) {
+                    if !emitter.is_current(generation) {
                         break;
                     }
-                    check_and_emit_append(&mut state, i, &sources[i], generation, &evt_tx, ctx_ref);
+                    check_and_emit_append(&mut state, i, src, generation, &emitter);
                 }
-                if latest_gen.load(Ordering::Relaxed) != generation {
+                if !emitter.is_current(generation) {
                     continue;
                 }
                 if index + 1 < sources.len() {
-                    emit(
-                        &evt_tx,
-                        ctx_ref,
-                        WorkerEvent::MarkedStale {
-                            indices: ((index + 1)..sources.len()).collect(),
-                            generation,
-                        },
-                    );
+                    emitter.emit(WorkerEvent::MarkedStale {
+                        indices: ((index + 1)..sources.len()).collect(),
+                        generation,
+                    });
                 }
                 if check_downstream {
-                    for i in (index + 1)..sources.len() {
-                        if latest_gen.load(Ordering::Relaxed) != generation {
+                    for (i, src) in sources.iter().enumerate().skip(index + 1) {
+                        if !emitter.is_current(generation) {
                             break;
                         }
-                        check_and_emit_append(
-                            &mut state,
-                            i,
-                            &sources[i],
-                            generation,
-                            &evt_tx,
-                            ctx_ref,
-                        );
+                        check_and_emit_append(&mut state, i, src, generation, &emitter);
                     }
                 }
-                if latest_gen.load(Ordering::Relaxed) == generation {
-                    emit(&evt_tx, ctx_ref, WorkerEvent::BatchDone { generation });
+                if emitter.is_current(generation) {
+                    emitter.emit(WorkerEvent::BatchDone { generation });
                 }
             }
             WorkerCmd::CheckUpTo {
@@ -586,7 +596,7 @@ fn worker_loop(
                 sources,
                 generation,
             } => {
-                if generation < latest_gen.load(Ordering::Relaxed) || sources.is_empty() {
+                if generation < emitter.current_gen() || sources.is_empty() {
                     continue;
                 }
                 let end = end_inclusive.min(sources.len() - 1);
@@ -594,16 +604,7 @@ fn worker_loop(
                     && (0..=end).all(|i| state.checked_sources[i] == sources[i]);
 
                 if matching_prefix {
-                    process_dirty_range(
-                        &mut state,
-                        0,
-                        end,
-                        &sources,
-                        generation,
-                        &latest_gen,
-                        &evt_tx,
-                        ctx_ref,
-                    );
+                    process_dirty_range(&mut state, 0, end, &sources, generation, &emitter);
                 } else {
                     let first_diff = state
                         .checked_sources
@@ -614,22 +615,15 @@ fn worker_loop(
                         .unwrap_or_else(|| state.checked_sources.len().min(end + 1));
 
                     state.truncate_to_item(first_diff);
-                    for i in first_diff..=end {
-                        if latest_gen.load(Ordering::Relaxed) != generation {
+                    for (i, src) in sources.iter().enumerate().take(end + 1).skip(first_diff) {
+                        if !emitter.is_current(generation) {
                             break;
                         }
-                        check_and_emit_append(
-                            &mut state,
-                            i,
-                            &sources[i],
-                            generation,
-                            &evt_tx,
-                            ctx_ref,
-                        );
+                        check_and_emit_append(&mut state, i, src, generation, &emitter);
                     }
                 }
-                if latest_gen.load(Ordering::Relaxed) == generation {
-                    emit(&evt_tx, ctx_ref, WorkerEvent::BatchDone { generation });
+                if emitter.is_current(generation) {
+                    emitter.emit(WorkerEvent::BatchDone { generation });
                 }
             }
             WorkerCmd::RunScratchpad {
@@ -657,20 +651,23 @@ fn worker_loop(
                     state.truncate_to_item(first_diff);
                 }
                 if target_prefix > 0 && state.items.len() == sources.len() {
-                    let gen_dummy = latest_gen.load(Ordering::Relaxed);
+                    let gen_dummy = emitter.current_gen();
                     process_dirty_range(
                         &mut state,
                         0,
                         target_prefix - 1,
                         &sources,
                         gen_dummy,
-                        &latest_gen,
-                        &evt_tx,
-                        ctx_ref,
+                        &emitter,
                     );
                 }
-                for i in state.checkpoints.len()..target_prefix {
-                    let _ = state.check_one_append(i, &sources[i]);
+                for (i, src) in sources
+                    .iter()
+                    .enumerate()
+                    .take(target_prefix)
+                    .skip(state.checkpoints.len())
+                {
+                    let _ = state.check_one_append(i, src);
                 }
 
                 let mut scratch_checker = state.checker.clone();
@@ -703,15 +700,11 @@ fn worker_loop(
                     scratch_checker.eval_scratchpad(&query)
                 };
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                emit(
-                    &evt_tx,
-                    ctx_ref,
-                    WorkerEvent::ScratchpadResult {
-                        request_id,
-                        output,
-                        elapsed_ms,
-                    },
-                );
+                emitter.emit(WorkerEvent::ScratchpadResult {
+                    request_id,
+                    output,
+                    elapsed_ms,
+                });
             }
         }
     }

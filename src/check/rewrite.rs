@@ -719,8 +719,8 @@ fn check_pair_overlaps(
                 // Assign each unassigned MGU variable a fresh CP level `0..cp_level`.
                 let mut lvl_of: HashMap<usize, usize> = HashMap::new();
                 let mut free_vars: Vec<usize> = Vec::new();
-                for v in 0..total_vars {
-                    if mgu[v].is_none() {
+                for (v, slot) in mgu.iter().enumerate().take(total_vars) {
+                    if slot.is_none() {
                         lvl_of.insert(v, free_vars.len());
                         free_vars.push(v);
                     }
