@@ -1,0 +1,9 @@
+[package]
+name = "sigil-gui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sigil-neo = { path = "../.." }
+eframe = "0.29"
+rfd = "0.15"

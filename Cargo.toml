@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/sigil-gui"]
+resolver = "2"
+
 [package]
 name = "sigil-neo"
 version = "0.1.0"
