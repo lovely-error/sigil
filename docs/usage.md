@@ -155,8 +155,7 @@ Identifiers are `alnum / _ / '` starting with alpha or `_`.
 `_` in term position scopes to a globally unique hole id. The elaborator
 (`examples/holes.sig`):
 
-- fills what the expected type determines: `_ : Unit` is `()`, `_ : A -> B`
-  eta-expands;
+- fills what the expected type determines: `_ : Unit` is `()`;
 - solves the rest by Miller-pattern unification against rigid terms
   (occurs-checked, level-bounded to the oldest context);
 - defers ambiguous problems and drains them at each successful def end;
@@ -165,7 +164,7 @@ Identifiers are `alnum / _ / '` starting with alpha or `_`.
 
 ```sigil
 def u : Unit = _;              -- ()
-def k : (Unit -> Unit) = _;    -- \_. ()
+def k : (Unit -> Unit) = \_. _; -- body fills to ()
 def pr : Unit and Unit = (_, _);
 def t : _ = ();                -- annotation itself inferred
 def m : path Unit () () = id_path _ ();  -- _ forced by () below

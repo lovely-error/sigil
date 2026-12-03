@@ -22,7 +22,7 @@
 //!   closes the telescope over it (codomain inference for families).
 //! - Holes (`_` in term position, `examples/holes.sig`): scope to
 //!   `Core::Hole` (globally unique ids); `check` fills determined shapes
-//!   (Pi eta-expansion, `()` for `Unit`) or records a metavariable;
+//!   (`()` for `Unit`) or records a metavariable;
 //!   `expect_conv` routes through `unify` (Miller-pattern solving with
 //!   occurs check + level bound, postponement with drain, zonking); unsolved
 //!   holes fail the def with located typed-hole errors; `_` annotations
@@ -812,8 +812,8 @@ impl Checker {
     // -- holes / metavariables -----------------------------------------------
     // Surface `_` in term position elaborates to a hole the checker must
     // fill (see `Core::Hole` / `Value::Meta`). Holes solve in two ways:
-    // determined shapes checked directly (Pi eta-expansion, the `()` inhabitant
-    // of `Unit`), and Miller-pattern unification against rigid terms. Anything
+    // determined shapes checked directly (the `()` inhabitant of `Unit`),
+    // and Miller-pattern unification against rigid terms. Anything
     // else stays deferred and becomes a typed-hole error at the end of the
     // definition (unsolved holes fail the def — never recorded facts).
     //
@@ -839,14 +839,6 @@ impl Checker {
         self.ucons.truncate(ckpt.ucons);
         self.metas = ckpt.metas.clone();
         self.postponed.truncate(ckpt.postponed);
-    }
-
-    /// Fresh hole id (surface and elaboration-generated holes share one
-    /// never-reset supply, so ids are globally unique).
-    fn fresh_hole(&mut self) -> u32 {
-        let id = self.hole_supply;
-        self.hole_supply += 1;
-        id
     }
 
     /// Location string for a hole span (`line:col`, or byte offsets when no

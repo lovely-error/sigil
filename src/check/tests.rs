@@ -506,11 +506,13 @@ fn hole_zonk_follows_chains() {
 
 #[test]
 fn hole_unit_and_eta_synth() {
-    // Determined shapes fill directly: `()` for `Unit`, eta-expansion
-    // for functions (the body hole defers like any other hole).
+    // Determined shape fills directly: `()` for `Unit`; bare function-typed
+    // holes stay unsolved without silently introducing binders.
     ok("def u : Unit = _;");
     ok("def e : (x:Unit) -> Unit = \\x. _;");
     ok("def t : _ = ();");
+    let k = fails("def k : Unit -> Unit = _;");
+    assert!(k.report().contains("unsolved hole"), "got:\n{}", k.report());
 }
 
 #[test]
@@ -1362,13 +1364,13 @@ fn dependent_hole_shifted_levels_accepted() {
 
 #[test]
 fn zonk_closure_binder_depth_ok() {
-    // Eta-expanding a multi-argument Pi hole produces nested closures
-    // whose bodies sit at `env.len() + 1` (not `env.len()`).
+    // A hole inside nested lambdas produces nested closures whose bodies sit
+    // at `env.len() + 1` (not `env.len()`).
     ok(
         "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
          def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
          def id_via_hole : (A:*) -> A -> A = \
-           let f : (A:*) -> A -> A = _ in \
+           let f : (A:*) -> A -> A = \\A x. _ in \
            let solve : (A:*) -> (x:A) -> path A (f A x) x = \\A x. id_path A x in \
            f;",
     );
@@ -1557,20 +1559,20 @@ fn unify_rigid_pi_defers_cleanly_until_domain_solves() {
 
 #[test]
 fn w_rect_reduces_with_solved_eta_hole_in_step() {
-    // A solved eta-expanded hole (`_ : Unit -> Unit` -> `\_. ()`) inside
-    // `w_rect`'s step function must NOT keep `w_rect` iota stuck.
+    // A solved hole inside `w_rect`'s step lambda (`\_. _ : Unit -> Unit` ->
+    // `\_. ()`) must NOT keep `w_rect` iota stuck.
     ok(
         "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
          def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
          def T : * = W Unit (\\_. Void); \
          def leaf : T = sup Unit (\\_. Void) () (\\v. absurd T v); \
          def step_with_hole : path Unit \
-           (w_rect Unit (\\_. Void) (\\_. Unit) (\\a f ih. ((_ : Unit -> Unit) a)) leaf) \
+           (w_rect Unit (\\_. Void) (\\_. Unit) (\\a f ih. ((\\_. _ : Unit -> Unit) a)) leaf) \
            () = id_path Unit (); \
          def Bool : * = Unit or Unit; \
          def step_bool : path Bool \
            (w_rect Unit (\\_. Void) (\\_. Bool) \
-             (\\a f ih. unit_rect (\\_. Bool) (inl () : Bool) ((_ : Unit -> Unit) a)) leaf) \
+             (\\a f ih. unit_rect (\\_. Bool) (inl () : Bool) ((\\_. _ : Unit -> Unit) a)) leaf) \
            (inl () : Bool) = id_path Bool (inl () : Bool);",
     );
 }
@@ -2140,18 +2142,14 @@ fn hole_reports_include_named_context_and_eta_binders() {
         other => panic!("expected HasHoles, got {other:?}"),
     }
 
-    // 3. Eta-expanded Pi-typed hole introduces the Pi binder name into context
+    // 3. Bare Pi-typed hole preserves true local scope without phantom eta binders
     let s3 = "def eta_hole : (u : Unit) -> (T : *) -> T = _;";
     let rep3 = checker.check_item(crate::parser::parse_item(s3).unwrap(), s3);
     match rep3.status {
         super::ItemStatus::HasHoles { holes, .. } => {
             assert_eq!(holes.len(), 1);
-            assert_eq!(holes[0].context.len(), 2);
-            assert_eq!(holes[0].context[0].name, "u");
-            assert_eq!(holes[0].context[0].ty, "Unit");
-            assert_eq!(holes[0].context[1].name, "T");
-            assert_eq!(holes[0].context[1].ty, "*");
-            assert_eq!(holes[0].expected_ty, "T");
+            assert!(holes[0].context.is_empty());
+            assert_eq!(holes[0].expected_ty, "(u : Unit) -> (T : *) -> T");
         }
         other => panic!("expected HasHoles, got {other:?}"),
     }
@@ -2269,9 +2267,9 @@ fn solved_holes_reported_for_holes_sig() {
 
     match by_name.get("k").expect("k") {
         super::ItemStatus::Ok { solved_holes, .. } => {
-            // Outer eta-expanded Pi hole deduplicates child hole at the same span
             assert_eq!(solved_holes.len(), 1);
-            assert_eq!(solved_holes[0].solution, "\\_. ()");
+            assert_eq!(solved_holes[0].ty, "Unit");
+            assert_eq!(solved_holes[0].solution, "()");
         }
         other => panic!("expected Ok for k, got {other:?}"),
     }
@@ -2384,11 +2382,17 @@ fn hole_reports_keep_folded_alias_names() {
         super::ItemStatus::HasHoles { holes, .. } => {
             assert!(!holes.is_empty());
             let h = &holes[0];
+            assert_eq!(h.context.len(), 3);
             assert_eq!(h.context[0].name, "n");
             assert_eq!(h.context[0].ty, "WNat");
             assert!(h.context[0].ty_norm.contains("W (Unit or Unit)"));
             assert_eq!(h.context[2].name, "p");
             assert_eq!(h.context[2].ty, "path WNat (wsucc n) (wsucc m)");
+            assert!(
+                h.expected_ty.starts_with("path "),
+                "expected folded path goal, got: {}",
+                h.expected_ty
+            );
         }
         other => panic!("expected HasHoles, got {other:?}"),
     }

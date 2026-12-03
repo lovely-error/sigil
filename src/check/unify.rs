@@ -766,7 +766,7 @@ impl Checker {
     }
 
     /// Build structured reports for all solved surface holes in id order,
-    /// keeping the outermost hole per surface span (so Pi eta-expansion reports once).
+    /// keeping the first entry per surface span.
     pub(super) fn collect_solved_hole_reports(&self) -> Vec<SolvedHoleReport> {
         let mut ids: Vec<u32> = self
             .metas
@@ -889,8 +889,8 @@ impl Checker {
     }
 
     /// Elaborate a `_` hole against a known expected type: fill it when the
-    /// type determines the term (functions eta-expand, `()` inhabits `Unit`),
-    /// otherwise record an unsolved metavariable and succeed.
+    /// type determines the term (`()` inhabits `Unit`), otherwise record an
+    /// unsolved metavariable and succeed.
     pub(super) fn check_hole(&mut self, id: u32, span: Span, expected: &Value, ctx: &Ctx) -> Result<(), CheckError> {
         let assigned = self.metas.get(&id).is_some_and(|e| e.assigned.is_some());
         if assigned {
@@ -899,24 +899,6 @@ impl Checker {
         let mut fuel = FUEL_LIMIT;
         let exp = self.whnf(expected, &mut fuel)?;
         match &exp {
-            Value::Pi { name, dom, cod } => {
-                let mut ctx2 = ctx.clone();
-                let fresh = Value::Var(ctx2.len());
-                ctx2.push_named(name.as_str(), (**dom).clone(), fresh.clone());
-                let cod_v = self.apply_closure(cod, fresh)?;
-                let inner = self.fresh_hole();
-                let inner_core = Core::Hole { id: inner, span, spine: None };
-                self.ensure_meta(inner, span, Some(cod_v.clone()), ctx2.len(), &ctx2)?;
-                self.check(&inner_core, &cod_v, &ctx2)?;
-                let lam = Value::Lam {
-                    name: name.clone(),
-                    body: Closure::new(ctx.values.clone(), inner_core),
-                };
-                self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx)?;
-                let params: Vec<usize> = (0..ctx.len()).collect();
-                self.assign_meta(id, MetaSolution { params, body: lam });
-                Ok(())
-            }
             Value::Prim(Prim::Unit) => {
                 self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx)?;
                 let params: Vec<usize> = (0..ctx.len()).collect();

@@ -19,7 +19,7 @@ convention is sampled by the tour below.
 | `funext.sig` | Derived funext from quotient classes + `quot_sound` transport + iota-under-eta, plus first use (WNat `inl`-case transport). No exactness. |
 | `unit.sig` | `unitVal`, `unit_rect`, first closed sum computation on `inl ()` / `inr ()`. |
 | `nat.sig` | W-derived `WNat` (formation, `wzero`/`wsucc`, `nat_rec` computing, full `nat_ind`, `wplus` + commutativity) and Church `Nat` (`plus one one ≡ two`). |
-| `holes.sig` | `_ : Unit` is `()`, function eta, holes in pairs, `_` annotation inference, solving through application (`id_path _ ()`). |
+| `holes.sig` | `_ : Unit` is `()`, holes under lambdas, holes in pairs, `_` annotation inference, solving through application (`id_path _ ()`). |
 | `wmap.sig` | Weak maps, fibers, quotient splicing ported from Lean (transports, both quotient maps, roundtrip equation). Coherence proofs documented as future work in-file. |
 | `afsnat.sig` | AFS refinement `Nat := Σ(ν:NatStar) Lim(ν)` (arXiv:1802.02820 §4): subtype + `Lim′` certificates (`nlim`/`limZero`/`limSucc`/`limTwo`), `rec` as `pr₁`-application, definitional `beta_zero`/`beta_succ`, numeral computation, and the `etaMid` pointwise-η engine — all with no `uip`. |
 | `berardi.sig` | Excluded middle on `*` is refutable: `((P:*) -> P or (P -> Void)) -> Void` checks, so strong elimination keeps `Bool`'s elements distinct. |
