@@ -112,8 +112,7 @@ impl DepGraph {
         let mut first_def_by_name: HashMap<String, usize> = HashMap::new();
         let mut current_section: Option<String> = None;
 
-        for idx in 0..n {
-            let item = &doc.items[idx];
+        for (idx, item) in doc.items.iter().enumerate() {
             if let Some(ref sec) = item.section {
                 current_section = Some(sec.clone());
             }
