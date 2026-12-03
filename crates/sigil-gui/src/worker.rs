@@ -686,12 +686,8 @@ fn worker_loop(
                 let output = if let Some(h_idx) = hole_index {
                     match sources.get(at_index) {
                         Some(src) => match parse_item(src) {
-                            Ok(item) => scratch_checker.eval_scratchpad_in_item_hole(
-                                item,
-                                src,
-                                h_idx,
-                                &query,
-                            ),
+                            Ok(item) => scratch_checker
+                                .eval_scratchpad_in_item_hole(item, src, h_idx, &query),
                             Err(pe) => Err(format!("active item parse error: {}", pe.msg)),
                         },
                         None => Err("invalid active item index".to_string()),
@@ -913,7 +909,9 @@ mod tests {
             .iter()
             .position(|it| it.cached_name == "Nat")
             .expect("Nat in nat.sig");
-        assert!(wone_idx < copy_beta_idx && copy_beta_idx < nat_ind_idx && nat_ind_idx < church_nat_idx);
+        assert!(
+            wone_idx < copy_beta_idx && copy_beta_idx < nat_ind_idx && nat_ind_idx < church_nat_idx
+        );
 
         let handle = WorkerHandle::spawn(None);
         let g1 = handle.next_generation();

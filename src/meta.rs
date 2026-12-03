@@ -22,10 +22,9 @@ pub fn contains_meta(v: &Value) -> bool {
     match v {
         Value::Meta { .. } => true,
         Value::Var(_) | Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => false,
-        Value::App(f, a)
-        | Value::Pair(f, a)
-        | Value::Either(f, a)
-        | Value::Quotient(f, a) => contains_meta(f) || contains_meta(a),
+        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
+            contains_meta(f) || contains_meta(a)
+        }
         Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
             contains_meta(dom) || contains_meta_closure(cod)
         }
@@ -72,14 +71,11 @@ pub fn contains_meta_core(t: &Core) -> bool {
 /// here — every node is visited, including closure environments and terms.
 pub fn occurs_meta(id: u32, v: &Value) -> bool {
     match v {
-        Value::Meta { id: j, spine, .. } => {
-            *j == id || spine.iter().any(|e| occurs_meta(id, e))
-        }
+        Value::Meta { id: j, spine, .. } => *j == id || spine.iter().any(|e| occurs_meta(id, e)),
         Value::Var(_) | Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => false,
-        Value::App(f, a)
-        | Value::Pair(f, a)
-        | Value::Either(f, a)
-        | Value::Quotient(f, a) => occurs_meta(id, f) || occurs_meta(id, a),
+        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
+            occurs_meta(id, f) || occurs_meta(id, a)
+        }
         Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
             occurs_meta(id, dom) || occurs_meta_closure(id, cod)
         }
@@ -97,7 +93,10 @@ fn occurs_meta_closure(id: u32, c: &Closure) -> bool {
 fn occurs_meta_core(id: u32, t: &Core) -> bool {
     match t {
         Core::Hole { id: j, spine, .. } => {
-            *j == id || spine.as_ref().is_some_and(|sp| sp.iter().any(|e| occurs_meta_core(id, e)))
+            *j == id
+                || spine
+                    .as_ref()
+                    .is_some_and(|sp| sp.iter().any(|e| occurs_meta_core(id, e)))
         }
         Core::Bound(_) | Core::Global(_, _) | Core::Sort(_) | Core::Prim(_) => false,
         Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
@@ -132,10 +131,7 @@ pub fn free_levels_value(v: &Value, out: &mut Vec<usize>) {
     match v {
         Value::Var(l) => out.push(*l),
         Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => {}
-        Value::App(f, a)
-        | Value::Pair(f, a)
-        | Value::Either(f, a)
-        | Value::Quotient(f, a) => {
+        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
             free_levels_value(f, out);
             free_levels_value(a, out);
         }
@@ -235,10 +231,7 @@ fn has_unsolved_meta_in(v: &Value, metas: MetaLookup<'_>, depth: u32) -> bool {
             Some(resolved) => has_unsolved_meta_in(&resolved, metas, depth + 1),
             None => true,
         },
-        Value::App(f, a)
-        | Value::Pair(f, a)
-        | Value::Either(f, a)
-        | Value::Quotient(f, a) => {
+        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
             has_unsolved_meta_in(f, metas, depth + 1) || has_unsolved_meta_in(a, metas, depth + 1)
         }
         Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
@@ -257,7 +250,9 @@ fn has_unsolved_meta_closure(c: &Closure, metas: MetaLookup<'_>, depth: u32) -> 
     if depth > DEPTH_LIMIT {
         return true;
     }
-    c.env.iter().any(|e| has_unsolved_meta_in(e, metas, depth + 1))
+    c.env
+        .iter()
+        .any(|e| has_unsolved_meta_in(e, metas, depth + 1))
         || has_unsolved_meta_core(&c.term, c.env.len() + 1, metas, depth + 1)
 }
 
@@ -269,7 +264,10 @@ fn has_unsolved_meta_core(t: &Core, env_len: usize, metas: MetaLookup<'_>, depth
         Core::Hole { id, spine, .. } => {
             let sp_len = match spine {
                 Some(sp) => {
-                    if sp.iter().any(|e| has_unsolved_meta_core(e, env_len, metas, depth + 1)) {
+                    if sp
+                        .iter()
+                        .any(|e| has_unsolved_meta_core(e, env_len, metas, depth + 1))
+                    {
                         return true;
                     }
                     sp.len()
@@ -330,21 +328,31 @@ mod tests {
         free_levels_core(&Core::Fst(Box::new(Core::Bound(1))), &env, 0, &mut out2);
         assert_eq!(out2, vec![3]);
         // ...while a genuine core binder still shadows its index ...
-        let lam = Core::Lam { name: "x".into(), body: Box::new(Core::Inl(Box::new(Core::Bound(1)))) };
+        let lam = Core::Lam {
+            name: "x".into(),
+            body: Box::new(Core::Inl(Box::new(Core::Bound(1)))),
+        };
         let mut out3 = Vec::new();
         free_levels_core(&lam, &env, 0, &mut out3);
         assert!(out3.is_empty());
         // ... and resolution continues correctly beneath binders (the old
         // grouping skipped this: `Bound(2)` denotes the outer entry).
         let env2 = vec![lvl(7), lvl(8)];
-        let lam2 = Core::Lam { name: "x".into(), body: Box::new(Core::Inl(Box::new(Core::Bound(2)))) };
+        let lam2 = Core::Lam {
+            name: "x".into(),
+            body: Box::new(Core::Inl(Box::new(Core::Bound(2)))),
+        };
         let mut out4 = Vec::new();
         free_levels_core(&lam2, &env2, 0, &mut out4);
         assert_eq!(out4, vec![8]);
     }
 
     fn meta(id: u32, spine: Vec<Value>) -> Value {
-        Value::Meta { id, span: crate::lexer::Span::empty(0), spine }
+        Value::Meta {
+            id,
+            span: crate::lexer::Span::empty(0),
+            spine,
+        }
     }
 
     #[test]
@@ -353,13 +361,16 @@ mod tests {
         assert!(occurs_meta(3, &meta(3, vec![lvl(0)])));
         assert!(occurs_meta(3, &meta(4, vec![meta(3, vec![])])));
         assert!(!occurs_meta(3, &meta(4, vec![lvl(0)])));
-        assert!(occurs_meta(3, &Value::Lam {
-            name: "x".into(),
-            body: Closure {
-                env: vec![meta(3, vec![])],
-                term: Box::new(Core::Bound(1)),
-            },
-        }));
+        assert!(occurs_meta(
+            3,
+            &Value::Lam {
+                name: "x".into(),
+                body: Closure {
+                    env: vec![meta(3, vec![])],
+                    term: Box::new(Core::Bound(1)),
+                },
+            }
+        ));
         assert!(!occurs_meta(3, &lvl(3)));
     }
 
@@ -375,7 +386,10 @@ mod tests {
         let mut out2 = Vec::new();
         free_levels_core(&Core::Bound(0), &env, 0, &mut out2);
         assert!(out2.is_empty());
-        let lam = Core::Lam { name: "x".into(), body: Box::new(Core::Bound(0)) };
+        let lam = Core::Lam {
+            name: "x".into(),
+            body: Box::new(Core::Bound(0)),
+        };
         let mut out3 = Vec::new();
         free_levels_core(&lam, &env, 0, &mut out3);
         assert!(out3.is_empty());

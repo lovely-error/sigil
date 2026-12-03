@@ -1,6 +1,6 @@
-use std::path::PathBuf;
 use sigil_neo::lexer::{lex, TokKind};
 use sigil_neo::parser::{parse_item, parse_program, SItem};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
@@ -98,7 +98,8 @@ impl ProjectDoc {
             let split = split_leading_whitespace_lines(raw_gap);
             let leading_trivia = raw_gap[..split].to_string();
             let source = src[cursor + split..end].to_string();
-            let section = parse_section_marker(&source).or_else(|| parse_section_marker(&leading_trivia));
+            let section =
+                parse_section_marker(&source).or_else(|| parse_section_marker(&leading_trivia));
             let kind = match item {
                 SItem::Def(_) => ItemKind::Def,
                 SItem::Rewrite { .. } => ItemKind::Rewrite,
@@ -380,11 +381,7 @@ mod tests {
                 "{name} unexpectedly failed parse: {:?}",
                 doc.parse_recovery_error
             );
-            assert_eq!(
-                doc.to_source(),
-                src,
-                "round-trip mismatch for {name}"
-            );
+            assert_eq!(doc.to_source(), src, "round-trip mismatch for {name}");
             for (idx, it) in doc.items.iter().enumerate() {
                 assert!(
                     parse_item(&it.source).is_ok(),
@@ -424,7 +421,8 @@ mod tests {
 
     #[test]
     fn comments_live_in_editable_source() {
-        let src = "-- Header comment\ndef a : * = *; -- trailing note\n\n-- About b\ndef b : * = *;\n";
+        let src =
+            "-- Header comment\ndef a : * = *; -- trailing note\n\n-- About b\ndef b : * = *;\n";
         let mut doc = ProjectDoc::from_source(None, src);
         assert_eq!(doc.to_source(), src);
         assert_eq!(doc.items.len(), 2);

@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::levels::{Level, Sort};
-use crate::meta::free_levels_value;
 use super::eval::EvalCtx;
 use super::ir::{Core, EvalError, Prim, Value};
 use super::subst::{level_vars_core, subst_level_core};
+use crate::levels::{Level, Sort};
+use crate::meta::free_levels_value;
 
 // ---------------------------------------------------------------------------
 // Head classification & rejection diagnostics
@@ -126,7 +126,10 @@ impl fmt::Display for RewriteReject {
             RewriteReject::UnknownGlobal => write!(f, "unknown theorem"),
             RewriteReject::FailedGlobal => write!(f, "theorem failed to type-check"),
             RewriteReject::ConstrainedUniverseScheme => {
-                write!(f, "theorem has constrained universe scheme (not supported in rewrite rules)")
+                write!(
+                    f,
+                    "theorem has constrained universe scheme (not supported in rewrite rules)"
+                )
             }
             RewriteReject::NotLeibnizEquality => {
                 write!(f, "theorem type is not a closed quantified Leibniz equality `(P : T -> *) -> P l -> P r`")
@@ -135,9 +138,15 @@ impl fmt::Display for RewriteReject {
                 write!(f, "equation already holds by conversion (redundant rule)")
             }
             RewriteReject::Unorientable { fwd, rev } => {
-                write!(f, "neither direction is admissible (l ~> r: {fwd}; r ~> l: {rev})")
+                write!(
+                    f,
+                    "neither direction is admissible (l ~> r: {fwd}; r ~> l: {rev})"
+                )
             }
-            RewriteReject::NonJoinableIotaCp { scrutinee_var, ctor } => {
+            RewriteReject::NonJoinableIotaCp {
+                scrutinee_var,
+                ctor,
+            } => {
                 write!(
                     f,
                     "non-joinable iota critical pair on binder #{scrutinee_var} := {ctor}"
@@ -167,8 +176,14 @@ pub enum Pat {
     Local(usize),
     Sort(Sort),
     Prim(Prim),
-    Pi { dom: Box<Pat>, cod: Box<Pat> },
-    Sigma { dom: Box<Pat>, cod: Box<Pat> },
+    Pi {
+        dom: Box<Pat>,
+        cod: Box<Pat>,
+    },
+    Sigma {
+        dom: Box<Pat>,
+        cod: Box<Pat>,
+    },
     Pair(Box<Pat>, Box<Pat>),
     Fst(Box<Pat>),
     Snd(Box<Pat>),
@@ -257,20 +272,28 @@ impl Pat {
                 dom: Box::new(dom.shift_vars(offset)),
                 cod: Box::new(cod.shift_vars(offset)),
             },
-            Pat::Pair(a, b) => Pat::Pair(Box::new(a.shift_vars(offset)), Box::new(b.shift_vars(offset))),
+            Pat::Pair(a, b) => Pat::Pair(
+                Box::new(a.shift_vars(offset)),
+                Box::new(b.shift_vars(offset)),
+            ),
             Pat::Fst(p) => Pat::Fst(Box::new(p.shift_vars(offset))),
             Pat::Snd(p) => Pat::Snd(Box::new(p.shift_vars(offset))),
-            Pat::Either(a, b) => {
-                Pat::Either(Box::new(a.shift_vars(offset)), Box::new(b.shift_vars(offset)))
-            }
+            Pat::Either(a, b) => Pat::Either(
+                Box::new(a.shift_vars(offset)),
+                Box::new(b.shift_vars(offset)),
+            ),
             Pat::Inl(a) => Pat::Inl(Box::new(a.shift_vars(offset))),
             Pat::Inr(b) => Pat::Inr(Box::new(b.shift_vars(offset))),
-            Pat::Quotient(a, r) => {
-                Pat::Quotient(Box::new(a.shift_vars(offset)), Box::new(r.shift_vars(offset)))
-            }
+            Pat::Quotient(a, r) => Pat::Quotient(
+                Box::new(a.shift_vars(offset)),
+                Box::new(r.shift_vars(offset)),
+            ),
             Pat::QuotMk(a) => Pat::QuotMk(Box::new(a.shift_vars(offset))),
             Pat::Lam(b) => Pat::Lam(Box::new(b.shift_vars(offset))),
-            Pat::App(f, a) => Pat::App(Box::new(f.shift_vars(offset)), Box::new(a.shift_vars(offset))),
+            Pat::App(f, a) => Pat::App(
+                Box::new(f.shift_vars(offset)),
+                Box::new(a.shift_vars(offset)),
+            ),
         }
     }
 }
@@ -321,25 +344,50 @@ fn core_to_pat_in(
             if check_redexes && matches!(p.as_ref(), Core::Pair(_, _)) {
                 return Err(DirectionReject::ContainsRedex);
             }
-            Ok(Pat::Fst(Box::new(core_to_pat_in(p, arity, bdepth, check_redexes)?)))
+            Ok(Pat::Fst(Box::new(core_to_pat_in(
+                p,
+                arity,
+                bdepth,
+                check_redexes,
+            )?)))
         }
         Core::Snd(p) => {
             if check_redexes && matches!(p.as_ref(), Core::Pair(_, _)) {
                 return Err(DirectionReject::ContainsRedex);
             }
-            Ok(Pat::Snd(Box::new(core_to_pat_in(p, arity, bdepth, check_redexes)?)))
+            Ok(Pat::Snd(Box::new(core_to_pat_in(
+                p,
+                arity,
+                bdepth,
+                check_redexes,
+            )?)))
         }
         Core::Either(a, b) => Ok(Pat::Either(
             Box::new(core_to_pat_in(a, arity, bdepth, check_redexes)?),
             Box::new(core_to_pat_in(b, arity, bdepth, check_redexes)?),
         )),
-        Core::Inl(a) => Ok(Pat::Inl(Box::new(core_to_pat_in(a, arity, bdepth, check_redexes)?))),
-        Core::Inr(b) => Ok(Pat::Inr(Box::new(core_to_pat_in(b, arity, bdepth, check_redexes)?))),
+        Core::Inl(a) => Ok(Pat::Inl(Box::new(core_to_pat_in(
+            a,
+            arity,
+            bdepth,
+            check_redexes,
+        )?))),
+        Core::Inr(b) => Ok(Pat::Inr(Box::new(core_to_pat_in(
+            b,
+            arity,
+            bdepth,
+            check_redexes,
+        )?))),
         Core::Quotient(a, r) => Ok(Pat::Quotient(
             Box::new(core_to_pat_in(a, arity, bdepth, check_redexes)?),
             Box::new(core_to_pat_in(r, arity, bdepth, check_redexes)?),
         )),
-        Core::QuotMk(a) => Ok(Pat::QuotMk(Box::new(core_to_pat_in(a, arity, bdepth, check_redexes)?))),
+        Core::QuotMk(a) => Ok(Pat::QuotMk(Box::new(core_to_pat_in(
+            a,
+            arity,
+            bdepth,
+            check_redexes,
+        )?))),
         Core::Lam { body, .. } => Ok(Pat::Lam(Box::new(core_to_pat_in(
             body,
             arity,
@@ -584,9 +632,7 @@ fn lpo_view(p: &Pat) -> Option<(LpoSym, Vec<&Pat>, Option<usize>)> {
         Pat::Sort(s) => Some((LpoSym::Sort(*s), Vec::new(), None)),
         Pat::Prim(pr) => Some((LpoSym::Prim(*pr), Vec::new(), None)),
         Pat::Pi { dom, cod } => Some((LpoSym::Pi, vec![dom.as_ref(), cod.as_ref()], Some(1))),
-        Pat::Sigma { dom, cod } => {
-            Some((LpoSym::Sigma, vec![dom.as_ref(), cod.as_ref()], Some(1)))
-        }
+        Pat::Sigma { dom, cod } => Some((LpoSym::Sigma, vec![dom.as_ref(), cod.as_ref()], Some(1))),
         Pat::Pair(a, b) => Some((LpoSym::Pair, vec![a.as_ref(), b.as_ref()], None)),
         Pat::Fst(a) => Some((LpoSym::Fst, vec![a.as_ref()], None)),
         Pat::Snd(a) => Some((LpoSym::Snd, vec![a.as_ref()], None)),
@@ -791,8 +837,10 @@ pub fn apply_pat_subst(p: &Pat, subst: &[Option<Pat>]) -> Pat {
 }
 
 fn is_pat_neutral(p: &Pat) -> bool {
-    matches!(p, Pat::Local(_) | Pat::App(_, _) | Pat::Fst(_) | Pat::Snd(_))
-        || matches!(p, Pat::Prim(pr) if pr.is_callable_const())
+    matches!(
+        p,
+        Pat::Local(_) | Pat::App(_, _) | Pat::Fst(_) | Pat::Snd(_)
+    ) || matches!(p, Pat::Prim(pr) if pr.is_callable_const())
 }
 
 fn unify_pat_in(p1: &Pat, p2: &Pat, subst: &mut [Option<Pat>], depth: usize) -> UnifyStep {
@@ -817,15 +865,27 @@ fn unify_pat_in(p1: &Pat, p2: &Pat, subst: &mut [Option<Pat>], depth: usize) -> 
             }
         }
         (Pat::Local(i), Pat::Local(j)) => {
-            if i == j { UnifyStep::Ok } else { UnifyStep::Fail }
+            if i == j {
+                UnifyStep::Ok
+            } else {
+                UnifyStep::Fail
+            }
         }
         (Pat::Prim(x), Pat::Prim(y)) => {
-            if x == y { UnifyStep::Ok } else { UnifyStep::Fail }
+            if x == y {
+                UnifyStep::Ok
+            } else {
+                UnifyStep::Fail
+            }
         }
         (Pat::Sort(s1), Pat::Sort(s2)) => match (s1, s2) {
             (Sort::Star, Sort::Star) => UnifyStep::Ok,
             (Sort::Type(Level::Const(m)), Sort::Type(Level::Const(n))) => {
-                if m == n { UnifyStep::Ok } else { UnifyStep::Fail }
+                if m == n {
+                    UnifyStep::Ok
+                } else {
+                    UnifyStep::Fail
+                }
             }
             (Sort::Type(_), Sort::Type(_)) => UnifyStep::Ok,
             _ => UnifyStep::Fail,
@@ -946,11 +1006,7 @@ impl RewriteTable {
 fn is_callable_for_eta(v: &Value) -> bool {
     matches!(
         v,
-        Value::Var(_)
-            | Value::Global(_, _)
-            | Value::App(_, _)
-            | Value::Fst(_)
-            | Value::Snd(_)
+        Value::Var(_) | Value::Global(_, _) | Value::App(_, _) | Value::Fst(_) | Value::Snd(_)
     ) || matches!(v, Value::Prim(p) if p.is_callable_const())
 }
 
@@ -962,25 +1018,20 @@ fn mentions_sentinel_value(v: &Value, sentinel_base: usize) -> bool {
     match v {
         Value::Var(l) => *l >= sentinel_base,
         Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => false,
-        Value::App(f, a)
-        | Value::Pair(f, a)
-        | Value::Either(f, a)
-        | Value::Quotient(f, a) => {
+        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
             mentions_sentinel_value(f, sentinel_base) || mentions_sentinel_value(a, sentinel_base)
         }
         Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
             mentions_sentinel_value(dom, sentinel_base)
                 || mentions_sentinel_core(&cod.term, &cod.env, 0, sentinel_base)
         }
-        Value::Lam { body, .. } => {
-            mentions_sentinel_core(&body.term, &body.env, 0, sentinel_base)
-        }
+        Value::Lam { body, .. } => mentions_sentinel_core(&body.term, &body.env, 0, sentinel_base),
         Value::Inl(a) | Value::Inr(a) | Value::Fst(a) | Value::Snd(a) | Value::QuotMk(a) => {
             mentions_sentinel_value(a, sentinel_base)
         }
-        Value::Meta { spine, .. } => {
-            spine.iter().any(|e| mentions_sentinel_value(e, sentinel_base))
-        }
+        Value::Meta { spine, .. } => spine
+            .iter()
+            .any(|e| mentions_sentinel_value(e, sentinel_base)),
     }
 }
 
@@ -996,12 +1047,14 @@ fn mentions_sentinel_core(t: &Core, env: &[Value], c: usize, sentinel_base: usiz
             }
             mentions_sentinel_value(&env[env.len() - 1 - e], sentinel_base)
         }
-        Core::Hole { spine: Some(sp), .. } => {
-            sp.iter().any(|e| mentions_sentinel_core(e, env, c, sentinel_base))
-        }
-        Core::Hole { spine: None, .. } => {
-            env.iter().any(|e| mentions_sentinel_value(e, sentinel_base))
-        }
+        Core::Hole {
+            spine: Some(sp), ..
+        } => sp
+            .iter()
+            .any(|e| mentions_sentinel_core(e, env, c, sentinel_base)),
+        Core::Hole { spine: None, .. } => env
+            .iter()
+            .any(|e| mentions_sentinel_value(e, sentinel_base)),
         Core::Global(_, _) | Core::Sort(_) | Core::Prim(_) => false,
         Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
             mentions_sentinel_core(dom, env, c, sentinel_base)
@@ -1020,7 +1073,8 @@ fn mentions_sentinel_core(t: &Core, env: &[Value], c: usize, sentinel_base: usiz
         }
         Core::Lam { body, .. } => mentions_sentinel_core(body, env, c + 1, sentinel_base),
         Core::Let { ann, val, body, .. } => {
-            ann.as_ref().is_some_and(|a| mentions_sentinel_core(a, env, c, sentinel_base))
+            ann.as_ref()
+                .is_some_and(|a| mentions_sentinel_core(a, env, c, sentinel_base))
                 || mentions_sentinel_core(val, env, c, sentinel_base)
                 || mentions_sentinel_core(body, env, c + 1, sentinel_base)
         }
@@ -1281,8 +1335,18 @@ fn match_pat_node(
             local_sentinels.pop();
             res
         }
-        (Pat::Pi { dom: pd, cod: pc }, Value::Pi { dom: vd, cod: vc, .. })
-        | (Pat::Sigma { dom: pd, cod: pc }, Value::Sigma { dom: vd, cod: vc, .. }) => {
+        (
+            Pat::Pi { dom: pd, cod: pc },
+            Value::Pi {
+                dom: vd, cod: vc, ..
+            },
+        )
+        | (
+            Pat::Sigma { dom: pd, cod: pc },
+            Value::Sigma {
+                dom: vd, cod: vc, ..
+            },
+        ) => {
             if !match_pat_node(
                 rule,
                 pd,

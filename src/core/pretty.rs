@@ -146,15 +146,28 @@ fn pretty_core_with(term: &Core, names: &mut Vec<String>, gnames: &[String]) -> 
             format!("(snd {})", pretty_core_with(p, names, gnames))
         }
         Core::App(f, a) => {
-            format!("({} {})", pretty_core_with(f, names, gnames), pretty_core_with(a, names, gnames))
+            format!(
+                "({} {})",
+                pretty_core_with(f, names, gnames),
+                pretty_core_with(a, names, gnames)
+            )
         }
-        Core::Let { name, ann, val, body } => {
+        Core::Let {
+            name,
+            ann,
+            val,
+            body,
+        } => {
             let ann_s = match ann {
                 Some(a) => pretty_core_with(a, names, gnames),
                 None => "_".to_string(),
             };
             let val_s = pretty_core_with(val, names, gnames);
-            let disp = if name == "_" { "_".to_string() } else { freshen(name, names) };
+            let disp = if name == "_" {
+                "_".to_string()
+            } else {
+                freshen(name, names)
+            };
             names.push(disp.clone());
             let body_s = pretty_core_with(body, names, gnames);
             names.pop();
@@ -347,13 +360,15 @@ fn pretty_core_human_prec(
             let s = format!("\\{}. {body_s}", disp_params.join(" "));
             wrap_if(s, parent_prec > PREC_TOP)
         }
-        Core::Let { name, ann, val, body } => {
+        Core::Let {
+            name,
+            ann,
+            val,
+            body,
+        } => {
             let val_s = pretty_core_human_prec(val, names, gnames, PREC_TOP);
             let ann_part = match ann {
-                Some(a) => format!(
-                    " : {}",
-                    pretty_core_human_prec(a, names, gnames, PREC_TOP)
-                ),
+                Some(a) => format!(" : {}", pretty_core_human_prec(a, names, gnames, PREC_TOP)),
                 None => String::new(),
             };
             let disp = if name == "_" {

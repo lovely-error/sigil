@@ -150,14 +150,14 @@
 //! meet across uses. Primitives are schematic for free (fresh variables per
 //! `infer` call, no retained constraints).
 
-mod scope;
 mod decl;
+mod query;
 mod rewrite;
-mod universes;
+mod scope;
 mod typing;
 mod unify;
+mod universes;
 mod zonk;
-mod query;
 
 #[cfg(test)]
 mod tests;
@@ -170,7 +170,7 @@ use crate::core::{
     EvalError, GlobalVals, RewriteReject, RewriteTable, Sort, Value, DEPTH_LIMIT, FUEL_LIMIT,
 };
 use crate::levels::{subst_level_constraint, Constraint, Level, LevelSupply};
-use crate::lexer::{Span, line_col};
+use crate::lexer::{line_col, Span};
 use crate::meta::free_levels_value;
 use std::collections::HashMap;
 use std::fmt;
@@ -187,10 +187,16 @@ pub struct CheckError {
 
 impl CheckError {
     pub fn new(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into(), span: None }
+        Self {
+            msg: msg.into(),
+            span: None,
+        }
     }
     pub fn spanned(msg: impl Into<String>, span: Span) -> Self {
-        Self { msg: msg.into(), span: Some(span) }
+        Self {
+            msg: msg.into(),
+            span: Some(span),
+        }
     }
 }
 
@@ -210,7 +216,6 @@ impl From<EvalError> for CheckError {
         CheckError::new(e.msg)
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Checker state
@@ -330,9 +335,7 @@ impl DefFingerprint {
     }
 
     pub fn body_eq(&self, other: &Self) -> bool {
-        self.interface_eq(other)
-            && self.canon_val.is_some()
-            && self.canon_val == other.canon_val
+        self.interface_eq(other) && self.canon_val.is_some() && self.canon_val == other.canon_val
     }
 }
 
@@ -591,10 +594,9 @@ impl Checker {
                 let ty = if is_failed {
                     None
                 } else {
-                    self.gtypes
-                        .get(i)
-                        .and_then(|t| t.as_ref())
-                        .map(|tv| pretty_value_display(tv, 0, &[], &self.gvals, &self.gnames, false))
+                    self.gtypes.get(i).and_then(|t| t.as_ref()).map(|tv| {
+                        pretty_value_display(tv, 0, &[], &self.gvals, &self.gnames, false)
+                    })
                 };
                 (name.clone(), ty, is_failed)
             })
@@ -692,15 +694,29 @@ impl Checker {
     }
 
     fn eval(&self, term: &Core, env: &Env) -> Result<Value, EvalError> {
-        eval_m(term, env, &self.gvals, &|id, sp| resolve_meta(&self.metas, id, sp))
+        eval_m(term, env, &self.gvals, &|id, sp| {
+            resolve_meta(&self.metas, id, sp)
+        })
     }
 
     fn whnf(&self, v: &Value, fuel: &mut u32) -> Result<Value, EvalError> {
-        whnf_m(v, &self.gvals, &|id, sp| resolve_meta(&self.metas, id, sp), fuel)
+        whnf_m(
+            v,
+            &self.gvals,
+            &|id, sp| resolve_meta(&self.metas, id, sp),
+            fuel,
+        )
     }
 
     fn quote(&self, level: usize, v: &Value, fuel: &mut u32) -> Result<Core, EvalError> {
-        quote_m(level, v, &self.gvals, &|id, sp| resolve_meta(&self.metas, id, sp), fuel, 0)
+        quote_m(
+            level,
+            v,
+            &self.gvals,
+            &|id, sp| resolve_meta(&self.metas, id, sp),
+            fuel,
+            0,
+        )
     }
 
     fn conv_type(
@@ -760,7 +776,9 @@ impl Checker {
     }
 
     fn apply_closure(&self, c: &Closure, arg: Value) -> Result<Value, EvalError> {
-        c.apply_m(arg, &self.gvals, &|id, sp| resolve_meta(&self.metas, id, sp))
+        c.apply_m(arg, &self.gvals, &|id, sp| {
+            resolve_meta(&self.metas, id, sp)
+        })
     }
 
     pub fn report(&self) -> String {
@@ -780,10 +798,7 @@ impl Checker {
         }
         for r in &self.rewrites {
             if let Err(reason) = &r.outcome {
-                s.push_str(&format!(
-                    "rewrite {} (FAIL)\n  error: {reason}\n",
-                    r.name,
-                ));
+                s.push_str(&format!("rewrite {} (FAIL)\n  error: {reason}\n", r.name,));
             }
         }
         if !self.has_errors() {
@@ -859,17 +874,13 @@ impl Checker {
         let zv = self.zonk_value(v).unwrap_or_else(|_| v.clone());
         let mut ls = Vec::new();
         free_levels_value(&zv, &mut ls);
-        let lv = ctx.len().max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
+        let lv = ctx
+            .len()
+            .max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
         pretty_value_display(&zv, lv, &ctx.names, &self.gvals, &self.gnames, false)
     }
 
-    fn fmt_mismatch_at(
-        &self,
-        a: &Value,
-        b: &Value,
-        ctx: &Ctx,
-        level: usize,
-    ) -> (String, String) {
+    fn fmt_mismatch_at(&self, a: &Value, b: &Value, ctx: &Ctx, level: usize) -> (String, String) {
         let za = self.zonk_value(a).unwrap_or_else(|_| a.clone());
         let zb = self.zonk_value(b).unwrap_or_else(|_| b.clone());
         let mut ls = Vec::new();
@@ -913,9 +924,16 @@ fn resolve_meta_in(
     let sol = metas.get(&id).and_then(|e| e.assigned.as_ref())?;
     let inst = instantiate_meta_sol(sol, spine)?;
     match inst {
-        Value::Meta { id: next_id, span, spine: next_spine } => Some(
-            resolve_meta_in(metas, next_id, &next_spine, depth + 1)
-                .unwrap_or(Value::Meta { id: next_id, span, spine: next_spine }),
+        Value::Meta {
+            id: next_id,
+            span,
+            spine: next_spine,
+        } => Some(
+            resolve_meta_in(metas, next_id, &next_spine, depth + 1).unwrap_or(Value::Meta {
+                id: next_id,
+                span,
+                spine: next_spine,
+            }),
         ),
         other => Some(other),
     }

@@ -1,17 +1,15 @@
 //! Top-level declaration checking, telescope desugaring, codomain inference,
 //! and shared finalization/rollback.
 
+use super::scope::{display_name, fresh_wild};
+use super::{Checker, Checkpoint, Ctx, Decl, ItemCheckReport, ItemDeps, ItemStatus, Scheme};
 use crate::core::{
-    pretty_core_human, pretty_value_display, level_vars_constraint, level_vars_value, Core, Env,
+    level_vars_constraint, level_vars_value, pretty_core_human, pretty_value_display, Core, Env,
     GlobalDef, RewriteTable, Sort, Value, FUEL_LIMIT,
 };
 use crate::lexer::Span;
 use crate::meta::contains_meta;
 use crate::parser::{SDecl, SExpr, SItem};
-use super::{
-    Checker, Checkpoint, Ctx, Decl, ItemCheckReport, ItemDeps, ItemStatus, Scheme,
-};
-use super::scope::{display_name, fresh_wild};
 
 struct DeclCommit {
     name: String,
@@ -39,7 +37,11 @@ impl Checker {
 
     pub(super) fn check_item_inner(&mut self, item: SItem) -> ItemCheckReport {
         match item {
-            SItem::Rewrite { name, name_span, span } => {
+            SItem::Rewrite {
+                name,
+                name_span,
+                span,
+            } => {
                 self.last_type_deps.clear();
                 self.last_ref_names.clear();
                 self.last_ref_names.push(name.clone());
@@ -197,15 +199,13 @@ impl Checker {
 
         if let Some(first) = self.gnames.iter().take(limit).position(|n| n == &d.name) {
             let msg = format!("duplicate definition '{def_name}' (first at decl {first})");
-            self.push_failed(
-                d.name,
-                Core::Sort(Sort::Star),
-                Core::Sort(Sort::Star),
-                msg,
-            );
+            self.push_failed(d.name, Core::Sort(Sort::Star), Core::Sort(Sort::Star), msg);
             return (def_name, Some(d.name_span), true);
         }
-        if matches!(d.name.as_str(), "Type" | "def" | "rewrite" | "let" | "in" | "fun") {
+        if matches!(
+            d.name.as_str(),
+            "Type" | "def" | "rewrite" | "let" | "in" | "fun"
+        ) {
             self.push_failed(
                 d.name,
                 Core::Sort(Sort::Star),
@@ -279,7 +279,13 @@ impl Checker {
         self.gvals.push(None);
         self.gschemes.push(Scheme::default());
         self.failed.push(true);
-        self.decls.push(Decl { name, ty, val, ok: false, error: Some(msg) });
+        self.decls.push(Decl {
+            name,
+            ty,
+            val,
+            ok: false,
+            error: Some(msg),
+        });
     }
 
     /// Desugar `def f (x:A) (y:B) : R = b` to the plain form: Pi telescope
@@ -308,7 +314,11 @@ impl Checker {
             };
         }
         lam_params.reverse();
-        let val = SExpr::Lam { params: lam_params, body: Box::new(body), span: lam_span };
+        let val = SExpr::Lam {
+            params: lam_params,
+            body: Box::new(body),
+            span: lam_span,
+        };
         (ty, val)
     }
 
@@ -325,7 +335,9 @@ impl Checker {
         // rolled back on failure (a failed comparison must leave no trace).
         let ckpt = self.ucheckpoint();
         if d.params.is_empty() {
-            let ty = d.ret.expect("parser guarantees an annotation without a telescope");
+            let ty = d
+                .ret
+                .expect("parser guarantees an annotation without a telescope");
             return self.check_decl_plain(d.name, ty, d.body, ckpt);
         }
         match d.ret {
@@ -400,7 +412,10 @@ impl Checker {
                 for c in &retained {
                     level_vars_constraint(c, &mut vars);
                 }
-                let scheme = Scheme { vars, constraints: retained };
+                let scheme = Scheme {
+                    vars,
+                    constraints: retained,
+                };
                 self.gnames.push(name.clone());
                 self.gtypes.push(Some(ty_v.clone()));
                 self.gvals.push(Some(GlobalDef {
@@ -410,7 +425,13 @@ impl Checker {
                 }));
                 self.gschemes.push(scheme);
                 self.failed.push(false);
-                self.decls.push(Decl { name, ty: ty_core, val: val_core, ok: true, error: None });
+                self.decls.push(Decl {
+                    name,
+                    ty: ty_core,
+                    val: val_core,
+                    ok: true,
+                    error: None,
+                });
                 self.last_solved_holes = self.collect_solved_hole_reports();
             }
             Err(msg) => {
@@ -423,7 +444,13 @@ impl Checker {
         }
     }
 
-    pub(super) fn check_decl_plain(&mut self, name: String, ty: SExpr, val: SExpr, ckpt: Checkpoint) {
+    pub(super) fn check_decl_plain(
+        &mut self,
+        name: String,
+        ty: SExpr,
+        val: SExpr,
+        ckpt: Checkpoint,
+    ) {
         let gmap = self.globals_map();
         let mut locals = Vec::new();
         // Scope the annotation.
@@ -431,7 +458,12 @@ impl Checker {
             Ok(c) => c,
             Err(e) => {
                 self.urollback(&ckpt);
-                self.push_failed(name, Core::Sort(Sort::Star), Core::Sort(Sort::Star), format!("in type: {e}"));
+                self.push_failed(
+                    name,
+                    Core::Sort(Sort::Star),
+                    Core::Sort(Sort::Star),
+                    format!("in type: {e}"),
+                );
                 return;
             }
         };
@@ -440,7 +472,12 @@ impl Checker {
             Ok(c) => c,
             Err(e) => {
                 self.urollback(&ckpt);
-                self.push_failed(name, ty_core, Core::Sort(Sort::Star), format!("in value: {e}"));
+                self.push_failed(
+                    name,
+                    ty_core,
+                    Core::Sort(Sort::Star),
+                    format!("in value: {e}"),
+                );
                 return;
             }
         };
@@ -453,7 +490,12 @@ impl Checker {
                 Ok(v) => v,
                 Err(e) => {
                     self.urollback(&ckpt);
-                    self.push_failed(name, ty_core, val_core, format!("in annotation inference: {e}"));
+                    self.push_failed(
+                        name,
+                        ty_core,
+                        val_core,
+                        format!("in annotation inference: {e}"),
+                    );
                     return;
                 }
             },
@@ -461,14 +503,24 @@ impl Checker {
                 Ok(v) => v,
                 Err(e) => {
                     self.urollback(&ckpt);
-                    self.push_failed(name, ty_core, val_core, format!("in annotation evaluation: {e}"));
+                    self.push_failed(
+                        name,
+                        ty_core,
+                        val_core,
+                        format!("in annotation evaluation: {e}"),
+                    );
                     return;
                 }
             },
         };
         if let Err(e) = self.is_type_value(&ty_val, &ctx) {
             self.urollback(&ckpt);
-            self.push_failed(name, ty_core, val_core, format!("bad type annotation (not a type): {e}"));
+            self.push_failed(
+                name,
+                ty_core,
+                val_core,
+                format!("bad type annotation (not a type): {e}"),
+            );
             return;
         }
         // The value must check against the annotation.
@@ -542,12 +594,18 @@ impl Checker {
             let dom_v = match self.check_ty(&dom_c, &ctx) {
                 Ok(v) => v,
                 Err(e) => {
-                    fail(self, format!("in telescope binder '{pname}' evaluation: {e}"));
+                    fail(
+                        self,
+                        format!("in telescope binder '{pname}' evaluation: {e}"),
+                    );
                     return;
                 }
             };
             if let Err(e) = self.is_type_value(&dom_v, &ctx) {
-                fail(self, format!("telescope binder '{pname}' is not a type: {e}"));
+                fail(
+                    self,
+                    format!("telescope binder '{pname}' is not a type: {e}"),
+                );
                 return;
             }
             // Same binder treatment as lambdas (shadowing allowed, `_` fresh).
@@ -578,7 +636,12 @@ impl Checker {
             Ok(v) => v,
             Err(e) => {
                 self.urollback(&ckpt);
-                self.push_failed(name, Core::Sort(Sort::Star), body_c, format!("in inferred codomain body: {e}"));
+                self.push_failed(
+                    name,
+                    Core::Sort(Sort::Star),
+                    body_c,
+                    format!("in inferred codomain body: {e}"),
+                );
                 return;
             }
         };
@@ -600,7 +663,12 @@ impl Checker {
             }
             Err(e) => {
                 self.urollback(&ckpt);
-                self.push_failed(name, Core::Sort(Sort::Star), body_c, format!("inferred codomain whnf failed: {e}"));
+                self.push_failed(
+                    name,
+                    Core::Sort(Sort::Star),
+                    body_c,
+                    format!("inferred codomain whnf failed: {e}"),
+                );
                 return;
             }
         }
@@ -611,7 +679,12 @@ impl Checker {
             Ok(c) => c,
             Err(e) => {
                 self.urollback(&ckpt);
-                self.push_failed(name, Core::Sort(Sort::Star), body_c, format!("inferred codomain quote failed: {e}"));
+                self.push_failed(
+                    name,
+                    Core::Sort(Sort::Star),
+                    body_c,
+                    format!("inferred codomain quote failed: {e}"),
+                );
                 return;
             }
         };
@@ -627,15 +700,27 @@ impl Checker {
         let mut ty_core = body_ty_c;
         let mut lam_core = body_c.clone();
         for (dom_c, internal) in dom_cores.into_iter().rev().zip(names.into_iter().rev()) {
-            ty_core = Core::Pi { name: display_name(&internal), dom: Box::new(dom_c), cod: Box::new(ty_core) };
-            lam_core = Core::Lam { name: display_name(&internal), body: Box::new(lam_core) };
+            ty_core = Core::Pi {
+                name: display_name(&internal),
+                dom: Box::new(dom_c),
+                cod: Box::new(ty_core),
+            };
+            lam_core = Core::Lam {
+                name: display_name(&internal),
+                body: Box::new(lam_core),
+            };
         }
         let empty: Env = Vec::new();
         let ty_v = match self.eval(&ty_core, &empty) {
             Ok(v) => v,
             Err(e) => {
                 self.urollback(&ckpt);
-                self.push_failed(name, ty_core, body_c, format!("in codomain evaluation: {e}"));
+                self.push_failed(
+                    name,
+                    ty_core,
+                    body_c,
+                    format!("in codomain evaluation: {e}"),
+                );
                 return;
             }
         };
@@ -645,7 +730,12 @@ impl Checker {
         // is checked (there is no term; the type is the whole content).
         if let Err(e) = self.is_type_value(&ty_v, &Ctx::default()) {
             self.urollback(&ckpt);
-            self.push_failed(name, ty_core, body_c, format!("inferred codomain is not a type: {e}"));
+            self.push_failed(
+                name,
+                ty_core,
+                body_c,
+                format!("inferred codomain is not a type: {e}"),
+            );
             return;
         }
         // Shared commit pipeline with the plain flow.

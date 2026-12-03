@@ -40,7 +40,10 @@ pub fn line_col(src: &str, off: usize) -> (usize, usize) {
     let line = upto.bytes().filter(|&b| b == b'\n').count() + 1;
     // Character columns (not byte offsets): a multibyte character before the
     // offset must not shift the reported column.
-    let col = upto.rfind('\n').map(|i| upto[i + 1..].chars().count() + 1).unwrap_or(upto.chars().count() + 1);
+    let col = upto
+        .rfind('\n')
+        .map(|i| upto[i + 1..].chars().count() + 1)
+        .unwrap_or(upto.chars().count() + 1);
     (line, col)
 }
 
@@ -48,38 +51,38 @@ pub fn line_col(src: &str, off: usize) -> (usize, usize) {
 pub enum TokKind {
     Ident,
     Underscore,
-    Star, // `*` (impredicative bottom)
-    Type, // bare `Type` (ambiguous level: fresh variable per occurrence)
+    Star,           // `*` (impredicative bottom)
+    Type,           // bare `Type` (ambiguous level: fresh variable per occurrence)
     TypeLevel(u32), // `Type0`, `Type1`, ... (concrete levels)
-    Void, // `Void` (empty type; fully reserved keyword)
-    Absurd, // `absurd` (vacuous eliminator; fully reserved keyword)
-    Unit, // `Unit` (one-element type; fully reserved keyword)
-    UnitRect, // `unit_rect` (unit eliminator; fully reserved keyword)
-    W, // `W` (well-founded trees; fully reserved keyword)
-    Sup, // `sup` (W introduction; fully reserved keyword)
-    WRect, // `w_rect` (W eliminator; fully reserved keyword)
-    And, // `and` (dependent pair type former; fully reserved keyword)
-    Fst, // `fst` (first projection; fully reserved keyword)
-    Snd, // `snd` (second projection; fully reserved keyword)
-    SigRect, // `sig_rect` (dependent eliminator; fully reserved keyword)
-    Or, // `or` (binary sum type former; fully reserved keyword)
-    Inl, // `inl` (left injection; fully reserved keyword)
-    Inr, // `inr` (right injection; fully reserved keyword)
-    EitherRect, // `either_rect` (sum eliminator; fully reserved keyword)
-    Quot, // `Quot` (quotient type former; fully reserved keyword)
-    QuotMk, // `quot_mk` (quotient introduction; fully reserved keyword)
-    QuotLift, // `quot_lift` (quotient eliminator; fully reserved keyword)
-    QuotInd, // `quot_ind` (dependent quotient eliminator; fully reserved keyword)
-    QuotSound, // `quot_sound` (soundness axiom; fully reserved keyword)
+    Void,           // `Void` (empty type; fully reserved keyword)
+    Absurd,         // `absurd` (vacuous eliminator; fully reserved keyword)
+    Unit,           // `Unit` (one-element type; fully reserved keyword)
+    UnitRect,       // `unit_rect` (unit eliminator; fully reserved keyword)
+    W,              // `W` (well-founded trees; fully reserved keyword)
+    Sup,            // `sup` (W introduction; fully reserved keyword)
+    WRect,          // `w_rect` (W eliminator; fully reserved keyword)
+    And,            // `and` (dependent pair type former; fully reserved keyword)
+    Fst,            // `fst` (first projection; fully reserved keyword)
+    Snd,            // `snd` (second projection; fully reserved keyword)
+    SigRect,        // `sig_rect` (dependent eliminator; fully reserved keyword)
+    Or,             // `or` (binary sum type former; fully reserved keyword)
+    Inl,            // `inl` (left injection; fully reserved keyword)
+    Inr,            // `inr` (right injection; fully reserved keyword)
+    EitherRect,     // `either_rect` (sum eliminator; fully reserved keyword)
+    Quot,           // `Quot` (quotient type former; fully reserved keyword)
+    QuotMk,         // `quot_mk` (quotient introduction; fully reserved keyword)
+    QuotLift,       // `quot_lift` (quotient eliminator; fully reserved keyword)
+    QuotInd,        // `quot_ind` (dependent quotient eliminator; fully reserved keyword)
+    QuotSound,      // `quot_sound` (soundness axiom; fully reserved keyword)
     Def,
     Rewrite,
     Let,
     In,
     Fun,
-    Arrow,    // `->`
+    Arrow,     // `->`
     Backslash, // `\`
-    Dot,      // `.`
-    FatArrow, // `=>`
+    Dot,       // `.`
+    FatArrow,  // `=>`
     Colon,
     Equals,
     Semi,
@@ -139,35 +142,67 @@ pub fn lex(src: &str) -> Result<Vec<Tok<'_>>, LexError> {
         let start = i;
         match c {
             '(' => {
-                toks.push(Tok { kind: TokKind::LParen, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::LParen,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ')' => {
-                toks.push(Tok { kind: TokKind::RParen, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::RParen,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ':' => {
-                toks.push(Tok { kind: TokKind::Colon, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::Colon,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ';' => {
-                toks.push(Tok { kind: TokKind::Semi, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::Semi,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ',' => {
-                toks.push(Tok { kind: TokKind::Comma, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::Comma,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             '.' => {
-                toks.push(Tok { kind: TokKind::Dot, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::Dot,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             '\\' => {
-                toks.push(Tok { kind: TokKind::Backslash, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::Backslash,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             '*' => {
-                toks.push(Tok { kind: TokKind::Star, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                toks.push(Tok {
+                    kind: TokKind::Star,
+                    text: &src[i..i + 1],
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             '#' => {
@@ -178,21 +213,34 @@ pub fn lex(src: &str) -> Result<Vec<Tok<'_>>, LexError> {
             }
             '=' => {
                 if src[i..].starts_with("=>") {
-                    toks.push(Tok { kind: TokKind::FatArrow, text: &src[i..i + 2], span: Span::new(start, start + 2) });
+                    toks.push(Tok {
+                        kind: TokKind::FatArrow,
+                        text: &src[i..i + 2],
+                        span: Span::new(start, start + 2),
+                    });
                     i += 2;
                 } else {
-                    toks.push(Tok { kind: TokKind::Equals, text: &src[i..i + 1], span: Span::new(start, start + 1) });
+                    toks.push(Tok {
+                        kind: TokKind::Equals,
+                        text: &src[i..i + 1],
+                        span: Span::new(start, start + 1),
+                    });
                     i += 1;
                 }
             }
             '-' => {
                 if src[i..].starts_with("->") {
-                    toks.push(Tok { kind: TokKind::Arrow, text: &src[i..i + 2], span: Span::new(start, start + 2) });
+                    toks.push(Tok {
+                        kind: TokKind::Arrow,
+                        text: &src[i..i + 2],
+                        span: Span::new(start, start + 2),
+                    });
                     i += 2;
                 } else {
                     return Err(LexError {
                         span: Span::new(start, start + 1),
-                        msg: "unexpected character '-' (did you mean '->' or '--' comment?)".to_string(),
+                        msg: "unexpected character '-' (did you mean '->' or '--' comment?)"
+                            .to_string(),
                     });
                 }
             }
@@ -210,14 +258,22 @@ pub fn lex(src: &str) -> Result<Vec<Tok<'_>>, LexError> {
                 let span = Span::new(i, j);
                 // Bare `Type` is an ambiguous level; `Type<n>` is concrete.
                 if word == "Type" {
-                    toks.push(Tok { kind: TokKind::Type, text: word, span });
+                    toks.push(Tok {
+                        kind: TokKind::Type,
+                        text: word,
+                        span,
+                    });
                 } else if word.starts_with("Type")
                     && word.len() > 4
                     && word["Type".len()..].chars().all(|d| d.is_ascii_digit())
                 {
                     let digits = &word["Type".len()..];
                     match digits.parse::<u32>() {
-                        Ok(n) => toks.push(Tok { kind: TokKind::TypeLevel(n), text: word, span }),
+                        Ok(n) => toks.push(Tok {
+                            kind: TokKind::TypeLevel(n),
+                            text: word,
+                            span,
+                        }),
                         Err(_) => {
                             return Err(LexError {
                                 span,
@@ -255,7 +311,11 @@ pub fn lex(src: &str) -> Result<Vec<Tok<'_>>, LexError> {
                         "quot_sound" => TokKind::QuotSound,
                         _ => TokKind::Ident,
                     };
-                    toks.push(Tok { kind, text: word, span });
+                    toks.push(Tok {
+                        kind,
+                        text: word,
+                        span,
+                    });
                 }
                 i = j;
             }
@@ -308,7 +368,12 @@ mod tests {
         let kinds: Vec<TokKind> = toks.iter().map(|t| t.kind.clone()).collect();
         assert_eq!(
             kinds,
-            vec![TokKind::Void, TokKind::Absurd, TokKind::Ident, TokKind::Ident]
+            vec![
+                TokKind::Void,
+                TokKind::Absurd,
+                TokKind::Ident,
+                TokKind::Ident
+            ]
         );
     }
 

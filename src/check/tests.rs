@@ -100,8 +100,10 @@ fn leibniz_path_suite() {
     ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);");
     ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
         def path_subst : (T:*) -> (a:T) -> (b:T) -> (p:path T a b) -> (M:(T -> *)) -> (v:M a) -> M b = \\T a b p M v. p M v;");
-    ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
-        def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h;");
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+        def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h;",
+    );
     ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
         def path_symm : (T:*) -> (a:T) -> (b:T) -> (p:path T a b) -> path T b a = \\T a b p. p (\\i. path T i a) (id_path T a);");
@@ -251,14 +253,15 @@ fn w_types_match_surface_spellings() {
         let mut checker = Checker::new();
         let gmap = std::collections::HashMap::new();
         let mut locals = Vec::new();
-        let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope W type");
+        let core = checker
+            .scope_in(&mut locals, &gmap, &sexpr)
+            .expect("scope W type");
         let ctx = Ctx::default();
         checker.infer_sort(&core, &ctx).expect("W type well-formed");
         let empty: Env = Vec::new();
         let surface_val = eval(&core, &empty, &checker.gvals).expect("eval W type");
         let prim_val = checker.infer(prim, &ctx).expect("infer W primitive");
-        let eq = conv_type_closed(&surface_val, &prim_val, &checker.gvals)
-            .expect("conv W type");
+        let eq = conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv W type");
         if !eq {
             let ps = crate::core::pretty_value(&surface_val, 0, &checker.gvals, &[]);
             let qs = crate::core::pretty_value(&prim_val, 0, &checker.gvals, &[]);
@@ -379,19 +382,30 @@ fn nat_ind_stuck_at_sound() {
 fn assigned_hole_rechecks_against_expected_type() {
     let mut c = Checker::new();
     let ctx = Ctx::default();
-    let sol = |body| MetaSolution { params: vec![], body };
-    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    let sol = |body| MetaSolution {
+        params: vec![],
+        body,
+    };
+    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx)
+        .unwrap();
     c.assign_meta(0, sol(Value::Prim(Prim::Pt)));
-    c.check_hole(0, Span::empty(0), &Value::Prim(Prim::Unit), &ctx).unwrap();
-    c.ensure_meta(1, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    c.check_hole(0, Span::empty(0), &Value::Prim(Prim::Unit), &ctx)
+        .unwrap();
+    c.ensure_meta(1, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx)
+        .unwrap();
     c.assign_meta(1, sol(Value::Prim(Prim::Pt)));
-    assert!(c.check_hole(1, Span::empty(0), &Value::Prim(Prim::Void), &ctx).is_err());
+    assert!(c
+        .check_hole(1, Span::empty(0), &Value::Prim(Prim::Void), &ctx)
+        .is_err());
     c.ensure_meta(2, Span::empty(0), None, 0, &ctx).unwrap();
     c.assign_meta(2, sol(Value::Prim(Prim::Pt)));
-    c.ensure_meta(2, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    c.ensure_meta(2, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx)
+        .unwrap();
     c.ensure_meta(3, Span::empty(0), None, 0, &ctx).unwrap();
     c.assign_meta(3, sol(Value::Prim(Prim::Pt)));
-    assert!(c.ensure_meta(3, Span::empty(0), Some(Value::Prim(Prim::Void)), 0, &ctx).is_err());
+    assert!(c
+        .ensure_meta(3, Span::empty(0), Some(Value::Prim(Prim::Void)), 0, &ctx)
+        .is_err());
 }
 
 #[test]
@@ -415,10 +429,20 @@ fn rigid_pi_domain_mismatch_not_masked_by_meta() {
     let pi2 = Value::Pi {
         name: "_".to_string(),
         dom: Box::new(Value::Prim(Prim::Void)),
-        cod: Closure::new(vec![], Core::Hole { id: 0, span: Span::empty(0), spine: None }),
+        cod: Closure::new(
+            vec![],
+            Core::Hole {
+                id: 0,
+                span: Span::empty(0),
+                spine: None,
+            },
+        ),
     };
     let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
-    assert_eq!(c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(), UOut::Mismatch);
+    assert_eq!(
+        c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(),
+        UOut::Mismatch
+    );
 }
 
 #[test]
@@ -428,9 +452,16 @@ fn hole_occurs_rejected() {
     let mut c = Checker::new();
     let ctx = Ctx::default();
     c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
-    let m = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
+    let m = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![],
+    };
     let rhs = Value::App(Box::new(m.clone()), Box::new(Value::Prim(Prim::Pt)));
-    assert_eq!(c.unify_inner(&m, &rhs, None, &ctx, 0).unwrap(), UOut::Mismatch);
+    assert_eq!(
+        c.unify_inner(&m, &rhs, None, &ctx, 0).unwrap(),
+        UOut::Mismatch
+    );
 }
 
 #[test]
@@ -440,8 +471,15 @@ fn hole_level_bound_rejected() {
     let mut c = Checker::new();
     let ctx = Ctx::default();
     c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
-    let m = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
-    assert_eq!(c.unify_inner(&m, &Value::Var(5), None, &ctx, 0).unwrap(), UOut::Mismatch);
+    let m = Value::Meta {
+        id: 1,
+        span: Span::empty(0),
+        spine: vec![],
+    };
+    assert_eq!(
+        c.unify_inner(&m, &Value::Var(5), None, &ctx, 0).unwrap(),
+        UOut::Mismatch
+    );
 }
 
 #[test]
@@ -452,11 +490,33 @@ fn hole_postpone_makes_progress() {
     let ctx = Ctx::default();
     c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
     c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
-    let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
-    let m1 = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
-    assert_eq!(c.unify_inner(&m0, &m1, Some(&Value::Prim(Prim::Unit)), &ctx, 0).unwrap(), UOut::Defer);
+    let m0 = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![],
+    };
+    let m1 = Value::Meta {
+        id: 1,
+        span: Span::empty(0),
+        spine: vec![],
+    };
+    assert_eq!(
+        c.unify_inner(&m0, &m1, Some(&Value::Prim(Prim::Unit)), &ctx, 0)
+            .unwrap(),
+        UOut::Defer
+    );
     assert_eq!(c.postponed.len(), 1);
-    assert_eq!(c.unify_inner(&m1, &Value::Prim(Prim::Pt), Some(&Value::Prim(Prim::Unit)), &ctx, 0).unwrap(), UOut::Eq);
+    assert_eq!(
+        c.unify_inner(
+            &m1,
+            &Value::Prim(Prim::Pt),
+            Some(&Value::Prim(Prim::Unit)),
+            &ctx,
+            0
+        )
+        .unwrap(),
+        UOut::Eq
+    );
     c.drain_postponed().unwrap();
     assert!(c.postponed.is_empty());
 }
@@ -468,8 +528,16 @@ fn hole_same_id_equal() {
     let mut c = Checker::new();
     let ctx = Ctx::default();
     c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
-    let l = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Var(0)] };
-    let r = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Var(1)] };
+    let l = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![Value::Var(0)],
+    };
+    let r = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![Value::Var(1)],
+    };
     assert_eq!(c.unify_inner(&l, &r, None, &ctx, 1).unwrap(), UOut::Eq);
     assert!(c.postponed.is_empty());
 }
@@ -482,8 +550,16 @@ fn hole_nonpattern_postpones_then_errors() {
     let mut c = Checker::new();
     let ctx = Ctx::default();
     c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
-    let m = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Prim(Prim::Pt)] };
-    assert_eq!(c.unify_inner(&m, &Value::Prim(Prim::Unit), None, &ctx, 0).unwrap(), UOut::Defer);
+    let m = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![Value::Prim(Prim::Pt)],
+    };
+    assert_eq!(
+        c.unify_inner(&m, &Value::Prim(Prim::Unit), None, &ctx, 0)
+            .unwrap(),
+        UOut::Defer
+    );
     c.drain_postponed().unwrap();
     let err = c.unsolved_holes().expect_err("must report the hole");
     assert!(format!("{err}").contains("unsolved hole"), "got: {err}");
@@ -496,11 +572,34 @@ fn hole_zonk_follows_chains() {
     let ctx = Ctx::default();
     c.ensure_meta(0, Span::empty(0), None, 0, &ctx).unwrap();
     c.ensure_meta(1, Span::empty(0), None, 0, &ctx).unwrap();
-    let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![] };
-    let m1 = Value::Meta { id: 1, span: Span::empty(0), spine: vec![] };
-    c.assign_meta(0, MetaSolution { params: vec![], body: m1.clone() });
-    assert_eq!(format!("{:?}", c.zonk_value(&m0).unwrap()), format!("{m1:?}"));
-    c.assign_meta(1, MetaSolution { params: vec![], body: Value::Prim(Prim::Pt) });
+    let m0 = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![],
+    };
+    let m1 = Value::Meta {
+        id: 1,
+        span: Span::empty(0),
+        spine: vec![],
+    };
+    c.assign_meta(
+        0,
+        MetaSolution {
+            params: vec![],
+            body: m1.clone(),
+        },
+    );
+    assert_eq!(
+        format!("{:?}", c.zonk_value(&m0).unwrap()),
+        format!("{m1:?}")
+    );
+    c.assign_meta(
+        1,
+        MetaSolution {
+            params: vec![],
+            body: Value::Prim(Prim::Pt),
+        },
+    );
     assert_eq!(c.zonk_value(&m0).unwrap(), Value::Prim(Prim::Pt));
 }
 
@@ -522,7 +621,11 @@ fn hole_miller_through_app() {
     let base = include_str!("../../examples/nat.sig");
     let src = format!("{base}\ndef e2 : path Nat zero zero = id_path _ zero;");
     let checker = check_program(&src).expect("must parse");
-    assert!(!checker.has_errors(), "type hole must solve:\n{}", checker.report());
+    assert!(
+        !checker.has_errors(),
+        "type hole must solve:\n{}",
+        checker.report()
+    );
 }
 
 #[test]
@@ -532,18 +635,24 @@ fn hole_ambiguous_errors() {
     let c = fails("def p : (A:*) -> A -> A = \\A x. _;");
     assert!(c.report().contains("unsolved hole"), "got:\n{}", c.report());
     let c2 = fails("def t : Unit = _ ();");
-    assert!(c2.report().contains("cannot infer"), "got:\n{}", c2.report());
+    assert!(
+        c2.report().contains("cannot infer"),
+        "got:\n{}",
+        c2.report()
+    );
 }
 
 #[test]
 fn telescope_sugar_matches_plain() {
     // `def f (x:A) : B = b` elaborates exactly like the Pi/Lam form
     // (same Core after scoping): both accept, and both apply alike.
-    let sugared = check_program(
-        "def const (A : *) (x : A) : A = x; def t : Unit = const Unit ();",
-    )
-    .expect("must parse");
-    assert!(!sugared.has_errors(), "sugar must check:\n{}", sugared.report());
+    let sugared = check_program("def const (A : *) (x : A) : A = x; def t : Unit = const Unit ();")
+        .expect("must parse");
+    assert!(
+        !sugared.has_errors(),
+        "sugar must check:\n{}",
+        sugared.report()
+    );
     let plain = check_program(
         "def const : (A : *) -> (x : A) -> A = \\A x. x; def t : Unit = const Unit ();",
     )
@@ -560,11 +669,19 @@ fn codomain_inference_aliases() {
         def is_center (T : *) (v : T) (i : T) = path T i v;\
         def t : (T:*) -> (v:T) -> (i:T) -> * = \\T v i. is_center T v i;";
     let checker = check_program(src).expect("must parse");
-    assert!(!checker.has_errors(), "aliases must check:\n{}", checker.report());
+    assert!(
+        !checker.has_errors(),
+        "aliases must check:\n{}",
+        checker.report()
+    );
     // A term body is not a type (the inference gate, not just scoping).
     let bad = check_program("def bad (A : *) = ();").expect("must parse");
     assert!(bad.has_errors(), "term body must fail");
-    assert!(bad.report().contains("not a type"), "got:\n{}", bad.report());
+    assert!(
+        bad.report().contains("not a type"),
+        "got:\n{}",
+        bad.report()
+    );
 }
 
 #[test]
@@ -577,10 +694,16 @@ fn formation_fallback_alias() {
         def is_center (T : *) (v : T) (i : T) = path T i v;\
         def t : * = is_center Unit () ();";
     let checker = check_program(src).expect("must parse");
-    assert!(!checker.has_errors(), "alias in formation must check:\n{}", checker.report());
-    let bad = check_program("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);\
+    assert!(
+        !checker.has_errors(),
+        "alias in formation must check:\n{}",
+        checker.report()
+    );
+    let bad = check_program(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);\
         def is_center (T : *) (v : T) (i : T) = path T i v;\
-        def bad : Unit = is_center Unit () ();");
+        def bad : Unit = is_center Unit () ();",
+    );
     let checker = bad.expect("must parse");
     assert!(checker.has_errors(), "alias as term must fail");
 }
@@ -596,17 +719,30 @@ fn alias_saturated_term_rejected_partial_usable() {
     // for any family: `Type` is not `nat -> Prop`.)
     let base = "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b);\
         def is_center (T : *) (v : T) (i : T) = path T i v;";
-    let bad = check_program(&format!("{base} def bad : path Unit () () = is_center Unit () ();"))
-        .expect("must parse");
-    assert!(bad.has_errors(), "saturated alias as term must fail");
-    let precise = check_program(&format!("{base} def pap : ((i:Unit) -> path Unit i i) = is_center Unit ();"))
-        .expect("must parse");
-    assert!(precise.has_errors(), "over-precise ascription of a partial alias must fail");
-    let ok = check_program(&format!("{base}\
-        def pap : ((i:Unit) -> *) = is_center Unit ();\
-        def t : * = is_center Unit () ();"))
+    let bad = check_program(&format!(
+        "{base} def bad : path Unit () () = is_center Unit () ();"
+    ))
     .expect("must parse");
-    assert!(!ok.has_errors(), "partial alias and formation use must check:\n{}", ok.report());
+    assert!(bad.has_errors(), "saturated alias as term must fail");
+    let precise = check_program(&format!(
+        "{base} def pap : ((i:Unit) -> path Unit i i) = is_center Unit ();"
+    ))
+    .expect("must parse");
+    assert!(
+        precise.has_errors(),
+        "over-precise ascription of a partial alias must fail"
+    );
+    let ok = check_program(&format!(
+        "{base}\
+        def pap : ((i:Unit) -> *) = is_center Unit ();\
+        def t : * = is_center Unit () ();"
+    ))
+    .expect("must parse");
+    assert!(
+        !ok.has_errors(),
+        "partial alias and formation use must check:\n{}",
+        ok.report()
+    );
 }
 
 #[test]
@@ -621,9 +757,17 @@ fn scheme_constraints_generalized() {
         .expect("must parse")
     };
     let both = mk("def use1 : Type0 = foo Unit Unit; def use2 : Type1 = foo Type0 Type0;");
-    assert!(!both.has_errors(), "combined uses must check:\n{}", both.report());
+    assert!(
+        !both.has_errors(),
+        "combined uses must check:\n{}",
+        both.report()
+    );
     let late = mk("def use2 : Type1 = foo Type0 Type0;");
-    assert!(!late.has_errors(), "lone use must check:\n{}", late.report());
+    assert!(
+        !late.has_errors(),
+        "lone use must check:\n{}",
+        late.report()
+    );
 }
 
 #[test]
@@ -636,7 +780,11 @@ fn sorts_not_terms() {
         def p : path1 * Type0 = r1 *;";
     let checker = check_program(src).expect("must parse");
     assert!(checker.has_errors(), "sort equation must fail");
-    assert!(checker.report().contains("large type"), "got:\n{}", checker.report());
+    assert!(
+        checker.report().contains("large type"),
+        "got:\n{}",
+        checker.report()
+    );
 }
 
 #[test]
@@ -658,16 +806,43 @@ fn audit_gates_reject() {
     // unchecked hole solutions against universe levels, small-to-large
     // proof ascriptions).
     for (name, src) in [
-        ("fail_alias_let", include_str!("../../examples/fail_alias_let.sig")),
-        ("fail_alias_fst", include_str!("../../examples/fail_alias_fst.sig")),
+        (
+            "fail_alias_let",
+            include_str!("../../examples/fail_alias_let.sig"),
+        ),
+        (
+            "fail_alias_fst",
+            include_str!("../../examples/fail_alias_fst.sig"),
+        ),
         ("fail_ann", include_str!("../../examples/fail_ann.sig")),
-        ("fail_letann", include_str!("../../examples/fail_letann.sig")),
-        ("fail_hole_universe", include_str!("../../examples/fail_hole_universe.sig")),
-        ("fail_hole_subtyping", include_str!("../../examples/fail_hole_subtyping.sig")),
-        ("fail_subsumes_pmct", include_str!("../../examples/fail_subsumes_pmct.sig")),
-        ("fail_global_scheme_ty", include_str!("../../examples/fail_global_scheme_ty.sig")),
-        ("fail_leib_lift", include_str!("../../examples/fail_leib_lift.sig")),
-        ("fail_quot_stuck", include_str!("../../examples/fail_quot_stuck.sig")),
+        (
+            "fail_letann",
+            include_str!("../../examples/fail_letann.sig"),
+        ),
+        (
+            "fail_hole_universe",
+            include_str!("../../examples/fail_hole_universe.sig"),
+        ),
+        (
+            "fail_hole_subtyping",
+            include_str!("../../examples/fail_hole_subtyping.sig"),
+        ),
+        (
+            "fail_subsumes_pmct",
+            include_str!("../../examples/fail_subsumes_pmct.sig"),
+        ),
+        (
+            "fail_global_scheme_ty",
+            include_str!("../../examples/fail_global_scheme_ty.sig"),
+        ),
+        (
+            "fail_leib_lift",
+            include_str!("../../examples/fail_leib_lift.sig"),
+        ),
+        (
+            "fail_quot_stuck",
+            include_str!("../../examples/fail_quot_stuck.sig"),
+        ),
     ] {
         let checker = check_program(src).unwrap_or_else(|e| panic!("{name}.sig must parse: {e}"));
         assert!(checker.has_errors(), "{name}.sig must fail");
@@ -710,7 +885,10 @@ fn duplicate_def_keeps_first() {
         "the error must blame the duplicate: {:?}",
         checker.decls[1].error
     );
-    assert!(checker.decls[2].ok, "later refs must resolve to the original");
+    assert!(
+        checker.decls[2].ok,
+        "later refs must resolve to the original"
+    );
 }
 
 #[test]
@@ -749,10 +927,7 @@ fn fail_hole_rejects() {
     // infer-position holes ask for annotations.
     let src = include_str!("../../examples/fail_hole.sig");
     let checker = check_program(src).expect("fail_hole.sig must parse");
-    assert!(
-        checker.has_errors(),
-        "fail_hole.sig must fail"
-    );
+    assert!(checker.has_errors(), "fail_hole.sig must fail");
     let report = checker.report();
     assert!(report.contains("unsolved hole"), "got:\n{report}");
     assert!(report.contains("cannot infer"), "got:\n{report}");
@@ -831,9 +1006,11 @@ fn pmct_eta_holds() {
         def pmct_eta_1 : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) -> path ((P:(T -> *)) -> P v -> P v) p (\\P x. x) = \\T v p. id_path ((P:(T -> *)) -> P v -> P v) p; \
         def pmct_beta : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) -> (P:(T -> *)) -> (x:P v) -> path (P v) (p P x) x = \\T v p P x. id_path (P v) x; \
         def pmct_eq : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) -> (q:(P:(T -> *)) -> P v -> P v) -> path ((P:(T -> *)) -> P v -> P v) p q = \\T v p q. id_path ((P:(T -> *)) -> P v -> P v) p;");
-    fails("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
+    fails(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
            def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
-           def bad : (A:*) -> (f:A -> A) -> (x:A) -> path A (f x) x = \\A f x. id_path A x;");
+           def bad : (A:*) -> (f:A -> A) -> (x:A) -> path A (f x) x = \\A f x. id_path A x;",
+    );
     ok("def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> (P a) -> (P b); \
         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
         def constPmct : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P (((\\Q. v) : ((T -> *) -> T)) P) -> P (((\\Q. v) : ((T -> *) -> T)) P)) -> path ((P:(T -> *)) -> P (((\\Q. v) : ((T -> *) -> T)) P) -> P (((\\Q. v) : ((T -> *) -> T)) P)) p (\\P x. x) = \\T v p. id_path ((P:(T -> *)) -> P (((\\Q. v) : ((T -> *) -> T)) P) -> P (((\\Q. v) : ((T -> *) -> T)) P)) p;");
@@ -857,15 +1034,20 @@ fn unit_rect_type_matches_surface_spelling() {
     let mut checker = Checker::new();
     let gmap = std::collections::HashMap::new();
     let mut locals = Vec::new();
-    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope unit_rect type");
+    let core = checker
+        .scope_in(&mut locals, &gmap, &sexpr)
+        .expect("scope unit_rect type");
     let ctx = Ctx::default();
-    checker.infer_sort(&core, &ctx).expect("unit_rect type well-formed");
+    checker
+        .infer_sort(&core, &ctx)
+        .expect("unit_rect type well-formed");
     let empty: Env = Vec::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval unit_rect type");
-    let prim_val = checker.infer(&Core::Prim(Prim::UnitRect), &ctx).expect("infer unit_rect");
+    let prim_val = checker
+        .infer(&Core::Prim(Prim::UnitRect), &ctx)
+        .expect("infer unit_rect");
     assert!(
-        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
-            .expect("conv unit_rect type"),
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv unit_rect type"),
         "hand-built unit_rect type differs from surface spelling"
     );
 }
@@ -913,15 +1095,20 @@ fn either_rect_type_matches_surface_spelling() {
     let mut checker = Checker::new();
     let gmap = std::collections::HashMap::new();
     let mut locals = Vec::new();
-    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope either_rect type");
+    let core = checker
+        .scope_in(&mut locals, &gmap, &sexpr)
+        .expect("scope either_rect type");
     let ctx = Ctx::default();
-    checker.infer_sort(&core, &ctx).expect("either_rect type well-formed");
+    checker
+        .infer_sort(&core, &ctx)
+        .expect("either_rect type well-formed");
     let empty: Env = Vec::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval either_rect type");
-    let prim_val = checker.infer(&Core::Prim(Prim::EitherRect), &ctx).expect("infer either_rect");
+    let prim_val = checker
+        .infer(&Core::Prim(Prim::EitherRect), &ctx)
+        .expect("infer either_rect");
     assert!(
-        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
-            .expect("conv either_rect type"),
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv either_rect type"),
         "hand-built either_rect type differs from surface spelling"
     );
 }
@@ -973,15 +1160,20 @@ fn quot_lift_type_matches_surface_spelling() {
     let mut checker = Checker::new();
     let gmap = std::collections::HashMap::new();
     let mut locals = Vec::new();
-    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope quot_lift type");
+    let core = checker
+        .scope_in(&mut locals, &gmap, &sexpr)
+        .expect("scope quot_lift type");
     let ctx = Ctx::default();
-    checker.infer_sort(&core, &ctx).expect("quot_lift type well-formed");
+    checker
+        .infer_sort(&core, &ctx)
+        .expect("quot_lift type well-formed");
     let empty: Env = Vec::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_lift type");
-    let prim_val = checker.infer(&Core::Prim(Prim::QuotLift), &ctx).expect("infer quot_lift");
+    let prim_val = checker
+        .infer(&Core::Prim(Prim::QuotLift), &ctx)
+        .expect("infer quot_lift");
     assert!(
-        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
-            .expect("conv quot_lift type"),
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv quot_lift type"),
         "hand-built quot_lift type differs from surface spelling"
     );
 }
@@ -994,15 +1186,20 @@ fn quot_sound_type_matches_surface_spelling() {
     let mut checker = Checker::new();
     let gmap = std::collections::HashMap::new();
     let mut locals = Vec::new();
-    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope quot_sound type");
+    let core = checker
+        .scope_in(&mut locals, &gmap, &sexpr)
+        .expect("scope quot_sound type");
     let ctx = Ctx::default();
-    checker.infer_sort(&core, &ctx).expect("quot_sound type well-formed");
+    checker
+        .infer_sort(&core, &ctx)
+        .expect("quot_sound type well-formed");
     let empty: Env = Vec::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_sound type");
-    let prim_val = checker.infer(&Core::Prim(Prim::QuotSound), &ctx).expect("infer quot_sound");
+    let prim_val = checker
+        .infer(&Core::Prim(Prim::QuotSound), &ctx)
+        .expect("infer quot_sound");
     assert!(
-        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
-            .expect("conv quot_sound type"),
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv quot_sound type"),
         "hand-built quot_sound type differs from surface spelling"
     );
 }
@@ -1066,15 +1263,20 @@ fn quot_ind_type_matches_surface_spelling() {
     let mut checker = Checker::new();
     let gmap = std::collections::HashMap::new();
     let mut locals = Vec::new();
-    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope quot_ind type");
+    let core = checker
+        .scope_in(&mut locals, &gmap, &sexpr)
+        .expect("scope quot_ind type");
     let ctx = Ctx::default();
-    checker.infer_sort(&core, &ctx).expect("quot_ind type well-formed");
+    checker
+        .infer_sort(&core, &ctx)
+        .expect("quot_ind type well-formed");
     let empty: Env = Vec::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_ind type");
-    let prim_val = checker.infer(&Core::Prim(Prim::QuotInd), &ctx).expect("infer quot_ind");
+    let prim_val = checker
+        .infer(&Core::Prim(Prim::QuotInd), &ctx)
+        .expect("infer quot_ind");
     assert!(
-        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
-            .expect("conv quot_ind type"),
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv quot_ind type"),
         "hand-built quot_ind type differs from surface spelling"
     );
 }
@@ -1101,15 +1303,20 @@ fn sig_rect_type_matches_surface_spelling() {
     let mut checker = Checker::new();
     let gmap = std::collections::HashMap::new();
     let mut locals = Vec::new();
-    let core = checker.scope_in(&mut locals, &gmap, &sexpr).expect("scope sig_rect type");
+    let core = checker
+        .scope_in(&mut locals, &gmap, &sexpr)
+        .expect("scope sig_rect type");
     let ctx = Ctx::default();
-    checker.infer_sort(&core, &ctx).expect("sig_rect type well-formed");
+    checker
+        .infer_sort(&core, &ctx)
+        .expect("sig_rect type well-formed");
     let empty: Env = Vec::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval sig_rect type");
-    let prim_val = checker.infer(&Core::Prim(Prim::SigRect), &ctx).expect("infer sig_rect");
+    let prim_val = checker
+        .infer(&Core::Prim(Prim::SigRect), &ctx)
+        .expect("infer sig_rect");
     assert!(
-        conv_type_closed(&surface_val, &prim_val, &checker.gvals)
-            .expect("conv sig_rect type"),
+        conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv sig_rect type"),
         "hand-built sig_rect type differs from surface spelling"
     );
 }
@@ -1303,7 +1510,11 @@ fn subsumes_binds_subtype_domain_and_allows_small_congruence() {
     // Large-predicate PMCT bypass via contravariant Pi subsumption fails.
     let src = include_str!("../../examples/fail_subsumes_pmct.sig");
     let checker = check_program(src).expect("fail_subsumes_pmct.sig must parse");
-    let bad = checker.decls.iter().find(|d| d.name == "bad_large_pmct").expect("decl present");
+    let bad = checker
+        .decls
+        .iter()
+        .find(|d| d.name == "bad_large_pmct")
+        .expect("decl present");
     assert!(!bad.ok, "bad_large_pmct must be rejected");
     // Conversely, congruence at a small-PMCT argument position succeeds
     // even when the passed function `q` has a larger domain `(Q : T -> Type0)`.
@@ -1450,9 +1661,24 @@ fn drain_postponed_preserves_newly_pushed_and_rejects_unresolved() {
     // and `drain_postponed` must never discard constraints pushed during solving.
     let mut c = Checker::new();
     let ctx = Ctx::default();
-    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
-    let m0 = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Prim(Prim::Pt)] };
-    assert_eq!(c.unify_inner(&m0, &Value::Prim(Prim::Pt), Some(&Value::Prim(Prim::Unit)), &ctx, 0).unwrap(), UOut::Defer);
+    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx)
+        .unwrap();
+    let m0 = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![Value::Prim(Prim::Pt)],
+    };
+    assert_eq!(
+        c.unify_inner(
+            &m0,
+            &Value::Prim(Prim::Pt),
+            Some(&Value::Prim(Prim::Unit)),
+            &ctx,
+            0
+        )
+        .unwrap(),
+        UOut::Defer
+    );
     c.drain_postponed().unwrap();
     assert_eq!(c.postponed.len(), 1);
     assert!(c.unresolved_postponed().is_err());
@@ -1464,9 +1690,16 @@ fn urollback_restores_preexisting_meta_assignments() {
     // metavariables that already existed before the checkpoint.
     let mut c = Checker::new();
     let ctx = Ctx::default();
-    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx).unwrap();
+    c.ensure_meta(0, Span::empty(0), Some(Value::Prim(Prim::Unit)), 0, &ctx)
+        .unwrap();
     let ckpt = c.ucheckpoint();
-    c.assign_meta(0, MetaSolution { params: vec![], body: Value::Prim(Prim::Pt) });
+    c.assign_meta(
+        0,
+        MetaSolution {
+            params: vec![],
+            body: Value::Prim(Prim::Pt),
+        },
+    );
     assert!(c.metas.get(&0).unwrap().assigned.is_some());
     c.urollback(&ckpt);
     assert!(c.metas.get(&0).unwrap().assigned.is_none());
@@ -1538,8 +1771,13 @@ fn unify_rigid_pi_defers_cleanly_until_domain_solves() {
     // rather than checking codomains under the un-unified flex domain.
     let mut c = Checker::new();
     let ctx = Ctx::default();
-    c.ensure_meta(0, Span::empty(0), Some(Value::Sort(Sort::Star)), 0, &ctx).unwrap();
-    let flex_dom = Value::Meta { id: 0, span: Span::empty(0), spine: vec![Value::Prim(Prim::Pt)] };
+    c.ensure_meta(0, Span::empty(0), Some(Value::Sort(Sort::Star)), 0, &ctx)
+        .unwrap();
+    let flex_dom = Value::Meta {
+        id: 0,
+        span: Span::empty(0),
+        spine: vec![Value::Prim(Prim::Pt)],
+    };
     // `Pi(x : ?0[()], x)` vs `Pi(x : Unit, ())` (Unit-eta on `x` vs `()`
     // only succeeds once `?0` resolves to `Unit`; before then it must Defer,
     // NOT Mismatch!).
@@ -1554,7 +1792,10 @@ fn unify_rigid_pi_defers_cleanly_until_domain_solves() {
         cod: Closure::new(vec![], Core::Prim(Prim::Pt)),
     };
     let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
-    assert_eq!(c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(), UOut::Defer);
+    assert_eq!(
+        c.unify_inner(&pi1, &pi2, Some(&sort_ty), &ctx, 0).unwrap(),
+        UOut::Defer
+    );
 }
 
 #[test]
@@ -1587,7 +1828,10 @@ fn bare_type_mints_distinct_level_vars_on_scope() {
     match c {
         Core::Pi { dom, cod, .. } => match (*dom, *cod) {
             (Core::Sort(Sort::Type(Level::Var(a))), Core::Sort(Sort::Type(Level::Var(b)))) => {
-                assert_ne!(a, b, "two bare Type occurrences must mint distinct level vars");
+                assert_ne!(
+                    a, b,
+                    "two bare Type occurrences must mint distinct level vars"
+                );
             }
             other => panic!("expected two fresh level vars, got {other:?}"),
         },
@@ -1777,7 +2021,10 @@ fn rewrite_rejects_commutativity_and_keeps_theorem_valid() {
         })
     ));
     // Verify `still_usable` checked OK!
-    assert!(c.decls.last().unwrap().ok, "theorem after rejected rewrite should check OK");
+    assert!(
+        c.decls.last().unwrap().ok,
+        "theorem after rejected rewrite should check OK"
+    );
 }
 
 #[test]
@@ -1791,7 +2038,10 @@ fn rewrite_rejects_redundant_unused_void_nonlinear_and_bad_heads() {
         rewrite refl_b;
         "#
     ));
-    assert!(matches!(c1.rewrites[0].outcome, Err(RewriteReject::AlreadyConvertible)));
+    assert!(matches!(
+        c1.rewrites[0].outcome,
+        Err(RewriteReject::AlreadyConvertible)
+    ));
 
     // 2. Vacuous theorem with unused `v : Void` binder — MUST be rejected for soundness!
     let c2 = fails(&format!(
@@ -1803,7 +2053,10 @@ fn rewrite_rejects_redundant_unused_void_nonlinear_and_bad_heads() {
     ));
     assert!(matches!(
         c2.rewrites[0].outcome,
-        Err(RewriteReject::Unorientable { fwd: DirectionReject::UnusedBinder(0), .. })
+        Err(RewriteReject::Unorientable {
+            fwd: DirectionReject::UnusedBinder(0),
+            ..
+        })
     ));
 
     // 3. Non-linear LHS (`band b b = b`, where `band` uses `b` twice).
@@ -1819,7 +2072,10 @@ fn rewrite_rejects_redundant_unused_void_nonlinear_and_bad_heads() {
     ));
     assert!(matches!(
         c3.rewrites[0].outcome,
-        Err(RewriteReject::Unorientable { fwd: DirectionReject::NonLinearVar(0), .. })
+        Err(RewriteReject::Unorientable {
+            fwd: DirectionReject::NonLinearVar(0),
+            ..
+        })
     ));
 
     // 4. Constructor head (`quot_mk (inl ()) = quot_mk (inr ())`).
@@ -1914,7 +2170,10 @@ fn rewrite_rejects_non_joinable_iota_cp() {
     assert!(c.rewrite_rules().is_empty());
     assert!(matches!(
         c.rewrites[0].outcome,
-        Err(RewriteReject::NonJoinableIotaCp { scrutinee_var: 0, ctor: "sup" })
+        Err(RewriteReject::NonJoinableIotaCp {
+            scrutinee_var: 0,
+            ctor: "sup"
+        })
     ));
 }
 
@@ -2014,7 +2273,10 @@ fn rewrite_local_hypothesis_rejected_and_holes_work() {
         rewrite nonexistent_local;
         "#
     ));
-    assert!(matches!(c_unknown.rewrites[0].outcome, Err(RewriteReject::UnknownGlobal)));
+    assert!(matches!(
+        c_unknown.rewrites[0].outcome,
+        Err(RewriteReject::UnknownGlobal)
+    ));
 
     // 2. Holes `_` unify cleanly under active rewrite rules.
     ok(&format!(
@@ -2181,7 +2443,10 @@ fn scratchpad_queries_and_hole_context_preserve_state() {
             "((\\b. bnot (bnot b)) : Bool -> Bool)".to_string(),
         ))
         .expect("Norm");
-    assert!(n_res.value.as_deref().is_some_and(|v| v.contains("\\b") && !v.contains("bnot")));
+    assert!(n_res
+        .value
+        .as_deref()
+        .is_some_and(|v| v.contains("\\b") && !v.contains("bnot")));
 
     // 3. Whnf
     let w_res = checker
@@ -2408,7 +2673,10 @@ fn error_diagnostics_are_folded_and_context_named() {
 
     // 1. Mismatch against `path WNat n m` under binders prints folded alias & local names.
     let mismatch_src = "def err_path : (n:WNat) -> (m:WNat) -> path WNat (wsucc n) (wsucc m) -> path WNat n m = \\n m p. ();";
-    let rep1 = checker.check_item(crate::parser::parse_item(mismatch_src).unwrap(), mismatch_src);
+    let rep1 = checker.check_item(
+        crate::parser::parse_item(mismatch_src).unwrap(),
+        mismatch_src,
+    );
     match &rep1.status {
         super::ItemStatus::Failed { error, .. } => {
             assert!(
@@ -2416,7 +2684,10 @@ fn error_diagnostics_are_folded_and_context_named() {
                 "unexpected error: {error}"
             );
             assert!(!error.contains("?b"), "raw de Bruijn leaked: {error}");
-            assert!(!error.contains("either_rect"), "unfolded alias leaked: {error}");
+            assert!(
+                !error.contains("either_rect"),
+                "unfolded alias leaked: {error}"
+            );
         }
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -2444,7 +2715,10 @@ fn error_diagnostics_are_folded_and_context_named() {
                 error.contains("does not fit non-function type WNat"),
                 "unexpected error: {error}"
             );
-            assert!(!error.contains("either_rect"), "unfolded alias leaked: {error}");
+            assert!(
+                !error.contains("either_rect"),
+                "unfolded alias leaked: {error}"
+            );
         }
         other => panic!("expected Failed, got {other:?}"),
     }

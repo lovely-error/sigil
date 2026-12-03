@@ -8,15 +8,13 @@ pub fn run() {
         None | Some("--help") | Some("-h") | Some("help") => {
             print_help();
         }
-        Some("check") => {
-            match args.get(2) {
-                Some(path) => check_file(path),
-                None => {
-                    eprintln!("usage: sigil-neo check <file.sig>");
-                    std::process::exit(2);
-                }
+        Some("check") => match args.get(2) {
+            Some(path) => check_file(path),
+            None => {
+                eprintln!("usage: sigil-neo check <file.sig>");
+                std::process::exit(2);
             }
-        }
+        },
         // A bare `-` reads from stdin (same as `check -`); anything else
         // starting with `-` is not a file.
         Some(path) if !path.starts_with('-') || path == "-" => check_file(path),

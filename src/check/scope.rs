@@ -1,11 +1,11 @@
 //! Scope resolution: surface SExpr -> de Bruijn Core.
 
-use std::collections::HashMap;
+use super::{CheckError, Checker};
 use crate::core::Core;
 use crate::levels::{Level, LevelSupply, Sort};
 use crate::lexer::Span;
 use crate::parser::SExpr;
-use super::{CheckError, Checker};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Scoping
@@ -38,8 +38,7 @@ impl<'a> Scope<'a> {
             // Fresh universe instance per reference (typical ambiguity:
             // each use varies independently; the checker records the
             // scheme's retained constraints, substituted).
-            let inst: Vec<Level> =
-                (0..*arity).map(|_| self.levels.fresh_level()).collect();
+            let inst: Vec<Level> = (0..*arity).map(|_| self.levels.fresh_level()).collect();
             return Some(Core::Global(*ix, inst));
         }
         None
@@ -76,7 +75,11 @@ pub(super) fn fresh_wild(counter: &mut u32) -> String {
 }
 
 pub(super) fn display_name(internal: &str) -> String {
-    if internal.starts_with("$wild") { "_".to_string() } else { internal.to_string() }
+    if internal.starts_with("$wild") {
+        "_".to_string()
+    } else {
+        internal.to_string()
+    }
 }
 
 pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckError> {
@@ -102,7 +105,10 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
                             *span,
                         ))
                     } else {
-                        Err(CheckError::spanned(format!("unbound variable '{name}'"), *span))
+                        Err(CheckError::spanned(
+                            format!("unbound variable '{name}'"),
+                            *span,
+                        ))
                     }
                 }
             }
@@ -115,14 +121,28 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
             // `_` are unaffected (those use `wild_counter`).
             let id = *s.holes;
             *s.holes += 1;
-            Ok(Core::Hole { id, span: *span, spine: None })
+            Ok(Core::Hole {
+                id,
+                span: *span,
+                spine: None,
+            })
         }
         SExpr::Sort { sort, .. } => Ok(Core::Sort(*sort)),
         SExpr::TypeWild { .. } => Ok(Core::Sort(Sort::Type(s.levels.fresh_level()))),
         SExpr::Prim { prim, .. } => Ok(Core::Prim(*prim)),
-        SExpr::Pi { param, param_span: _, dom, cod, .. } => {
+        SExpr::Pi {
+            param,
+            param_span: _,
+            dom,
+            cod,
+            ..
+        } => {
             let dom_c = scope_expr(s, dom)?;
-            let internal = if param == "_" { fresh_wild(s.wild_counter) } else { param.clone() };
+            let internal = if param == "_" {
+                fresh_wild(s.wild_counter)
+            } else {
+                param.clone()
+            };
             s.locals.push(internal.clone());
             let cod_c = scope_expr(s, cod);
             s.locals.pop();
@@ -145,9 +165,19 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
                 cod: Box::new(cod_c?),
             })
         }
-        SExpr::Sigma { param, param_span: _, dom, cod, .. } => {
+        SExpr::Sigma {
+            param,
+            param_span: _,
+            dom,
+            cod,
+            ..
+        } => {
             let dom_c = scope_expr(s, dom)?;
-            let internal = if param == "_" { fresh_wild(s.wild_counter) } else { param.clone() };
+            let internal = if param == "_" {
+                fresh_wild(s.wild_counter)
+            } else {
+                param.clone()
+            };
             s.locals.push(internal.clone());
             let cod_c = scope_expr(s, cod);
             s.locals.pop();
@@ -180,12 +210,10 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
         }
         SExpr::Fst { arg, .. } => Ok(Core::Fst(Box::new(scope_expr(s, arg)?))),
         SExpr::Snd { arg, .. } => Ok(Core::Snd(Box::new(scope_expr(s, arg)?))),
-        SExpr::Or { dom, cod, .. } => {
-            Ok(Core::Either(
-                Box::new(scope_expr(s, dom)?),
-                Box::new(scope_expr(s, cod)?),
-            ))
-        }
+        SExpr::Or { dom, cod, .. } => Ok(Core::Either(
+            Box::new(scope_expr(s, dom)?),
+            Box::new(scope_expr(s, cod)?),
+        )),
         SExpr::Inl { arg, .. } => Ok(Core::Inl(Box::new(scope_expr(s, arg)?))),
         SExpr::Inr { arg, .. } => Ok(Core::Inr(Box::new(scope_expr(s, arg)?))),
         SExpr::Quotient { dom, rel, .. } => Ok(Core::Quotient(
@@ -193,7 +221,11 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
             Box::new(scope_expr(s, rel)?),
         )),
         SExpr::QuotMk { arg, .. } => Ok(Core::QuotMk(Box::new(scope_expr(s, arg)?))),
-        SExpr::Lam { params, body, span: _ } => {
+        SExpr::Lam {
+            params,
+            body,
+            span: _,
+        } => {
             let mut cur_body = scope_lam_params(s, params, body)?;
             // `params` were pushed inside; `scope_lam_params` pops them.
             let _ = &mut cur_body;
@@ -204,14 +236,25 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
             let a = scope_expr(s, arg)?;
             Ok(Core::app(f, a))
         }
-        SExpr::Let { name, name_span: _, ann, val, body, .. } => {
+        SExpr::Let {
+            name,
+            name_span: _,
+            ann,
+            val,
+            body,
+            ..
+        } => {
             let ann_c = match ann {
                 Some(a) => Some(Box::new(scope_expr(s, a)?)),
                 None => None,
             };
             // `val` (and `ann`) cannot see the new binder (non-recursive).
             let val_c = scope_expr(s, val)?;
-            let internal = if name == "_" { fresh_wild(s.wild_counter) } else { name.clone() };
+            let internal = if name == "_" {
+                fresh_wild(s.wild_counter)
+            } else {
+                name.clone()
+            };
             s.locals.push(internal.clone());
             let body_c = scope_expr(s, body);
             s.locals.pop();
@@ -231,10 +274,18 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
 }
 
 /// Helper: scope a lambda's parameter list (each `_` fresh), then body.
-fn scope_lam_params(s: &mut Scope<'_>, params: &[(String, Span)], body: &SExpr) -> Result<Core, CheckError> {
+fn scope_lam_params(
+    s: &mut Scope<'_>,
+    params: &[(String, Span)],
+    body: &SExpr,
+) -> Result<Core, CheckError> {
     let mut internals: Vec<String> = Vec::new();
     for (p, _) in params {
-        let internal = if p == "_" { fresh_wild(s.wild_counter) } else { p.clone() };
+        let internal = if p == "_" {
+            fresh_wild(s.wild_counter)
+        } else {
+            p.clone()
+        };
         // Duplicate binder in one telescope shadows (allowed); no error.
         s.locals.push(internal.clone());
         internals.push(internal);
@@ -245,7 +296,10 @@ fn scope_lam_params(s: &mut Scope<'_>, params: &[(String, Span)], body: &SExpr) 
     }
     let mut cur = body_c?;
     for internal in internals.into_iter().rev() {
-        cur = Core::Lam { name: display_name(&internal), body: Box::new(cur) };
+        cur = Core::Lam {
+            name: display_name(&internal),
+            body: Box::new(cur),
+        };
     }
     Ok(cur)
 }

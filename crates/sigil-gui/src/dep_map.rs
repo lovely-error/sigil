@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2,
+};
 use sigil_neo::check::{ItemCheckReport, ItemStatus};
 
 use crate::document::{ItemKind, ProjectDoc};
@@ -835,16 +837,10 @@ impl DepMapState {
         let anchor_item = hovered_item.or(self.selected_item);
         let (hi_up, hi_down) = match anchor_item {
             Some(a) => (
-                self.graph.transitive_upstream(
-                    a,
-                    self.show_type_edges,
-                    self.show_unfolded_edges,
-                ),
-                self.graph.transitive_downstream(
-                    a,
-                    self.show_type_edges,
-                    self.show_unfolded_edges,
-                ),
+                self.graph
+                    .transitive_upstream(a, self.show_type_edges, self.show_unfolded_edges),
+                self.graph
+                    .transitive_downstream(a, self.show_type_edges, self.show_unfolded_edges),
             ),
             None => (HashSet::new(), HashSet::new()),
         };
@@ -1322,7 +1318,14 @@ mod tests {
             .collect();
 
         let graph = DepGraph::build(&doc, &snaps);
-        let full = DagLayout::compute(&graph, DepMapScope::Full, FocusDepth::Transitive, 0, true, true);
+        let full = DagLayout::compute(
+            &graph,
+            DepMapScope::Full,
+            FocusDepth::Transitive,
+            0,
+            true,
+            true,
+        );
         assert_eq!(full.nodes.len(), graph.nodes.len());
 
         for edge in &full.edges {
@@ -1343,7 +1346,10 @@ mod tests {
         for n in &full.nodes {
             assert!(n.rect.min.x.is_finite() && n.rect.min.y.is_finite());
             assert!(n.rect.max.x.is_finite() && n.rect.max.y.is_finite());
-            by_col.entry(n.rect.min.x.to_bits()).or_default().push(n.rect);
+            by_col
+                .entry(n.rect.min.x.to_bits())
+                .or_default()
+                .push(n.rect);
         }
         for rects in by_col.values() {
             for i in 0..rects.len() {

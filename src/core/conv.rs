@@ -1,12 +1,14 @@
 //! Type-directed NbE conversion, value type synthesis, and PMCT eta.
 
-use crate::levels::{Constraint, Level, Rel, Sort};
-use crate::meta::{contains_meta, free_levels_value};
 use super::eval::{eval, EvalCtx};
-use super::ir::{Core, EvalError, GlobalVals, MetaLookup, Prim, Value, DEPTH_LIMIT, EVAL_DEPTH_LIMIT};
 #[cfg(test)]
 use super::ir::no_metas;
+use super::ir::{
+    Core, EvalError, GlobalVals, MetaLookup, Prim, Value, DEPTH_LIMIT, EVAL_DEPTH_LIMIT,
+};
 use super::prim::prim_conv_type;
+use crate::levels::{Constraint, Level, Rel, Sort};
+use crate::meta::{contains_meta, free_levels_value};
 
 /// Shared context for type-directed NbE conversion (`globals`, metavariable
 /// lookup, fuel budget, collected universe constraints, and PMCT eta toggle).
@@ -26,7 +28,13 @@ impl<'a> ConvCtx<'a> {
         ucs: &'a mut Vec<Constraint>,
         allow_pmct: bool,
     ) -> Self {
-        Self { globals, metas, fuel, ucs, allow_pmct }
+        Self {
+            globals,
+            metas,
+            fuel,
+            ucs,
+            allow_pmct,
+        }
     }
 
     #[cfg(test)]
@@ -57,21 +65,40 @@ impl<'a> ConvCtx<'a> {
         if contains_meta(&ty) {
             return Ok(false);
         }
-        let Value::Pi { dom: pdom, cod: outer_cod, .. } = ty else {
+        let Value::Pi {
+            dom: pdom,
+            cod: outer_cod,
+            ..
+        } = ty
+        else {
             return Ok(false);
         };
         let pdom = self.eval_ctx().whnf(&pdom)?;
-        let Value::Pi { dom: t_dom, cod: pdom_cod, .. } = pdom else {
+        let Value::Pi {
+            dom: t_dom,
+            cod: pdom_cod,
+            ..
+        } = pdom
+        else {
             return Ok(false);
         };
-        let sort = self.eval_ctx().apply_closure(&pdom_cod, Value::Var(level), EVAL_DEPTH_LIMIT)?;
+        let sort = self
+            .eval_ctx()
+            .apply_closure(&pdom_cod, Value::Var(level), EVAL_DEPTH_LIMIT)?;
         let sort = self.eval_ctx().whnf(&sort)?;
         if !matches!(sort, Value::Sort(Sort::Star)) {
             return Ok(false);
         }
-        let body = self.eval_ctx().apply_closure(&outer_cod, Value::Var(level), EVAL_DEPTH_LIMIT)?;
+        let body =
+            self.eval_ctx()
+                .apply_closure(&outer_cod, Value::Var(level), EVAL_DEPTH_LIMIT)?;
         let body = self.eval_ctx().whnf(&body)?;
-        let Value::Pi { dom, cod: inner_cod, .. } = body else {
+        let Value::Pi {
+            dom,
+            cod: inner_cod,
+            ..
+        } = body
+        else {
             return Ok(false);
         };
         let dom = self.eval_ctx().whnf(&dom)?;
@@ -81,9 +108,9 @@ impl<'a> ConvCtx<'a> {
         if !matches!(head.as_ref(), Value::Var(i) if *i == level) {
             return Ok(false);
         }
-        let result = self
-            .eval_ctx()
-            .apply_closure(&inner_cod, Value::Var(level + 1), EVAL_DEPTH_LIMIT)?;
+        let result =
+            self.eval_ctx()
+                .apply_closure(&inner_cod, Value::Var(level + 1), EVAL_DEPTH_LIMIT)?;
         let result = self.eval_ctx().whnf(&result)?;
         let Value::App(head2, arg2) = result else {
             return Ok(false);
@@ -148,7 +175,8 @@ impl<'a> ConvCtx<'a> {
             head = f.as_ref();
         }
         args.reverse();
-        let Some(mut pref_ty) = value_type(head, var_types, &mut self.eval_ctx(), depth + 1)? else {
+        let Some(mut pref_ty) = value_type(head, var_types, &mut self.eval_ctx(), depth + 1)?
+        else {
             return Ok(None);
         };
         for i in 0..=args.len() {
@@ -160,7 +188,11 @@ impl<'a> ConvCtx<'a> {
                     _ => {
                         let mut cur = rest[1].clone();
                         for extra in &rest[2..] {
-                            cur = self.eval_ctx().do_apply(cur, (*extra).clone(), EVAL_DEPTH_LIMIT)?;
+                            cur = self.eval_ctx().do_apply(
+                                cur,
+                                (*extra).clone(),
+                                EVAL_DEPTH_LIMIT,
+                            )?;
                         }
                         Ok(Some(cur))
                     }
@@ -170,9 +202,11 @@ impl<'a> ConvCtx<'a> {
                 let ft = self.eval_ctx().whnf(&pref_ty)?;
                 match ft {
                     Value::Pi { cod, .. } => {
-                        pref_ty = self
-                            .eval_ctx()
-                            .apply_closure(&cod, args[i].clone(), EVAL_DEPTH_LIMIT)?;
+                        pref_ty = self.eval_ctx().apply_closure(
+                            &cod,
+                            args[i].clone(),
+                            EVAL_DEPTH_LIMIT,
+                        )?;
                     }
                     _ => break,
                 }
@@ -234,12 +268,21 @@ impl<'a> ConvCtx<'a> {
         let ok = match (&wa, &wb) {
             (Value::Sort(x), Value::Sort(y)) => conv_sort_eq(*x, *y, self.ucs),
             (Value::Prim(p1), Value::Prim(p2)) if p1 == p2 && p1.is_type_head() => true,
-            (Value::Pi { dom: d1, cod: c1, .. }, Value::Pi { dom: d2, cod: c2, .. }) => {
+            (
+                Value::Pi {
+                    dom: d1, cod: c1, ..
+                },
+                Value::Pi {
+                    dom: d2, cod: c2, ..
+                },
+            ) => {
                 if !self.conv_type(level, d1, d2, var_types, depth + 1)? {
                     false
                 } else {
                     let fresh = Value::Var(level);
-                    let v1 = self.eval_ctx().apply_closure(c1, fresh.clone(), EVAL_DEPTH_LIMIT)?;
+                    let v1 = self
+                        .eval_ctx()
+                        .apply_closure(c1, fresh.clone(), EVAL_DEPTH_LIMIT)?;
                     let v2 = self.eval_ctx().apply_closure(c2, fresh, EVAL_DEPTH_LIMIT)?;
                     var_types.push(Some((**d1).clone()));
                     let r = self.conv_type(level + 1, &v1, &v2, var_types, depth + 1);
@@ -247,12 +290,21 @@ impl<'a> ConvCtx<'a> {
                     r?
                 }
             }
-            (Value::Sigma { dom: d1, cod: c1, .. }, Value::Sigma { dom: d2, cod: c2, .. }) => {
+            (
+                Value::Sigma {
+                    dom: d1, cod: c1, ..
+                },
+                Value::Sigma {
+                    dom: d2, cod: c2, ..
+                },
+            ) => {
                 if !self.conv_type(level, d1, d2, var_types, depth + 1)? {
                     false
                 } else {
                     let fresh = Value::Var(level);
-                    let v1 = self.eval_ctx().apply_closure(c1, fresh.clone(), EVAL_DEPTH_LIMIT)?;
+                    let v1 = self
+                        .eval_ctx()
+                        .apply_closure(c1, fresh.clone(), EVAL_DEPTH_LIMIT)?;
                     let v2 = self.eval_ctx().apply_closure(c2, fresh, EVAL_DEPTH_LIMIT)?;
                     var_types.push(Some((**d1).clone()));
                     let r = self.conv_type(level + 1, &v1, &v2, var_types, depth + 1);
@@ -269,15 +321,23 @@ impl<'a> ConvCtx<'a> {
                     false
                 } else if is_neutral_value(r1)
                     && is_neutral_value(r2)
-                    && self.conv_neutral(level, r1, r2, var_types, depth + 1)?.is_some()
+                    && self
+                        .conv_neutral(level, r1, r2, var_types, depth + 1)?
+                        .is_some()
                 {
                     true
                 } else if is_callable_value(r1) && is_callable_value(r2) {
                     let x1 = Value::Var(level);
                     let x2 = Value::Var(level + 1);
-                    let r1a = self.eval_ctx().do_apply((**r1).clone(), x1.clone(), EVAL_DEPTH_LIMIT)?;
-                    let r1ab = self.eval_ctx().do_apply(r1a, x2.clone(), EVAL_DEPTH_LIMIT)?;
-                    let r2a = self.eval_ctx().do_apply((**r2).clone(), x1, EVAL_DEPTH_LIMIT)?;
+                    let r1a =
+                        self.eval_ctx()
+                            .do_apply((**r1).clone(), x1.clone(), EVAL_DEPTH_LIMIT)?;
+                    let r1ab = self
+                        .eval_ctx()
+                        .do_apply(r1a, x2.clone(), EVAL_DEPTH_LIMIT)?;
+                    let r2a = self
+                        .eval_ctx()
+                        .do_apply((**r2).clone(), x1, EVAL_DEPTH_LIMIT)?;
                     let r2ab = self.eval_ctx().do_apply(r2a, x2, EVAL_DEPTH_LIMIT)?;
                     var_types.push(Some((**a1).clone()));
                     var_types.push(Some((**a1).clone()));
@@ -289,9 +349,9 @@ impl<'a> ConvCtx<'a> {
                     false
                 }
             }
-            (x, y) if is_neutral_value(x) && is_neutral_value(y) => {
-                self.conv_neutral(level, x, y, var_types, depth + 1)?.is_some()
-            }
+            (x, y) if is_neutral_value(x) && is_neutral_value(y) => self
+                .conv_neutral(level, x, y, var_types, depth + 1)?
+                .is_some(),
             _ => false,
         };
         if !ok {
@@ -343,13 +403,19 @@ impl<'a> ConvCtx<'a> {
                     && self.is_pmct_eta_type(&wty, level, var_types, depth + 1)?)
                     || (!matches!(wa, Value::Lam { .. })
                         && !matches!(wb, Value::Lam { .. })
-                        && self.conv_neutral(level, &wa, &wb, var_types, depth + 1)?.is_some())
+                        && self
+                            .conv_neutral(level, &wa, &wb, var_types, depth + 1)?
+                            .is_some())
                 {
                     true
                 } else {
                     let fresh = Value::Var(level);
-                    let cod_v = self.eval_ctx().apply_closure(cod, fresh.clone(), EVAL_DEPTH_LIMIT)?;
-                    let va = self.eval_ctx().do_apply(wa, fresh.clone(), EVAL_DEPTH_LIMIT)?;
+                    let cod_v =
+                        self.eval_ctx()
+                            .apply_closure(cod, fresh.clone(), EVAL_DEPTH_LIMIT)?;
+                    let va = self
+                        .eval_ctx()
+                        .do_apply(wa, fresh.clone(), EVAL_DEPTH_LIMIT)?;
                     let vb = self.eval_ctx().do_apply(wb, fresh, EVAL_DEPTH_LIMIT)?;
                     var_types.push(Some((**dom).clone()));
                     let r = self.conv_at(level + 1, &va, &vb, &cod_v, var_types, depth + 1);
@@ -364,7 +430,9 @@ impl<'a> ConvCtx<'a> {
                     false
                 } else if is_neutral_value(&wa)
                     && is_neutral_value(&wb)
-                    && self.conv_neutral(level, &wa, &wb, var_types, depth + 1)?.is_some()
+                    && self
+                        .conv_neutral(level, &wa, &wb, var_types, depth + 1)?
+                        .is_some()
                 {
                     true
                 } else {
@@ -399,23 +467,24 @@ impl<'a> ConvCtx<'a> {
                 (Value::Inr(b1), Value::Inr(b2)) => {
                     self.conv_at(level, b1, b2, r, var_types, depth + 1)?
                 }
-                (x, y) if is_neutral_value(x) && is_neutral_value(y) => {
-                    self.conv_neutral(level, x, y, var_types, depth + 1)?.is_some()
-                }
+                (x, y) if is_neutral_value(x) && is_neutral_value(y) => self
+                    .conv_neutral(level, x, y, var_types, depth + 1)?
+                    .is_some(),
                 _ => false,
             },
             Value::Quotient(dom, _) => match (&wa, &wb) {
                 (Value::QuotMk(a1), Value::QuotMk(a2)) => {
                     self.conv_at(level, a1, a2, dom, var_types, depth + 1)?
                 }
-                (x, y) if is_neutral_value(x) && is_neutral_value(y) => {
-                    self.conv_neutral(level, x, y, var_types, depth + 1)?.is_some()
-                }
+                (x, y) if is_neutral_value(x) && is_neutral_value(y) => self
+                    .conv_neutral(level, x, y, var_types, depth + 1)?
+                    .is_some(),
                 _ => false,
             },
             _ => {
                 if is_neutral_value(&wa) && is_neutral_value(&wb) {
-                    self.conv_neutral(level, &wa, &wb, var_types, depth + 1)?.is_some()
+                    self.conv_neutral(level, &wa, &wb, var_types, depth + 1)?
+                        .is_some()
                 } else {
                     false
                 }
@@ -481,10 +550,11 @@ impl<'a> ConvCtx<'a> {
                     Some(fty) => match self.eval_ctx().whnf(&fty)? {
                         Value::Pi { dom, cod, .. } => {
                             if self.conv_at(level, a1, a2, &dom, var_types, depth + 1)? {
-                                Some(
-                                    self.eval_ctx()
-                                        .apply_closure(&cod, (**a1).clone(), EVAL_DEPTH_LIMIT)?,
-                                )
+                                Some(self.eval_ctx().apply_closure(
+                                    &cod,
+                                    (**a1).clone(),
+                                    EVAL_DEPTH_LIMIT,
+                                )?)
                             } else {
                                 None
                             }
@@ -508,7 +578,10 @@ impl<'a> ConvCtx<'a> {
                     Some(pty) => match self.eval_ctx().whnf(&pty)? {
                         Value::Sigma { cod, .. } => {
                             let fst1 = Value::Fst(p1.clone());
-                            Some(self.eval_ctx().apply_closure(&cod, fst1, EVAL_DEPTH_LIMIT)?)
+                            Some(
+                                self.eval_ctx()
+                                    .apply_closure(&cod, fst1, EVAL_DEPTH_LIMIT)?,
+                            )
                         }
                         _ => None,
                     },
@@ -573,9 +646,11 @@ pub fn value_type(
             };
             let ft = ctx.whnf(&ft)?;
             match ft {
-                Value::Pi { cod, .. } => {
-                    Ok(Some(ctx.apply_closure(&cod, (**a).clone(), EVAL_DEPTH_LIMIT)?))
-                }
+                Value::Pi { cod, .. } => Ok(Some(ctx.apply_closure(
+                    &cod,
+                    (**a).clone(),
+                    EVAL_DEPTH_LIMIT,
+                )?)),
                 _ => Ok(None),
             }
         }
@@ -609,7 +684,10 @@ pub fn value_type(
 fn identity_value(arity: usize) -> Value {
     let mut term = Core::Bound(0);
     for _ in 0..arity {
-        term = Core::Lam { name: "_".to_string(), body: Box::new(term) };
+        term = Core::Lam {
+            name: "_".to_string(),
+            body: Box::new(term),
+        };
     }
     eval(&term, &Vec::new(), &GlobalVals::new()).expect("closed identity evaluates")
 }
@@ -617,11 +695,7 @@ fn identity_value(arity: usize) -> Value {
 fn may_be_pmct(v: &Value) -> bool {
     matches!(
         v,
-        Value::Var(_)
-            | Value::Global(_, _)
-            | Value::App(_, _)
-            | Value::Fst(_)
-            | Value::Snd(_)
+        Value::Var(_) | Value::Global(_, _) | Value::App(_, _) | Value::Fst(_) | Value::Snd(_)
     )
 }
 

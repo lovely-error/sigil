@@ -1,13 +1,10 @@
 //! Universe level constraint recording, satisfiability checking, sort bounds,
 //! and polymorphic global scheme instantiation.
 
-use std::collections::HashMap;
-use crate::core::{eval_prim_type, Core, EvalError, Prim, Sort, Value};
-use crate::levels::{
-    check_satisfiable, subst_level_constraint,
-    Constraint, Level, Rel,
-};
 use super::{CheckError, Checker};
+use crate::core::{eval_prim_type, Core, EvalError, Prim, Sort, Value};
+use crate::levels::{check_satisfiable, subst_level_constraint, Constraint, Level, Rel};
+use std::collections::HashMap;
 
 impl Checker {
     // -- universe levels ----------------------------------------------------
@@ -26,7 +23,11 @@ impl Checker {
     /// usable in `expected`). `*` lifts anywhere for free; concrete levels
     /// compare directly; anything else records a single-direction `<=`
     /// constraint. A `Type` side never fits in `*` (no downward lifting).
-    pub(super) fn require_sort_le(&mut self, actual: &Sort, expected: &Sort) -> Result<(), CheckError> {
+    pub(super) fn require_sort_le(
+        &mut self,
+        actual: &Sort,
+        expected: &Sort,
+    ) -> Result<(), CheckError> {
         match (actual, expected) {
             (Sort::Star, _) => Ok(()),
             (Sort::Type(a), Sort::Type(b)) if a == b => Ok(()),
@@ -99,10 +100,20 @@ impl Checker {
 
     /// Validate a global reference and record its retained universe scheme
     /// constraints substituted through `inst`.
-    pub(super) fn instantiate_global_constraints(&mut self, g: usize, inst: &[Level]) -> Result<(), CheckError> {
+    pub(super) fn instantiate_global_constraints(
+        &mut self,
+        g: usize,
+        inst: &[Level],
+    ) -> Result<(), CheckError> {
         if self.failed.get(g).copied().unwrap_or(true) {
-            let nm = self.gnames.get(g).cloned().unwrap_or_else(|| format!("g{g}"));
-            return Err(CheckError::new(format!("reference to failed/unknown definition '{nm}'")));
+            let nm = self
+                .gnames
+                .get(g)
+                .cloned()
+                .unwrap_or_else(|| format!("g{g}"));
+            return Err(CheckError::new(format!(
+                "reference to failed/unknown definition '{nm}'"
+            )));
         }
         let Some(scheme) = self.gschemes.get(g) else {
             return Err(CheckError::new(format!("unknown global g{g}")));

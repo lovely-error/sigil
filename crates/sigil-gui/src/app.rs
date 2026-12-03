@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Key, Modifiers, RichText, Stroke};
+use eframe::egui::{
+    self, Color32, FontData, FontDefinitions, FontFamily, Key, Modifiers, RichText, Stroke,
+};
 use sigil_neo::check::{ItemCheckReport, ItemStatus, ScratchpadOutput, ScratchpadQuery};
 use sigil_neo::lexer::{line_col, Span};
 
@@ -93,7 +95,10 @@ impl ItemRuntimeState {
     }
 
     fn is_stale(&self) -> bool {
-        matches!(self, ItemRuntimeState::Stale { .. } | ItemRuntimeState::Unchecked)
+        matches!(
+            self,
+            ItemRuntimeState::Stale { .. } | ItemRuntimeState::Unchecked
+        )
     }
 
     fn badge_kind(&self) -> StatusBadgeKind {
@@ -788,8 +793,7 @@ impl SigilApp {
                             }
 
                             if let Some(ref sec) = current_section {
-                                if self.collapsed_sections.contains(sec)
-                                    && idx != self.active_index
+                                if self.collapsed_sections.contains(sec) && idx != self.active_index
                                 {
                                     continue;
                                 }
@@ -995,9 +999,7 @@ impl SigilApp {
                         ui.colored_label(Color32::GRAY, "Stale (rechecking...)");
                     }
                     ItemRuntimeState::Checked {
-                        report,
-                        elapsed_ms,
-                        ..
+                        report, elapsed_ms, ..
                     } => {
                         match &report.status {
                             ItemStatus::Ok { solved_holes, .. } => {
@@ -1142,18 +1144,18 @@ impl SigilApp {
                             .max_height(56.0)
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(err).monospace().size(12.5),
-                                    )
-                                    .wrap(),
+                                    egui::Label::new(RichText::new(err).monospace().size(12.5))
+                                        .wrap(),
                                 );
                             });
                     });
             } else {
                 ui.label(
-                    RichText::new("Ctrl+S Save  |  Ctrl+O Open  |  Ctrl+Enter Check Now  |  Ctrl+M Dep Map")
-                        .small()
-                        .weak(),
+                    RichText::new(
+                        "Ctrl+S Save  |  Ctrl+O Open  |  Ctrl+Enter Check Now  |  Ctrl+M Dep Map",
+                    )
+                    .small()
+                    .weak(),
                 );
             }
         });
@@ -1176,7 +1178,9 @@ impl SigilApp {
             .default_width(350.0)
             .min_width(270.0)
             .show(ctx, |ui| {
-                let idx = self.active_index.min(self.doc.items.len().saturating_sub(1));
+                let idx = self
+                    .active_index
+                    .min(self.doc.items.len().saturating_sub(1));
                 let item_state = self
                     .states
                     .get(idx)
@@ -1203,10 +1207,7 @@ impl SigilApp {
                         self.user_pinned_tab_for_item = Some(idx);
                     }
                     if ui
-                        .selectable_label(
-                            self.inspector_tab == InspectorTab::Scope,
-                            "Type & Scope",
-                        )
+                        .selectable_label(self.inspector_tab == InspectorTab::Scope, "Type & Scope")
                         .clicked()
                     {
                         self.inspector_tab = InspectorTab::Scope;
@@ -1230,7 +1231,10 @@ impl SigilApp {
                         self.user_pinned_tab_for_item = Some(idx);
                     }
                 });
-                if matches!(self.inspector_tab, InspectorTab::Holes | InspectorTab::Scope) {
+                if matches!(
+                    self.inspector_tab,
+                    InspectorTab::Holes | InspectorTab::Scope
+                ) {
                     ui.horizontal(|ui| {
                         if ui
                             .checkbox(&mut self.show_normalized_types, "Show normalized")
@@ -1444,9 +1448,7 @@ impl SigilApp {
                                 );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(": {ty_str}"))
-                                            .monospace()
-                                            .weak(),
+                                        RichText::new(format!(": {ty_str}")).monospace().weak(),
                                     )
                                     .wrap(),
                                 );
@@ -1464,12 +1466,7 @@ impl SigilApp {
         }
     }
 
-    fn render_scope_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        idx: usize,
-        state: &ItemRuntimeState,
-    ) {
+    fn render_scope_tab(&mut self, ui: &mut egui::Ui, idx: usize, state: &ItemRuntimeState) {
         let Some(rep) = state.report() else {
             ui.label("Type & scope information will appear once checked.");
             return;
@@ -1550,8 +1547,11 @@ impl SigilApp {
         ui.add_space(6.0);
         ui.separator();
         ui.label(
-            RichText::new(format!("Prior Definitions in Scope ({})", scope_preview.len()))
-                .strong(),
+            RichText::new(format!(
+                "Prior Definitions in Scope ({})",
+                scope_preview.len()
+            ))
+            .strong(),
         );
         ui.add(
             egui::TextEdit::singleline(&mut self.scope_search)
@@ -1619,17 +1619,21 @@ impl SigilApp {
         let up_rows: Vec<(usize, String, bool, NodeStatus, DepEdgeKind)> = dir_up
             .iter()
             .filter_map(|e| {
-                self.dep_map.graph.nodes.get(e.from).map(|n| {
-                    (e.from, n.name.clone(), n.is_rewrite, n.status, e.kind())
-                })
+                self.dep_map
+                    .graph
+                    .nodes
+                    .get(e.from)
+                    .map(|n| (e.from, n.name.clone(), n.is_rewrite, n.status, e.kind()))
             })
             .collect();
         let down_rows: Vec<(usize, String, bool, NodeStatus, DepEdgeKind)> = dir_down
             .iter()
             .filter_map(|e| {
-                self.dep_map.graph.nodes.get(e.to).map(|n| {
-                    (e.to, n.name.clone(), n.is_rewrite, n.status, e.kind())
-                })
+                self.dep_map
+                    .graph
+                    .nodes
+                    .get(e.to)
+                    .map(|n| (e.to, n.name.clone(), n.is_rewrite, n.status, e.kind()))
             })
             .collect();
 
@@ -1659,9 +1663,7 @@ impl SigilApp {
             .id_salt("deps_tab_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("Depends on ({} direct)", up_rows.len())).strong(),
-                );
+                ui.label(RichText::new(format!("Depends on ({} direct)", up_rows.len())).strong());
                 if up_rows.is_empty() {
                     ui.label(RichText::new("None (leaf definition)").small().weak());
                 } else {
@@ -1692,7 +1694,11 @@ impl SigilApp {
                     .strong(),
                 );
                 if down_rows.is_empty() {
-                    ui.label(RichText::new("None (no downstream dependents)").small().weak());
+                    ui.label(
+                        RichText::new("None (no downstream dependents)")
+                            .small()
+                            .weak(),
+                    );
                 } else {
                     for &(v, ref name, is_rw, status, kind) in &down_rows {
                         ui.horizontal(|ui| {
@@ -1739,7 +1745,11 @@ impl SigilApp {
                     .get(idx)
                     .map(|i| i.cached_name.as_str())
                     .unwrap_or("?");
-                ui.label(RichText::new(format!("Scope: after #{name}")).small().weak());
+                ui.label(
+                    RichText::new(format!("Scope: after #{name}"))
+                        .small()
+                        .weak(),
+                );
             }
         });
 
@@ -1984,7 +1994,9 @@ fn install_unicode_fallback_fonts(ctx: &egui::Context) -> bool {
     for (idx, path) in candidates.iter().enumerate() {
         if let Ok(bytes) = std::fs::read(path) {
             let key = format!("sys_unicode_fallback_{idx}");
-            fonts.font_data.insert(key.clone(), FontData::from_owned(bytes));
+            fonts
+                .font_data
+                .insert(key.clone(), FontData::from_owned(bytes));
             if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
                 fam.push(key.clone());
             }

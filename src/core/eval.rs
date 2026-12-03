@@ -1,15 +1,15 @@
 //! NbE evaluation, beta/iota/delta reduction, and weak-head normal form.
 
-use std::collections::HashMap;
-use crate::levels::Level;
-use crate::meta::{free_levels_value, has_unsolved_meta};
 use super::ir::{
-    Closure, Core, Env, EvalError, GlobalVals, MetaLookup, Prim, Value, no_metas,
-    EVAL_DEPTH_LIMIT, FUEL_LIMIT,
+    no_metas, Closure, Core, Env, EvalError, GlobalVals, MetaLookup, Prim, Value, EVAL_DEPTH_LIMIT,
+    FUEL_LIMIT,
 };
 use super::quote::quote_in;
 use super::rewrite::{try_match_rule, RewriteHead};
 use super::subst::subst_level_value;
+use crate::levels::Level;
+use crate::meta::{free_levels_value, has_unsolved_meta};
+use std::collections::HashMap;
 
 /// Shared evaluation environment (globals, metavariable resolver, fuel budget).
 pub struct EvalCtx<'a> {
@@ -20,7 +20,11 @@ pub struct EvalCtx<'a> {
 
 impl<'a> EvalCtx<'a> {
     pub fn new(globals: &'a GlobalVals, metas: MetaLookup<'a>, fuel: &'a mut u32) -> Self {
-        Self { globals, metas, fuel }
+        Self {
+            globals,
+            metas,
+            fuel,
+        }
     }
 
     pub(super) fn spend(&mut self) -> Result<(), EvalError> {
@@ -42,8 +46,9 @@ impl<'a> EvalCtx<'a> {
         self.spend()?;
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         let mut env = closure.env.clone();
@@ -61,8 +66,9 @@ impl<'a> EvalCtx<'a> {
         // so the cap cannot leak: exceeding it is always a clean error.
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         // Structural recursion over the finite term; every potentially looping
@@ -147,7 +153,11 @@ impl<'a> EvalCtx<'a> {
                 if let Some(resolved) = (self.metas)(*id, &sp_v) {
                     Ok(resolved)
                 } else {
-                    Ok(Value::Meta { id: *id, span: *span, spine: sp_v })
+                    Ok(Value::Meta {
+                        id: *id,
+                        span: *span,
+                        spine: sp_v,
+                    })
                 }
             }
         }
@@ -165,12 +175,15 @@ impl<'a> EvalCtx<'a> {
     ) -> Result<Option<Value>, EvalError> {
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         match fun {
-            Value::Lam { body, .. } => Ok(Some(self.apply_closure(body, arg.clone(), depth - 1)?)),
+            Value::Lam { body, .. } => {
+                Ok(Some(self.apply_closure(body, arg.clone(), depth - 1)?))
+            }
             // Delta: a global unfolding to a lambda applies too (instantiated).
             Value::Global(g, inst) => match unfold_global(*g, inst, self.globals) {
                 Some(Value::Lam { body, .. }) => {
@@ -182,12 +195,7 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    pub fn do_apply(
-        &mut self,
-        fun: Value,
-        arg: Value,
-        depth: u32,
-    ) -> Result<Value, EvalError> {
+    pub fn do_apply(&mut self, fun: Value, arg: Value, depth: u32) -> Result<Value, EvalError> {
         if let Some(v) = self.try_do_apply(&fun, &arg, depth)? {
             Ok(v)
         } else {
@@ -198,16 +206,12 @@ impl<'a> EvalCtx<'a> {
     /// Lazy application for `eval_in`: performs beta-reduction and syntactic
     /// eliminator iota-reduction without eagerly unfolding `Global` definitions,
     /// preserving readable global names in evaluated values until `whnf` needs them.
-    fn do_apply_lazy(
-        &mut self,
-        fun: Value,
-        arg: Value,
-        depth: u32,
-    ) -> Result<Value, EvalError> {
+    fn do_apply_lazy(&mut self, fun: Value, arg: Value, depth: u32) -> Result<Value, EvalError> {
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         if let Value::Lam { body, .. } = &fun {
@@ -251,8 +255,9 @@ impl<'a> EvalCtx<'a> {
     ) -> Result<Option<Value>, EvalError> {
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         let mut head = self.whnf_in(fun, depth)?;
@@ -361,8 +366,9 @@ impl<'a> EvalCtx<'a> {
     ) -> Result<Option<Value>, EvalError> {
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         let mut shead = self.whnf_in(arg, depth)?;
@@ -377,8 +383,12 @@ impl<'a> EvalCtx<'a> {
         }
         let a = sargs[2].clone();
         let f = sargs[3].clone();
-        let (w_a, w_b, w_p, w_s) =
-            (args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone());
+        let (w_a, w_b, w_p, w_s) = (
+            args[0].clone(),
+            args[1].clone(),
+            args[2].clone(),
+            args[3].clone(),
+        );
         // Unsolved metas in the components stay stuck (revisited once solved in
         // `whnf_in`, since W-iota now fires inside `do_apply`/`whnf`).
         if has_unsolved_meta(&w_a, self.metas)
@@ -456,10 +466,7 @@ impl<'a> EvalCtx<'a> {
                                 cur = self.do_apply(gv, (*a).clone(), depth - 1)?;
                             }
                             None => {
-                                return Ok(Value::App(
-                                    Box::new(Value::Global(g, inst.clone())),
-                                    a,
-                                ));
+                                return Ok(Value::App(Box::new(Value::Global(g, inst.clone())), a));
                             }
                         },
                         other => {
@@ -533,8 +540,9 @@ impl<'a> EvalCtx<'a> {
         }
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         let mut base = fun;
@@ -615,8 +623,9 @@ impl<'a> EvalCtx<'a> {
         }
         if depth == 0 {
             return Err(EvalError {
-                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
-                    .to_string(),
+                msg:
+                    "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
             });
         }
         for &id in globals.rules.rules_for(head) {
@@ -657,8 +666,12 @@ pub(super) fn unfold_global(g: usize, inst: &[Level], globals: &GlobalVals) -> O
     if def.levels.len() != inst.len() {
         return None;
     }
-    let m: HashMap<u32, Level> =
-        def.levels.iter().copied().zip(inst.iter().copied()).collect();
+    let m: HashMap<u32, Level> = def
+        .levels
+        .iter()
+        .copied()
+        .zip(inst.iter().copied())
+        .collect();
     Some(subst_level_value(&def.value, &m))
 }
 

@@ -94,10 +94,10 @@
 
 #![forbid(unsafe_code)]
 
-pub mod lexer;
-pub mod parser;
-pub mod levels;
-pub mod core;
-pub mod meta;
 pub mod check;
 pub mod cli;
+pub mod core;
+pub mod levels;
+pub mod lexer;
+pub mod meta;
+pub mod parser;

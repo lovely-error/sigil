@@ -269,18 +269,14 @@ mod tests {
             Constraint::new(Level::Const(1), Rel::Lt, Level::Const(2)),
         ])
         .is_ok());
-        assert!(check_satisfiable(&[Constraint::new(
-            Level::Const(2),
-            Rel::Le,
-            Level::Const(1)
-        )])
-        .is_err());
-        assert!(check_satisfiable(&[Constraint::new(
-            Level::Const(1),
-            Rel::Lt,
-            Level::Const(1)
-        )])
-        .is_err());
+        assert!(
+            check_satisfiable(&[Constraint::new(Level::Const(2), Rel::Le, Level::Const(1))])
+                .is_err()
+        );
+        assert!(
+            check_satisfiable(&[Constraint::new(Level::Const(1), Rel::Lt, Level::Const(1))])
+                .is_err()
+        );
     }
 
     #[test]

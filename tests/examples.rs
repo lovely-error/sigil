@@ -54,8 +54,8 @@ fn all_examples_match_expected_outcome() {
             .and_then(|s| s.to_str())
             .expect("utf-8 filename");
         let expect_fail = name.starts_with("fail_");
-        let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("failed to read {name}: {e}"));
+        let src =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {name}: {e}"));
         match check_with_big_stack(&src) {
             Ok(checker) => {
                 if expect_fail && !checker.has_errors() {
@@ -72,7 +72,9 @@ fn all_examples_match_expected_outcome() {
             }
             Err(err) => {
                 if !expect_fail {
-                    failures.push(format!("{name}: expected success, got parse/check error: {err}"));
+                    failures.push(format!(
+                        "{name}: expected success, got parse/check error: {err}"
+                    ));
                 }
             }
         }

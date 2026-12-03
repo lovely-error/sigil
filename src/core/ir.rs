@@ -1,10 +1,10 @@
 //! Core IR (de Bruijn indices), NbE runtime values (de Bruijn levels),
 //! closures, globals, and evaluation error/limit constants.
 
-use std::cell::{Cell, RefCell};
-use std::fmt;
 use crate::levels::{Level, Sort};
 use crate::lexer::Span;
+use std::cell::{Cell, RefCell};
+use std::fmt;
 
 /// Evaluation fuel: bounds beta/delta steps so diverging terms (e.g.
 /// `(\x. x x) (\x. x x)`) become errors instead of hangs. Calibrated at
@@ -29,7 +29,6 @@ pub const FUEL_LIMIT: u32 = 400_000;
 pub const EVAL_DEPTH_LIMIT: u32 = 256;
 /// Structural recursion cap for conversion/quote.
 pub const DEPTH_LIMIT: u32 = 200;
-
 
 // ---------------------------------------------------------------------------
 // Primitive constants (zero-arity)
@@ -129,10 +128,18 @@ pub enum Core {
     Sort(Sort),
     /// Zero-arity primitive constant (type formers, `()`, eliminators, axioms).
     Prim(Prim),
-    Pi { name: String, dom: Box<Core>, cod: Box<Core> },
+    Pi {
+        name: String,
+        dom: Box<Core>,
+        cod: Box<Core>,
+    },
     /// Dependent pair type `(x : A) and B` (cod under binder). Non-dependent
     /// `A and B` uses `"_"`. Formation is PREDICATIVE.
-    Sigma { name: String, dom: Box<Core>, cod: Box<Core> },
+    Sigma {
+        name: String,
+        dom: Box<Core>,
+        cod: Box<Core>,
+    },
     /// Pair value `(a, b)` (checked against Sigma types only; unlike
     /// `and`, it never forms a type).
     Pair(Box<Core>, Box<Core>),
@@ -150,9 +157,17 @@ pub enum Core {
     /// Quotient introduction `quot_mk a` (check-only against a known
     /// quotient, like injections).
     QuotMk(Box<Core>),
-    Lam { name: String, body: Box<Core> },
+    Lam {
+        name: String,
+        body: Box<Core>,
+    },
     App(Box<Core>, Box<Core>),
-    Let { name: String, ann: Option<Box<Core>>, val: Box<Core>, body: Box<Core> },
+    Let {
+        name: String,
+        ann: Option<Box<Core>>,
+        val: Box<Core>,
+        body: Box<Core>,
+    },
     /// `(e : T)`. Preserved for pretty-printing; evaluation ignores the type.
     Ann(Box<Core>, Box<Core>),
     /// A surface `_` hole (or a re-quoted [`Value::Meta`] with an explicit
@@ -160,7 +175,11 @@ pub enum Core {
     /// checker's hole supply); when `spine` is `None`, evaluation snapshots the
     /// current environment into a [`Value::Meta`]; when `Some`, evaluation
     /// evaluates the explicit spine terms instead so quoting preserves spines.
-    Hole { id: u32, span: Span, spine: Option<Vec<Core>> },
+    Hole {
+        id: u32,
+        span: Span,
+        spine: Option<Vec<Core>>,
+    },
 }
 
 impl Core {
@@ -192,7 +211,10 @@ pub fn no_metas(_id: u32, _spine: &[Value]) -> Option<Value> {
 
 impl Closure {
     pub fn new(env: Env, term: Core) -> Self {
-        Self { env, term: Box::new(term) }
+        Self {
+            env,
+            term: Box::new(term),
+        }
     }
 }
 
@@ -205,8 +227,16 @@ pub enum Value {
     Sort(Sort),
     /// Zero-arity primitive constant (type formers, `()`, eliminators, axioms).
     Prim(Prim),
-    Pi { name: String, dom: Box<Value>, cod: Closure },
-    Sigma { name: String, dom: Box<Value>, cod: Closure },
+    Pi {
+        name: String,
+        dom: Box<Value>,
+        cod: Closure,
+    },
+    Sigma {
+        name: String,
+        dom: Box<Value>,
+        cod: Closure,
+    },
     Pair(Box<Value>, Box<Value>),
     /// Stuck projections (iota fires in `eval`/`whnf` when the scrutinee is
     /// a `Pair`; otherwise neutral).
@@ -221,7 +251,10 @@ pub enum Value {
     Quotient(Box<Value>, Box<Value>),
     /// Canonical quotient introduction (no reduction: introduction form).
     QuotMk(Box<Value>),
-    Lam { name: String, body: Closure },
+    Lam {
+        name: String,
+        body: Closure,
+    },
     App(Box<Value>, Box<Value>),
     /// An unsolved elaboration hole: `id` matches the [`Core::Hole`] it was
     /// elaborated from, `span` locates the surface `_` for error messages,
@@ -229,7 +262,11 @@ pub enum Value {
     /// absolute, so the snapshot stays meaningful wherever checking goes —
     /// same convention as [`Closure`]). Stuck everywhere (no iota, no delta):
     /// solving happens in the checker's unification, never here.
-    Meta { id: u32, span: Span, spine: Vec<Value> },
+    Meta {
+        id: u32,
+        span: Span,
+        spine: Vec<Value>,
+    },
 }
 
 #[derive(Debug, Clone)]

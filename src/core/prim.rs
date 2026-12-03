@@ -1,9 +1,9 @@
 //! Single source of truth for primitive constant types (used by both
 //! type-directed conversion and type inference).
 
-use crate::levels::{Level, Sort};
 use super::eval::eval;
 use super::ir::{Core, EvalError, GlobalVals, Prim, Value};
+use crate::levels::{Level, Sort};
 
 /// Build the closed `Core` type of a primitive constant, calling `mk_sort` for
 /// each level-polymorphic sort position (`Type0` in conversion, fresh level
@@ -35,11 +35,25 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
             let s_p = mk_sort();
             let sigma_ab = sigma("x", b(1), app(b(1), b(0)));
             Some(pi(
-                "A", s_a,
-                pi("B", pi("_", b(0), s_b),
-                    pi("P", pi("_", sigma_ab, s_p),
-                        pi("f", pi("a", b(2), pi("b", app(b(2), b(0)), app(b(2), pair(b(1), b(0))))),
-                            pi("p", sigma("x", b(3), app(b(3), b(0))), app(b(2), b(0)))))),
+                "A",
+                s_a,
+                pi(
+                    "B",
+                    pi("_", b(0), s_b),
+                    pi(
+                        "P",
+                        pi("_", sigma_ab, s_p),
+                        pi(
+                            "f",
+                            pi(
+                                "a",
+                                b(2),
+                                pi("b", app(b(2), b(0)), app(b(2), pair(b(1), b(0)))),
+                            ),
+                            pi("p", sigma("x", b(3), app(b(3), b(0))), app(b(2), b(0))),
+                        ),
+                    ),
+                ),
             ))
         }
         Prim::EitherRect => {
@@ -48,19 +62,37 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
             let s_p = mk_sort();
             let either_ab = either(b(1), b(0));
             Some(pi(
-                "A", s_a,
-                pi("B", s_b,
-                    pi("P", pi("_", either_ab, s_p),
-                        pi("f", pi("a", b(2), app(b(1), inl(b(0)))),
-                            pi("g", pi("b", b(2), app(b(2), inr(b(0)))),
-                                pi("e", either(b(4), b(3)), app(b(3), b(0))))))),
+                "A",
+                s_a,
+                pi(
+                    "B",
+                    s_b,
+                    pi(
+                        "P",
+                        pi("_", either_ab, s_p),
+                        pi(
+                            "f",
+                            pi("a", b(2), app(b(1), inl(b(0)))),
+                            pi(
+                                "g",
+                                pi("b", b(2), app(b(2), inr(b(0)))),
+                                pi("e", either(b(4), b(3)), app(b(3), b(0))),
+                            ),
+                        ),
+                    ),
+                ),
             ))
         }
         Prim::UnitRect => {
             let s_p = mk_sort();
             Some(pi(
-                "P", pi("_", Core::Prim(Prim::Unit), s_p),
-                pi("b", app(b(0), Core::Prim(Prim::Pt)), pi("u", Core::Prim(Prim::Unit), app(b(2), b(0)))),
+                "P",
+                pi("_", Core::Prim(Prim::Unit), s_p),
+                pi(
+                    "b",
+                    app(b(0), Core::Prim(Prim::Pt)),
+                    pi("u", Core::Prim(Prim::Unit), app(b(2), b(0))),
+                ),
             ))
         }
         Prim::W => {
@@ -73,11 +105,25 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
             let s_a = mk_sort();
             let s_b = mk_sort();
             Some(pi(
-                "A", s_a,
-                pi("B", pi("_", b(0), s_b),
-                    pi("a", b(1),
-                        pi("f", pi("_", app(b(1), b(0)), app(app(Core::Prim(Prim::W), b(3)), b(2))),
-                            app(app(Core::Prim(Prim::W), b(3)), b(2))))),
+                "A",
+                s_a,
+                pi(
+                    "B",
+                    pi("_", b(0), s_b),
+                    pi(
+                        "a",
+                        b(1),
+                        pi(
+                            "f",
+                            pi(
+                                "_",
+                                app(b(1), b(0)),
+                                app(app(Core::Prim(Prim::W), b(3)), b(2)),
+                            ),
+                            app(app(Core::Prim(Prim::W), b(3)), b(2)),
+                        ),
+                    ),
+                ),
             ))
         }
         Prim::WRect => {
@@ -85,15 +131,50 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
             let s_b = mk_sort();
             let s_p = mk_sort();
             Some(pi(
-                "A", s_a,
-                pi("B", pi("_", b(0), s_b),
-                    pi("P", pi("_", app(app(Core::Prim(Prim::W), b(1)), b(0)), s_p),
-                        pi("s",
-                            pi("a", b(2),
-                                pi("f", pi("_", app(b(2), b(0)), app(app(Core::Prim(Prim::W), b(4)), b(3))),
-                                    pi("ih", pi("b", app(b(3), b(1)), app(b(3), app(b(1), b(0)))),
-                                        app(b(3), app(app(app(app(Core::Prim(Prim::Sup), b(5)), b(4)), b(2)), b(1)))))),
-                            pi("w", app(app(Core::Prim(Prim::W), b(3)), b(2)), app(b(2), b(0)))))),
+                "A",
+                s_a,
+                pi(
+                    "B",
+                    pi("_", b(0), s_b),
+                    pi(
+                        "P",
+                        pi("_", app(app(Core::Prim(Prim::W), b(1)), b(0)), s_p),
+                        pi(
+                            "s",
+                            pi(
+                                "a",
+                                b(2),
+                                pi(
+                                    "f",
+                                    pi(
+                                        "_",
+                                        app(b(2), b(0)),
+                                        app(app(Core::Prim(Prim::W), b(4)), b(3)),
+                                    ),
+                                    pi(
+                                        "ih",
+                                        pi("b", app(b(3), b(1)), app(b(3), app(b(1), b(0)))),
+                                        app(
+                                            b(3),
+                                            app(
+                                                app(
+                                                    app(app(Core::Prim(Prim::Sup), b(5)), b(4)),
+                                                    b(2),
+                                                ),
+                                                b(1),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            pi(
+                                "w",
+                                app(app(Core::Prim(Prim::W), b(3)), b(2)),
+                                app(b(2), b(0)),
+                            ),
+                        ),
+                    ),
+                ),
             ))
         }
         Prim::QuotLift => {
@@ -101,35 +182,81 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
             let s_r = mk_sort();
             let s_b = mk_sort();
             let leib = pi(
-                "Q2", pi("_", b(4), star()),
+                "Q2",
+                pi("_", b(4), star()),
                 pi("_", app(b(0), app(b(4), b(3))), app(b(1), app(b(5), b(3)))),
             );
             Some(pi(
-                "A", s_a,
-                pi("R", pi("_", b(0), pi("_", b(1), s_r)),
-                    pi("B", s_b,
-                        pi("f", pi("_", b(2), b(1)),
-                            pi("h", pi("a", b(3), pi("b", b(4), pi("_", app(app(b(4), b(1)), b(0)), leib))),
-                                pi("q", Core::Quotient(Box::new(b(4)), Box::new(b(3))), b(3)))))),
+                "A",
+                s_a,
+                pi(
+                    "R",
+                    pi("_", b(0), pi("_", b(1), s_r)),
+                    pi(
+                        "B",
+                        s_b,
+                        pi(
+                            "f",
+                            pi("_", b(2), b(1)),
+                            pi(
+                                "h",
+                                pi(
+                                    "a",
+                                    b(3),
+                                    pi("b", b(4), pi("_", app(app(b(4), b(1)), b(0)), leib)),
+                                ),
+                                pi("q", Core::Quotient(Box::new(b(4)), Box::new(b(3))), b(3)),
+                            ),
+                        ),
+                    ),
+                ),
             ))
         }
         Prim::QuotInd => {
             let s_a = mk_sort();
             let s_r = mk_sort();
-            let e_ab = app(app(app(app(app(Core::Prim(Prim::QuotSound), b(7)), b(6)), b(3)), b(2)), b(1));
+            let e_ab = app(
+                app(
+                    app(app(app(Core::Prim(Prim::QuotSound), b(7)), b(6)), b(3)),
+                    b(2),
+                ),
+                b(1),
+            );
             let transported = app(app(e_ab, b(5)), app(b(4), b(3)));
             let t_fam = app(b(4), Core::QuotMk(Box::new(b(1))));
             let leib = pi(
-                "Q2", pi("_", t_fam, star()),
+                "Q2",
+                pi("_", t_fam, star()),
                 pi("_", app(b(0), transported), app(b(1), app(b(5), b(3)))),
             );
             Some(pi(
-                "A", s_a,
-                pi("R", pi("_", b(0), pi("_", b(1), s_r)),
-                    pi("P", pi("_", Core::Quotient(Box::new(b(1)), Box::new(b(0))), star()),
-                        pi("f", pi("a", b(2), app(b(1), Core::QuotMk(Box::new(b(0))))),
-                            pi("coh", pi("a", b(3), pi("b", b(4), pi("_", app(app(b(4), b(1)), b(0)), leib))),
-                                pi("q", Core::Quotient(Box::new(b(4)), Box::new(b(3))), app(b(3), b(0))))))),
+                "A",
+                s_a,
+                pi(
+                    "R",
+                    pi("_", b(0), pi("_", b(1), s_r)),
+                    pi(
+                        "P",
+                        pi("_", Core::Quotient(Box::new(b(1)), Box::new(b(0))), star()),
+                        pi(
+                            "f",
+                            pi("a", b(2), app(b(1), Core::QuotMk(Box::new(b(0))))),
+                            pi(
+                                "coh",
+                                pi(
+                                    "a",
+                                    b(3),
+                                    pi("b", b(4), pi("_", app(app(b(4), b(1)), b(0)), leib)),
+                                ),
+                                pi(
+                                    "q",
+                                    Core::Quotient(Box::new(b(4)), Box::new(b(3))),
+                                    app(b(3), b(0)),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
             ))
         }
         Prim::QuotSound => {
@@ -137,13 +264,26 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
             let s_r = mk_sort();
             let quot = Core::Quotient(Box::new(b(4)), Box::new(b(3)));
             let leib = pi(
-                "Q2", pi("_", quot, star()),
-                pi("_", app(b(0), Core::QuotMk(Box::new(b(3)))), app(b(1), Core::QuotMk(Box::new(b(3))))),
+                "Q2",
+                pi("_", quot, star()),
+                pi(
+                    "_",
+                    app(b(0), Core::QuotMk(Box::new(b(3)))),
+                    app(b(1), Core::QuotMk(Box::new(b(3)))),
+                ),
             );
             Some(pi(
-                "A", s_a,
-                pi("R", pi("_", b(0), pi("_", b(1), s_r)),
-                    pi("a", b(1), pi("b", b(2), pi("_", app(app(b(2), b(1)), b(0)), leib)))),
+                "A",
+                s_a,
+                pi(
+                    "R",
+                    pi("_", b(0), pi("_", b(1), s_r)),
+                    pi(
+                        "a",
+                        b(1),
+                        pi("b", b(2), pi("_", app(app(b(2), b(1)), b(0)), leib)),
+                    ),
+                ),
             ))
         }
         Prim::Void | Prim::Unit | Prim::Pt => None,
@@ -152,7 +292,10 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
 
 /// Evaluate a primitive constant's type in the empty environment using `mk_sort`
 /// for polymorphic sort positions.
-pub fn eval_prim_type(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Result<Value, EvalError>> {
+pub fn eval_prim_type(
+    p: Prim,
+    mk_sort: &mut dyn FnMut() -> Core,
+) -> Option<Result<Value, EvalError>> {
     prim_type_core(p, mk_sort).map(|core| eval(&core, &Vec::new(), &GlobalVals::new()))
 }
 

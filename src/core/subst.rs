@@ -1,9 +1,9 @@
 //! De Bruijn level substitution, universe level substitution, and level
 //! variable collection.
 
-use std::collections::HashMap;
-use crate::levels::{Constraint, Level, Sort};
 use super::ir::{Closure, Core, GlobalVals, Value};
+use crate::levels::{Constraint, Level, Sort};
+use std::collections::HashMap;
 
 impl GlobalVals {
     pub fn type_of(&self, ix: usize, inst: &[Level]) -> Option<Value> {
@@ -11,8 +11,12 @@ impl GlobalVals {
         if def.levels.len() != inst.len() {
             return None;
         }
-        let m: HashMap<u32, Level> =
-            def.levels.iter().copied().zip(inst.iter().copied()).collect();
+        let m: HashMap<u32, Level> = def
+            .levels
+            .iter()
+            .copied()
+            .zip(inst.iter().copied())
+            .collect();
         Some(subst_level_value(&def.ty, &m))
     }
 }
@@ -157,7 +161,12 @@ pub fn subst_level_core(c: &Core, m: &HashMap<u32, Level>) -> Core {
             Box::new(subst_level_core(f, m)),
             Box::new(subst_level_core(a, m)),
         ),
-        Core::Let { name, ann, val, body } => Core::Let {
+        Core::Let {
+            name,
+            ann,
+            val,
+            body,
+        } => Core::Let {
             name: name.clone(),
             ann: ann.as_ref().map(|a| Box::new(subst_level_core(a, m))),
             val: Box::new(subst_level_core(val, m)),
@@ -310,10 +319,7 @@ pub fn level_vars_core(c: &Core, out: &mut Vec<u32>) {
             level_vars_core(dom, out);
             level_vars_core(cod, out);
         }
-        Core::Pair(a, b)
-        | Core::Either(a, b)
-        | Core::App(a, b)
-        | Core::Ann(a, b) => {
+        Core::Pair(a, b) | Core::Either(a, b) | Core::App(a, b) | Core::Ann(a, b) => {
             level_vars_core(a, out);
             level_vars_core(b, out);
         }
@@ -334,7 +340,9 @@ pub fn level_vars_core(c: &Core, out: &mut Vec<u32>) {
             level_vars_core(val, out);
             level_vars_core(body, out);
         }
-        Core::Hole { spine: Some(sp), .. } => {
+        Core::Hole {
+            spine: Some(sp), ..
+        } => {
             for e in sp {
                 level_vars_core(e, out);
             }

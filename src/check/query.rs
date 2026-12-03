@@ -2,12 +2,10 @@
 //! against the current prefix or a specific hole's local context, rolling back
 //! all universe/meta state cleanly after every query.
 
-use crate::core::{
-    pretty_core_in_ctx, pretty_value_in_ctx, Core, FUEL_LIMIT, Value,
-};
+use super::{Checker, Ctx};
+use crate::core::{pretty_core_in_ctx, pretty_value_in_ctx, Core, Value, FUEL_LIMIT};
 use crate::meta::free_levels_value;
 use crate::parser::{parse_expr, SItem};
-use super::{Checker, Ctx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScratchpadQuery {
@@ -65,7 +63,9 @@ impl Checker {
         let zv = self.zonk_value(v).unwrap_or_else(|_| v.clone());
         let mut ls = Vec::new();
         free_levels_value(&zv, &mut ls);
-        let lv = ctx.len().max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
+        let lv = ctx
+            .len()
+            .max(ls.into_iter().max().map(|l| l + 1).unwrap_or(0));
         pretty_value_in_ctx(&zv, lv, &ctx.names, &self.gvals, &self.gnames)
     }
 
@@ -92,13 +92,16 @@ impl Checker {
 
                 let detail = if let Some(exp) = expected_ty {
                     let probe_ckpt = self.ucheckpoint();
-                    let fits = self.expect_conv(&inferred_ty, exp, ctx, &core).and_then(|()| {
-                        self.drain_postponed()?;
-                        self.unsolved_holes()?;
-                        self.unresolved_postponed()?;
-                        self.ucheck()
-                            .map_err(|e| super::CheckError::new(format!("universe inconsistency: {e}")))
-                    });
+                    let fits = self
+                        .expect_conv(&inferred_ty, exp, ctx, &core)
+                        .and_then(|()| {
+                            self.drain_postponed()?;
+                            self.unsolved_holes()?;
+                            self.unresolved_postponed()?;
+                            self.ucheck().map_err(|e| {
+                                super::CheckError::new(format!("universe inconsistency: {e}"))
+                            })
+                        });
                     let msg = match fits {
                         Ok(()) => Some("fits hole expected type".to_string()),
                         Err(e) => Some(format!("does not fit hole: {e}")),

@@ -11,39 +11,39 @@
 //! unfolding terminates modulo object-level divergence, which is cut off by
 //! [FUEL_LIMIT]).
 
-pub mod ir;
-pub mod eval;
-pub mod quote;
-pub mod prim;
 pub mod conv;
-pub mod subst;
+pub mod eval;
+pub mod ir;
 pub mod pretty;
+pub mod prim;
+pub mod quote;
 pub mod rewrite;
+pub mod subst;
 
 #[cfg(test)]
 mod tests;
 
 pub use crate::levels::Sort;
-pub use ir::{
-    Closure, Core, Env, EvalError, GlobalDef, GlobalVals, MetaLookup, Prim, Value,
-    no_metas, DEPTH_LIMIT, EVAL_DEPTH_LIMIT, FUEL_LIMIT,
-};
-pub use eval::{eval, eval_m, whnf_m, EvalCtx};
+pub use conv::{value_type, ConvCtx};
 #[cfg(test)]
 pub use eval::whnf;
-pub use quote::{quote, quote_m};
-pub use prim::{eval_prim_type, prim_conv_type, prim_type_core};
-pub use conv::{value_type, ConvCtx};
-pub use subst::{
-    level_vars_constraint, level_vars_core, level_vars_value,
-    subst_level_core, subst_level_sort, subst_level_value, subst_vars_value,
+pub use eval::{eval, eval_m, whnf_m, EvalCtx};
+pub use ir::{
+    no_metas, Closure, Core, Env, EvalError, GlobalDef, GlobalVals, MetaLookup, Prim, Value,
+    DEPTH_LIMIT, EVAL_DEPTH_LIMIT, FUEL_LIMIT,
 };
 pub use pretty::{
     pretty_core, pretty_core_display, pretty_core_human, pretty_core_in_ctx, pretty_value,
     pretty_value_display, pretty_value_in_ctx,
 };
+pub use prim::{eval_prim_type, prim_conv_type, prim_type_core};
+pub use quote::{quote, quote_m};
 pub use rewrite::{
     apply_pat_subst, classify_lhs_head, core_to_pat, has_free_local, is_admissible_prim_head,
     lpo_gt, unify_pats, validate_direction, DirectionReject, Pat, PatUnify, RewriteHead,
     RewriteReject, RewriteRule, RewriteTable,
+};
+pub use subst::{
+    level_vars_constraint, level_vars_core, level_vars_value, subst_level_core, subst_level_sort,
+    subst_level_value, subst_vars_value,
 };

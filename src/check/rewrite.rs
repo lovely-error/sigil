@@ -14,22 +14,25 @@
 
 use std::collections::HashMap;
 
+use super::{Checker, RewriteEntry};
 use crate::core::{
-    apply_pat_subst, core_to_pat, eval, level_vars_constraint, level_vars_core, quote_m,
+    apply_pat_subst, core_to_pat, eval, level_vars_constraint, level_vars_core, no_metas, quote_m,
     unify_pats, validate_direction, Closure, ConvCtx, Core, Env, EvalCtx, GlobalVals, Pat,
-    PatUnify, Prim, RewriteReject, RewriteRule, Sort, Value, no_metas, EVAL_DEPTH_LIMIT,
-    FUEL_LIMIT,
+    PatUnify, Prim, RewriteReject, RewriteRule, Sort, Value, EVAL_DEPTH_LIMIT, FUEL_LIMIT,
 };
 use crate::lexer::Span;
 use crate::meta::free_levels_value;
-use super::{Checker, RewriteEntry};
 
 impl Checker {
     /// Check a top-level `rewrite <name>;` directive.
     /// A rejected theorem remains completely valid in `gnames`/`gtypes`/`gvals`.
     pub(super) fn check_rewrite(&mut self, name: String, _name_span: Span, span: Span) {
         let outcome = self.admit_rewrite(&name);
-        self.rewrites.push(RewriteEntry { name, span, outcome });
+        self.rewrites.push(RewriteEntry {
+            name,
+            span,
+            outcome,
+        });
     }
 
     fn admit_rewrite(&mut self, name: &str) -> Result<usize, RewriteReject> {
@@ -57,7 +60,14 @@ impl Checker {
                 extracted.var_types.iter().cloned().map(Some).collect();
             let mut conv = ConvCtx::new(&self.gvals, &no_metas, &mut fuel, &mut local_ucs, true);
             let already_eq = conv
-                .conv_at(arity, &extracted.lhs, &extracted.rhs, &extracted.eq_ty, &mut vt, 0)
+                .conv_at(
+                    arity,
+                    &extracted.lhs,
+                    &extracted.rhs,
+                    &extracted.eq_ty,
+                    &mut vt,
+                    0,
+                )
                 .map_err(RewriteReject::EvalError)?;
             if already_eq && local_ucs.is_empty() {
                 return Err(RewriteReject::AlreadyConvertible);
@@ -66,12 +76,33 @@ impl Checker {
 
         // Full βδιR-normalization via quoting (unfolds all transparent globals).
         let mut fuel_q = FUEL_LIMIT;
-        let lhs_norm = quote_m(arity, &extracted.lhs, &self.gvals, &no_metas, &mut fuel_q, 0)
-            .map_err(RewriteReject::EvalError)?;
-        let rhs_norm = quote_m(arity, &extracted.rhs, &self.gvals, &no_metas, &mut fuel_q, 0)
-            .map_err(RewriteReject::EvalError)?;
-        let eq_ty_norm = quote_m(arity, &extracted.eq_ty, &self.gvals, &no_metas, &mut fuel_q, 0)
-            .map_err(RewriteReject::EvalError)?;
+        let lhs_norm = quote_m(
+            arity,
+            &extracted.lhs,
+            &self.gvals,
+            &no_metas,
+            &mut fuel_q,
+            0,
+        )
+        .map_err(RewriteReject::EvalError)?;
+        let rhs_norm = quote_m(
+            arity,
+            &extracted.rhs,
+            &self.gvals,
+            &no_metas,
+            &mut fuel_q,
+            0,
+        )
+        .map_err(RewriteReject::EvalError)?;
+        let eq_ty_norm = quote_m(
+            arity,
+            &extracted.eq_ty,
+            &self.gvals,
+            &no_metas,
+            &mut fuel_q,
+            0,
+        )
+        .map_err(RewriteReject::EvalError)?;
         let mut var_types_norm = Vec::with_capacity(arity);
         for (k, vt) in extracted.var_types.iter().enumerate() {
             let vt_c = quote_m(k, vt, &self.gvals, &no_metas, &mut fuel_q, 0)
@@ -150,7 +181,12 @@ impl Checker {
         loop {
             let level = var_types.len();
             if let Some((eq_ty, lhs, rhs)) = try_match_leibniz(&cur, level, &mut ectx)? {
-                return Ok(ExtractedEq { var_types, eq_ty, lhs, rhs });
+                return Ok(ExtractedEq {
+                    var_types,
+                    eq_ty,
+                    lhs,
+                    rhs,
+                });
             }
             match cur {
                 Value::Pi { dom, cod, .. } => {
@@ -180,11 +216,21 @@ fn try_match_leibniz(
     level: usize,
     ectx: &mut EvalCtx<'_>,
 ) -> Result<Option<(Value, Value, Value)>, RewriteReject> {
-    let Value::Pi { dom: pdom, cod: outer_cod, .. } = ty else {
+    let Value::Pi {
+        dom: pdom,
+        cod: outer_cod,
+        ..
+    } = ty
+    else {
         return Ok(None);
     };
     let pdom = ectx.whnf(pdom).map_err(RewriteReject::EvalError)?;
-    let Value::Pi { dom: t_dom, cod: pdom_cod, .. } = pdom else {
+    let Value::Pi {
+        dom: t_dom,
+        cod: pdom_cod,
+        ..
+    } = pdom
+    else {
         return Ok(None);
     };
     let sort = ectx
@@ -199,7 +245,12 @@ fn try_match_leibniz(
         .apply_closure(outer_cod, Value::Var(level), EVAL_DEPTH_LIMIT)
         .map_err(RewriteReject::EvalError)?;
     let body = ectx.whnf(&body).map_err(RewriteReject::EvalError)?;
-    let Value::Pi { dom, cod: inner_cod, .. } = body else {
+    let Value::Pi {
+        dom,
+        cod: inner_cod,
+        ..
+    } = body
+    else {
         return Ok(None);
     };
     let dom = ectx.whnf(&dom).map_err(RewriteReject::EvalError)?;
@@ -367,7 +418,12 @@ fn check_iota_critical_pairs(
                 vec![("()", vec![], Value::Prim(Prim::Pt))]
             }
             IotaKind::Pair => {
-                let Value::Sigma { dom: a_ty, cod: b_cod, .. } = ty_v else {
+                let Value::Sigma {
+                    dom: a_ty,
+                    cod: b_cod,
+                    ..
+                } = ty_v
+                else {
                     return Err(RewriteReject::NonJoinableIotaCp {
                         scrutinee_var: v,
                         ctor: "(a, b)",
@@ -389,7 +445,11 @@ fn check_iota_critical_pairs(
                         ctor: "quot_mk",
                     });
                 };
-                vec![("quot_mk", vec![*a_ty], Value::QuotMk(Box::new(Value::Var(v))))]
+                vec![(
+                    "quot_mk",
+                    vec![*a_ty],
+                    Value::QuotMk(Box::new(Value::Var(v))),
+                )]
             }
             IotaKind::W => {
                 // `ty_v` must be `W A B` (`App(App(Prim(W), A), B)`).
@@ -461,10 +521,16 @@ fn check_iota_critical_pairs(
 
             let mut fuel = FUEL_LIMIT;
             let mut local_ucs = Vec::new();
-            let mut conv =
-                ConvCtx::new(spec_globals, &no_metas, &mut fuel, &mut local_ucs, true);
+            let mut conv = ConvCtx::new(spec_globals, &no_metas, &mut fuel, &mut local_ucs, true);
             let joined = conv
-                .conv_at(cp_level, &branch1, &branch2, &eq_ty_inst, &mut cp_var_types, 0)
+                .conv_at(
+                    cp_level,
+                    &branch1,
+                    &branch2,
+                    &eq_ty_inst,
+                    &mut cp_var_types,
+                    0,
+                )
                 .map_err(RewriteReject::EvalError)?;
             if !joined || !local_ucs.is_empty() {
                 return Err(RewriteReject::NonJoinableIotaCp {
@@ -676,10 +742,28 @@ fn check_rule_critical_pairs(
 ) -> Result<(), RewriteReject> {
     // Check overlaps in both directions with every existing rule, plus proper self-overlaps.
     for existing in pre_globals.rules.rules() {
-        check_pair_overlaps(candidate, existing, false, &existing.proof_name, spec_globals)?;
-        check_pair_overlaps(existing, candidate, false, &existing.proof_name, spec_globals)?;
+        check_pair_overlaps(
+            candidate,
+            existing,
+            false,
+            &existing.proof_name,
+            spec_globals,
+        )?;
+        check_pair_overlaps(
+            existing,
+            candidate,
+            false,
+            &existing.proof_name,
+            spec_globals,
+        )?;
     }
-    check_pair_overlaps(candidate, candidate, true, &candidate.proof_name, spec_globals)?;
+    check_pair_overlaps(
+        candidate,
+        candidate,
+        true,
+        &candidate.proof_name,
+        spec_globals,
+    )?;
     Ok(())
 }
 
@@ -697,8 +781,10 @@ fn check_pair_overlaps(
     let total_vars = a1 + a2;
 
     let outer_lhs_shifted = outer.lhs.shift_vars(a1);
-    let inner_rhs_pat = core_to_pat(&inner.rhs, a1, false)
-        .map_err(|_| RewriteReject::NonJoinableRuleCp { other_rule: other_name.to_string() })?;
+    let inner_rhs_pat =
+        core_to_pat(&inner.rhs, a1, false).map_err(|_| RewriteReject::NonJoinableRuleCp {
+            other_rule: other_name.to_string(),
+        })?;
 
     let mut path_buf = Vec::new();
     let mut subterms = Vec::new();
@@ -737,8 +823,8 @@ fn check_pair_overlaps(
                         let resolved = apply_pat_subst(&Pat::Var(v), &mgu);
                         let remapped = remap_pat_vars(&resolved, &lvl_of);
                         let core = remapped.to_core(cp_level, 0);
-                        let val =
-                            eval(&core, &free_env, spec_globals).map_err(RewriteReject::EvalError)?;
+                        let val = eval(&core, &free_env, spec_globals)
+                            .map_err(RewriteReject::EvalError)?;
                         var_vals.push(val);
                     }
                 }
@@ -751,8 +837,12 @@ fn check_pair_overlaps(
                             .map_err(RewriteReject::EvalError)?
                     } else {
                         let k = v - a1;
-                        eval(&outer.var_types[k], &var_vals[a1..(a1 + k)].to_vec(), spec_globals)
-                            .map_err(RewriteReject::EvalError)?
+                        eval(
+                            &outer.var_types[k],
+                            &var_vals[a1..(a1 + k)].to_vec(),
+                            spec_globals,
+                        )
+                        .map_err(RewriteReject::EvalError)?
                     };
                     cp_var_types.push(Some(ty_v));
                 }
@@ -762,8 +852,8 @@ fn check_pair_overlaps(
                     .map_err(RewriteReject::EvalError)?;
 
                 // Branch 1: outer rule fires at root.
-                let branch1 = eval(&outer.rhs, &outer_env, spec_globals)
-                    .map_err(RewriteReject::EvalError)?;
+                let branch1 =
+                    eval(&outer.rhs, &outer_env, spec_globals).map_err(RewriteReject::EvalError)?;
 
                 // Branch 2: inner rule fires at `path` inside `outer.lhs`.
                 let replaced = replace_pat_at(&outer_lhs_shifted, &path, &inner_rhs_pat);
@@ -778,7 +868,14 @@ fn check_pair_overlaps(
                 let mut conv =
                     ConvCtx::new(spec_globals, &no_metas, &mut fuel, &mut local_ucs, true);
                 let joined = conv
-                    .conv_at(cp_level, &branch1, &branch2, &eq_ty_inst, &mut cp_var_types, 0)
+                    .conv_at(
+                        cp_level,
+                        &branch1,
+                        &branch2,
+                        &eq_ty_inst,
+                        &mut cp_var_types,
+                        0,
+                    )
                     .map_err(RewriteReject::EvalError)?;
                 if !joined || !local_ucs.is_empty() {
                     return Err(RewriteReject::NonJoinableRuleCp {
@@ -806,23 +903,27 @@ fn remap_pat_vars(p: &Pat, lvl_of: &HashMap<usize, usize>) -> Pat {
             dom: Box::new(remap_pat_vars(dom, lvl_of)),
             cod: Box::new(remap_pat_vars(cod, lvl_of)),
         },
-        Pat::Pair(a, b) => {
-            Pat::Pair(Box::new(remap_pat_vars(a, lvl_of)), Box::new(remap_pat_vars(b, lvl_of)))
-        }
+        Pat::Pair(a, b) => Pat::Pair(
+            Box::new(remap_pat_vars(a, lvl_of)),
+            Box::new(remap_pat_vars(b, lvl_of)),
+        ),
         Pat::Fst(a) => Pat::Fst(Box::new(remap_pat_vars(a, lvl_of))),
         Pat::Snd(a) => Pat::Snd(Box::new(remap_pat_vars(a, lvl_of))),
-        Pat::Either(a, b) => {
-            Pat::Either(Box::new(remap_pat_vars(a, lvl_of)), Box::new(remap_pat_vars(b, lvl_of)))
-        }
+        Pat::Either(a, b) => Pat::Either(
+            Box::new(remap_pat_vars(a, lvl_of)),
+            Box::new(remap_pat_vars(b, lvl_of)),
+        ),
         Pat::Inl(a) => Pat::Inl(Box::new(remap_pat_vars(a, lvl_of))),
         Pat::Inr(b) => Pat::Inr(Box::new(remap_pat_vars(b, lvl_of))),
-        Pat::Quotient(a, r) => {
-            Pat::Quotient(Box::new(remap_pat_vars(a, lvl_of)), Box::new(remap_pat_vars(r, lvl_of)))
-        }
+        Pat::Quotient(a, r) => Pat::Quotient(
+            Box::new(remap_pat_vars(a, lvl_of)),
+            Box::new(remap_pat_vars(r, lvl_of)),
+        ),
         Pat::QuotMk(a) => Pat::QuotMk(Box::new(remap_pat_vars(a, lvl_of))),
         Pat::Lam(b) => Pat::Lam(Box::new(remap_pat_vars(b, lvl_of))),
-        Pat::App(f, a) => {
-            Pat::App(Box::new(remap_pat_vars(f, lvl_of)), Box::new(remap_pat_vars(a, lvl_of)))
-        }
+        Pat::App(f, a) => Pat::App(
+            Box::new(remap_pat_vars(f, lvl_of)),
+            Box::new(remap_pat_vars(a, lvl_of)),
+        ),
     }
 }

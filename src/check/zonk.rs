@@ -1,12 +1,12 @@
 //! Zonking (substituting solved metavariables through values, closures, and
 //! core terms).
 
-use std::collections::HashMap;
+use super::{instantiate_meta_sol, Checker};
 use crate::core::{
     subst_vars_value, Closure, Core, Env, EvalError, Value, DEPTH_LIMIT, FUEL_LIMIT,
 };
 use crate::meta::{contains_meta, free_levels_value};
-use super::{Checker, instantiate_meta_sol};
+use std::collections::HashMap;
 
 impl Checker {
     /// Follow assignments (depth-capped like `quote`/`conv`).
@@ -16,7 +16,9 @@ impl Checker {
 
     pub(super) fn zonk_value_in(&self, v: &Value, depth: u32) -> Result<Value, EvalError> {
         if depth > DEPTH_LIMIT {
-            return Err(EvalError { msg: "zonk depth limit exceeded".to_string() });
+            return Err(EvalError {
+                msg: "zonk depth limit exceeded".to_string(),
+            });
         }
         match v {
             Value::Meta { id, span, spine } => {
@@ -28,9 +30,17 @@ impl Checker {
                 match solved {
                     Some(sol) => match instantiate_meta_sol(&sol, &s2) {
                         Some(inst) => self.zonk_value_in(&inst, depth + 1),
-                        None => Ok(Value::Meta { id: *id, span: *span, spine: s2 }),
+                        None => Ok(Value::Meta {
+                            id: *id,
+                            span: *span,
+                            spine: s2,
+                        }),
                     },
-                    None => Ok(Value::Meta { id: *id, span: *span, spine: s2 }),
+                    None => Ok(Value::Meta {
+                        id: *id,
+                        span: *span,
+                        spine: s2,
+                    }),
                 }
             }
             Value::Pi { name, dom, cod } => Ok(Value::Pi {
@@ -82,7 +92,11 @@ impl Checker {
                         zsp_c.push(self.zonk_core_in(e, depth)?);
                     }
                     let Some(sol) = solved else {
-                        return Ok(Core::Hole { id: *id, span: *span, spine: Some(zsp_c) });
+                        return Ok(Core::Hole {
+                            id: *id,
+                            span: *span,
+                            spine: Some(zsp_c),
+                        });
                     };
                     let env: Env = (0..depth).map(Value::Var).collect();
                     let mut sp_v = Vec::with_capacity(zsp_c.len());
@@ -96,14 +110,26 @@ impl Checker {
                             return self.quote(depth, &zinst, &mut fuel);
                         }
                     }
-                    return Ok(Core::Hole { id: *id, span: *span, spine: Some(zsp_c) });
+                    return Ok(Core::Hole {
+                        id: *id,
+                        span: *span,
+                        spine: Some(zsp_c),
+                    });
                 }
                 let Some(sol) = solved else {
-                    return Ok(Core::Hole { id: *id, span: *span, spine: None });
+                    return Ok(Core::Hole {
+                        id: *id,
+                        span: *span,
+                        spine: None,
+                    });
                 };
                 let zbody = self.zonk_value(&sol.body)?;
                 if contains_meta(&zbody) {
-                    return Ok(Core::Hole { id: *id, span: *span, spine: None });
+                    return Ok(Core::Hole {
+                        id: *id,
+                        span: *span,
+                        spine: None,
+                    });
                 }
                 let mut fuel = FUEL_LIMIT;
                 if sol.params.len() == depth {
@@ -162,7 +188,12 @@ impl Checker {
             Core::Fst(p) => Ok(Core::Fst(Box::new(self.zonk_core_in(p, depth)?))),
             Core::Snd(p) => Ok(Core::Snd(Box::new(self.zonk_core_in(p, depth)?))),
             Core::QuotMk(a) => Ok(Core::QuotMk(Box::new(self.zonk_core_in(a, depth)?))),
-            Core::Let { name, ann, val, body } => {
+            Core::Let {
+                name,
+                ann,
+                val,
+                body,
+            } => {
                 let ann2 = match ann {
                     Some(a) if matches!(a.as_ref(), Core::Hole { .. }) => None,
                     Some(a) => Some(Box::new(self.zonk_core_in(a, depth)?)),
@@ -180,10 +211,17 @@ impl Checker {
     }
 
     pub(super) fn zonk_closure(&self, c: &Closure, depth: u32) -> Result<Closure, EvalError> {
-        let env: Vec<Value> = c.env.iter().map(|e| self.zonk_value_in(e, depth)).collect::<Result<Vec<_>, _>>()?;
+        let env: Vec<Value> = c
+            .env
+            .iter()
+            .map(|e| self.zonk_value_in(e, depth))
+            .collect::<Result<Vec<_>, _>>()?;
         // A closure's term lives under `env.len() + 1` binders (its captured
         // environment plus its own pending argument slot).
         let term = self.zonk_core_in(&c.term, env.len() + 1)?;
-        Ok(Closure { env, term: Box::new(term) })
+        Ok(Closure {
+            env,
+            term: Box::new(term),
+        })
     }
 }
