@@ -92,13 +92,19 @@ pub fn highlight_sigil(
         }
     };
 
-    let mut bounds = Vec::with_capacity(toks.len() * 2 + 12);
+    let comment_spans = collect_comment_spans(src, &toks);
+
+    let mut bounds = Vec::with_capacity(toks.len() * 2 + comment_spans.len() * 2 + 12);
     bounds.push(0);
     bounds.push(src.len());
     for t in &toks {
         let sp = clamp_span(src, t.span);
         bounds.push(sp.start);
         bounds.push(sp.end);
+    }
+    for cs in &comment_spans {
+        bounds.push(cs.start);
+        bounds.push(cs.end);
     }
     if let Some(es) = error_span {
         let sp = clamp_span(src, es);
@@ -174,7 +180,7 @@ pub fn highlight_sigil(
                 | TokKind::RParen => TextFormat::simple(font_id.clone(), punct_col),
                 TokKind::Ident => TextFormat::simple(font_id.clone(), fg),
             }
-        } else if is_in_line_comment(src, a) {
+        } else if comment_spans.iter().any(|cs| a >= cs.start && b <= cs.end) {
             let mut f = TextFormat::simple(font_id.clone(), comment_col);
             f.italics = true;
             f
@@ -223,9 +229,58 @@ fn clamp_span(src: &str, sp: Span) -> Span {
     Span::new(start, end.max(start))
 }
 
-fn is_in_line_comment(src: &str, offset: usize) -> bool {
-    let before = &src[..offset.min(src.len())];
-    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line_prefix = &src[line_start..offset.min(src.len())];
-    line_prefix.contains("--") || line_prefix.contains("//")
+fn collect_comment_spans(src: &str, toks: &[sigil_neo::lexer::Tok<'_>]) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for tok in toks {
+        let sp = clamp_span(src, tok.span);
+        scan_comments_in_gap(src, cursor, sp.start, &mut out);
+        cursor = cursor.max(sp.end);
+    }
+    scan_comments_in_gap(src, cursor, src.len(), &mut out);
+    out
+}
+
+fn scan_comments_in_gap(src: &str, mut i: usize, end: usize, out: &mut Vec<Span>) {
+    let end = end.min(src.len());
+    while i < end {
+        let rest = &src[i..end];
+        if rest.starts_with("--") || rest.starts_with("//") {
+            let start = i;
+            let len = rest.find('\n').unwrap_or(rest.len());
+            let comment_end = start + rest[..len].trim_end_matches('\r').len();
+            if comment_end > start {
+                out.push(Span::new(start, comment_end));
+            }
+            i = start + len;
+            if i < end && src.as_bytes()[i] == b'\n' {
+                i += 1;
+            }
+        } else if let Some(ch) = rest.chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_leading_and_inline_comments() {
+        let src = "-- leading comment\ndef a : * = *; -- inline comment\n";
+        let job = highlight_sigil(src, true, None, &[], &[]);
+        let comment_sections: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.italics)
+            .map(|s| &job.text[s.byte_range.clone()])
+            .collect();
+        assert_eq!(
+            comment_sections,
+            vec!["-- leading comment", "-- inline comment"]
+        );
+    }
 }

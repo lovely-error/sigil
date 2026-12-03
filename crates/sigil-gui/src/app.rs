@@ -970,7 +970,6 @@ impl SigilApp {
             let idx = self.active_index.min(self.doc.items.len() - 1);
             let item_name = self.doc.items[idx].cached_name.clone();
             let item_section = self.doc.items[idx].section.clone();
-            let leading_comments = extract_leading_comments(&self.doc.items[idx].leading_trivia);
             let item_state = self
                 .states
                 .get(idx)
@@ -1027,25 +1026,6 @@ impl SigilApp {
                     }
                 }
             });
-
-            if !leading_comments.is_empty() {
-                ui.add_space(4.0);
-                egui::Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(110, 140, 120, 18))
-                    .inner_margin(egui::Margin::symmetric(8.0, 4.0))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&leading_comments)
-                                    .monospace()
-                                    .size(12.0)
-                                    .italics()
-                                    .color(Color32::from_rgb(138, 165, 144)),
-                            )
-                            .wrap(),
-                        );
-                    });
-            }
             ui.separator();
 
             // Gather underline spans from current report
@@ -1122,6 +1102,7 @@ impl SigilApp {
 
             if scroll_out.inner {
                 self.doc.update_source(idx, source_buf);
+                self.graph_version = self.graph_version.wrapping_add(1);
                 self.pending_edit_index = Some(idx);
                 self.pending_edit_at = Some(Instant::now() + Duration::from_millis(150));
                 self.pending_downstream_needed = false;
@@ -1981,24 +1962,6 @@ fn render_outline_badge(ui: &mut egui::Ui, kind: StatusBadgeKind) {
             paint_dot(ui, Color32::GRAY, false);
         }
     }
-}
-
-fn extract_leading_comments(trivia: &str) -> String {
-    let mut lines = Vec::new();
-    for line in trivia.lines() {
-        let trimmed = line.trim();
-        let is_section = trimmed
-            .strip_prefix("--")
-            .or_else(|| trimmed.strip_prefix("//"))
-            .is_some_and(|rest| rest.trim_start().starts_with("@section"));
-        if is_section {
-            continue;
-        }
-        if trimmed.starts_with("--") || trimmed.starts_with("//") {
-            lines.push(trimmed);
-        }
-    }
-    lines.join("\n")
 }
 
 fn extract_failed_ref_name(err: &str) -> Option<&str> {

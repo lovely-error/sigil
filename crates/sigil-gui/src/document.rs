@@ -93,9 +93,12 @@ impl ProjectDoc {
                 }
             }
 
-            let leading_trivia = src[cursor..start].to_string();
-            let source = src[start..end].to_string();
-            let section = parse_section_marker(&leading_trivia);
+            let end = absorb_trailing_same_line_comment(src, end, next_start);
+            let raw_gap = &src[cursor..start];
+            let split = split_leading_whitespace_lines(raw_gap);
+            let leading_trivia = raw_gap[..split].to_string();
+            let source = src[cursor + split..end].to_string();
+            let section = parse_section_marker(&source).or_else(|| parse_section_marker(&leading_trivia));
             let kind = match item {
                 SItem::Def(_) => ItemKind::Def,
                 SItem::Rewrite { .. } => ItemKind::Rewrite,
@@ -167,6 +170,8 @@ impl ProjectDoc {
             return;
         };
         it.source = new_src;
+        it.section =
+            parse_section_marker(&it.source).or_else(|| parse_section_marker(&it.leading_trivia));
         if let Ok(parsed) = parse_item(&it.source) {
             it.cached_name = parsed.name().to_string();
             it.kind = match parsed {
@@ -270,41 +275,67 @@ impl ProjectDoc {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let kept_lines: Vec<String> = it
+        let had_trivia_nl = it.leading_trivia.ends_with('\n');
+        let kept_trivia: Vec<String> = it
             .leading_trivia
             .lines()
             .filter(|line| extract_section_from_line(line).is_none())
             .map(|s| s.to_string())
             .collect();
+        let mut rebuilt_trivia = kept_trivia.join("\n");
+        if had_trivia_nl && !rebuilt_trivia.is_empty() && !rebuilt_trivia.ends_with('\n') {
+            rebuilt_trivia.push('\n');
+        }
+        if idx > 0 && rebuilt_trivia.is_empty() {
+            rebuilt_trivia = "\n\n".to_string();
+        }
+        it.leading_trivia = rebuilt_trivia;
 
+        let kept_src: Vec<String> = it
+            .source
+            .lines()
+            .filter(|line| extract_section_from_line(line).is_none())
+            .map(|s| s.to_string())
+            .collect();
+        let body_src = kept_src.join("\n");
         if let Some(ref sec) = cleaned_title {
-            let marker = format!("-- @section {sec}");
-            let mut rebuilt = String::new();
-            for line in &kept_lines {
-                rebuilt.push_str(line);
-                rebuilt.push('\n');
-            }
-            if rebuilt.is_empty() && idx > 0 {
-                rebuilt.push('\n');
-            }
-            rebuilt.push_str(&marker);
-            rebuilt.push('\n');
-            it.leading_trivia = rebuilt;
+            it.source = if body_src.is_empty() {
+                format!("-- @section {sec}\n")
+            } else {
+                format!("-- @section {sec}\n{body_src}")
+            };
         } else {
-            // Preserve trailing newline if trivia originally ended with one.
-            let had_trailing_nl = it.leading_trivia.ends_with('\n');
-            let mut rebuilt = kept_lines.join("\n");
-            if had_trailing_nl && !rebuilt.is_empty() && !rebuilt.ends_with('\n') {
-                rebuilt.push('\n');
-            }
-            if idx > 0 && rebuilt.is_empty() {
-                rebuilt = "\n\n".to_string();
-            }
-            it.leading_trivia = rebuilt;
+            it.source = body_src;
         }
         it.section = cleaned_title;
         self.dirty = true;
     }
+}
+
+fn absorb_trailing_same_line_comment(src: &str, end: usize, next_start: usize) -> usize {
+    if end >= next_start || next_start > src.len() {
+        return end;
+    }
+    let rest = &src[end..next_start];
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    let same_line = rest[..line_end].trim_end_matches('\r');
+    if same_line.contains("--") || same_line.contains("//") {
+        end + same_line.len()
+    } else {
+        end
+    }
+}
+
+fn split_leading_whitespace_lines(gap: &str) -> usize {
+    let mut offset = 0usize;
+    for chunk in gap.split_inclusive('\n') {
+        let stripped = chunk.trim_end_matches(['\r', '\n']);
+        if stripped.chars().any(|c| !c.is_whitespace()) {
+            return offset;
+        }
+        offset += chunk.len();
+    }
+    offset
 }
 
 fn extract_section_from_line(line: &str) -> Option<String> {
@@ -389,5 +420,24 @@ mod tests {
         let next = doc.delete_item(2);
         assert_eq!(next, Some(1));
         assert!(parse_program(&doc.to_source()).is_ok());
+    }
+
+    #[test]
+    fn comments_live_in_editable_source() {
+        let src = "-- Header comment\ndef a : * = *; -- trailing note\n\n-- About b\ndef b : * = *;\n";
+        let mut doc = ProjectDoc::from_source(None, src);
+        assert_eq!(doc.to_source(), src);
+        assert_eq!(doc.items.len(), 2);
+        assert!(doc.items[0].source.starts_with("-- Header comment"));
+        assert!(doc.items[0].source.ends_with("-- trailing note"));
+        assert_eq!(doc.items[1].leading_trivia, "\n\n");
+        assert!(doc.items[1].source.starts_with("-- About b"));
+        assert!(parse_item(&doc.items[0].source).is_ok());
+        assert!(parse_item(&doc.items[1].source).is_ok());
+
+        // Typing `-- @section` directly in the editor updates section metadata live.
+        let edited = format!("-- @section MySection\n{}", doc.items[1].source);
+        doc.update_source(1, edited);
+        assert_eq!(doc.items[1].section.as_deref(), Some("MySection"));
     }
 }
