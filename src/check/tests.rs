@@ -843,6 +843,10 @@ fn audit_gates_reject() {
             "fail_quot_stuck",
             include_str!("../../examples/fail_quot_stuck.sig"),
         ),
+        (
+            "fail_funext_beta",
+            include_str!("../../examples/fail_funext_beta.sig"),
+        ),
     ] {
         let checker = check_program(src).unwrap_or_else(|e| panic!("{name}.sig must parse: {e}"));
         assert!(checker.has_errors(), "{name}.sig must fail");
@@ -2953,4 +2957,44 @@ fn void_irrelevance_holds() {
           \v. id_path (Unit or Unit) (inl () : Unit or Unit);
         "#
     ));
+}
+
+#[test]
+fn funext_beta_examples_rejected_individually() {
+    let src = include_str!("../../examples/fail_funext_beta.sig");
+    let checker = check_program(src).expect("fail_funext_beta.sig must parse");
+    let mut bad_count = 0;
+    for d in &checker.decls {
+        if d.name.starts_with("bad_") {
+            bad_count += 1;
+            assert!(
+                !d.ok,
+                "case '{}' must fail conversion, but checked OK!",
+                d.name
+            );
+            let err = d.error.as_deref().unwrap_or("");
+            assert!(
+                err.contains(":!"),
+                "case '{}' should fail with a conversion mismatch (':!'), got: {err}",
+                d.name
+            );
+        } else {
+            assert!(
+                d.ok,
+                "helper '{}' must check OK, got: {:?}",
+                d.name, d.error
+            );
+        }
+    }
+    assert_eq!(bad_count, 8, "expected all 8 bad_* cases");
+    assert_eq!(checker.rewrites.len(), 1);
+    assert!(checker.rewrite_rules().is_empty());
+    assert!(
+        matches!(
+            checker.rewrites[0].outcome,
+            Err(RewriteReject::Unorientable { .. })
+        ),
+        "expected rewrite happly_fext_prop to be rejected as Unorientable, got: {:?}",
+        checker.rewrites[0].outcome
+    );
 }
