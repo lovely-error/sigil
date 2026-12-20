@@ -493,13 +493,90 @@ fn sigma_pair_duality() {
 }
 
 #[test]
-fn sigma_eta() {
-    // `p ≡ (fst p, snd p)`: type-directed at `Void and Void`.
+fn void_irrelevance_conv() {
+    // Definitional Void irrelevance: any two neutrals convert at type `Void`,
+    // never canonical intros of other types, lambdas, sorts, or type formers.
     let globals = GlobalVals::new();
-    let sig_ty = Value::Sigma {
+    let t = |a: &Value, b: &Value| {
+        conv_at_closed(0, a, b, &Value::Prim(Prim::Void), &mut Vec::new(), &globals)
+    };
+    let v0 = Value::Var(0);
+    let v1 = Value::Var(1);
+    let app = Value::App(Box::new(v0.clone()), Box::new(v1.clone()));
+    let glob = Value::Global(3, vec![]);
+    let fst = Value::Fst(Box::new(v0.clone()));
+    let snd = Value::Snd(Box::new(v1.clone()));
+    // Neutrals: equal at type `Void`.
+    assert!(t(&v0, &v1));
+    assert!(t(&v0, &app));
+    assert!(t(&v0, &glob));
+    assert!(t(&fst, &snd));
+    // Non-neutrals: rejected against neutral and against each other.
+    let lam_pt = eval(
+        &Core::Lam {
+            name: "_".into(),
+            body: Box::new(Core::Prim(Prim::Pt)),
+        },
+        &Vec::new(),
+        &globals,
+    )
+    .unwrap();
+    let non_neutrals = [
+        Value::Prim(Prim::Pt),
+        Value::Inl(Box::new(v0.clone())),
+        Value::Pair(
+            Box::new(Value::Prim(Prim::Pt)),
+            Box::new(Value::Prim(Prim::Pt)),
+        ),
+        lam_pt,
+        Value::Sort(Sort::Star),
+        Value::Prim(Prim::Void),
+        Value::Prim(Prim::Unit),
+    ];
+    for x in &non_neutrals {
+        assert!(!t(&v0, x));
+        assert!(!t(x, &v0));
+        assert!(!t(x, x));
+    }
+    // Interaction with Sigma-eta: two distinct neutrals convert at `Void and Void`.
+    let void_pair_ty = Value::Sigma {
         name: "_".into(),
         dom: Box::new(Value::Prim(Prim::Void)),
         cod: Closure::new(vec![], Core::Prim(Prim::Void)),
+    };
+    let mut vts = vec![Some(void_pair_ty.clone()), Some(void_pair_ty.clone())];
+    let q_eta = Value::Pair(
+        Box::new(Value::Fst(Box::new(v1.clone()))),
+        Box::new(Value::Snd(Box::new(v1.clone()))),
+    );
+    assert!(conv_at_closed(
+        2,
+        &v0,
+        &q_eta,
+        &void_pair_ty,
+        &mut vts,
+        &globals
+    ));
+}
+
+#[test]
+fn sigma_eta() {
+    // `p ≡ (fst p, snd p)`: type-directed at `(Unit or Unit) and (Unit or Unit)`.
+    let globals = GlobalVals::new();
+    let bool_ty = Value::Either(
+        Box::new(Value::Prim(Prim::Unit)),
+        Box::new(Value::Prim(Prim::Unit)),
+    );
+    let sig_ty = Value::Sigma {
+        name: "_".into(),
+        dom: Box::new(bool_ty),
+        cod: Closure::new(
+            vec![],
+            Core::Either(
+                Box::new(Core::Prim(Prim::Unit)),
+                Box::new(Core::Prim(Prim::Unit)),
+            ),
+        ),
     };
     let mut vts = vec![Some(sig_ty.clone()), Some(sig_ty.clone())];
     let p = Value::Var(0);

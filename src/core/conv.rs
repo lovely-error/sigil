@@ -571,9 +571,10 @@ impl<'a> ConvCtx<'a> {
     }
 
     /// Type-directed definitional equality at a known type (`Γ ⊢ a ≡ b : ty`).
-    /// Eta rules (`Unit`, `Sigma`, `Pi`, and small-predicate `PMCT`) fire solely
-    /// from `ty` (never via untyped `None => true` fallbacks). Rolls back any
-    /// universe constraints pushed during a failed comparison.
+    /// Eta/irrelevance rules (`Unit`, `Void`, `Sigma`, `Pi`, and small-predicate
+    /// `PMCT`) fire solely from `ty` (never via untyped `None => true`
+    /// fallbacks). Rolls back any universe constraints pushed during a failed
+    /// comparison.
     pub fn conv_at(
         &mut self,
         level: usize,
@@ -606,6 +607,7 @@ impl<'a> ConvCtx<'a> {
                 let b_ok = matches!(wb, Value::Prim(Prim::Pt)) || is_neutral_value(&wb);
                 a_ok && b_ok
             }
+            Value::Prim(Prim::Void) => is_neutral_value(&wa) && is_neutral_value(&wb),
             Value::Pi { dom, cod, .. } => {
                 if !is_callable_value(&wa) || !is_callable_value(&wb) {
                     false

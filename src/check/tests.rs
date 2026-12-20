@@ -2916,3 +2916,41 @@ fn pmct_eta_unification_with_holes() {
         "#
     ));
 }
+
+#[test]
+fn void_irrelevance_holds() {
+    let prelude = r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> (P a) -> (P b);
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+    "#;
+    ok(&format!(
+        r#"{prelude}
+        def vu : (u:Void) -> (v:Void) -> path Void u v = \u v. id_path Void u;
+        def vabs : (v:Void) -> path Void v (absurd Void v) = \v. id_path Void v;
+        def vabsA : (A:*) -> (u:Void) -> (v:Void) -> path A (absurd A u) (absurd A v) =
+          \A u v. id_path A (absurd A u);
+        def vf : (A:*) -> (f:Void -> A) -> (u:Void) -> (v:Void) -> path A (f u) (f v) =
+          \A f u v. id_path A (f u);
+        def vpair : (p:Void and Void) -> (q:Void and Void) -> path (Void and Void) p q =
+          \p q. id_path (Void and Void) p;
+        def vpmct : (u:Void) -> (v:Void) -> (p:path Void u v) -> (P:Void -> *) -> (x:P u) -> path (P v) (p P x) x =
+          \u v p P x. id_path (P v) x;
+        "#
+    ));
+    // Canonical values of other types remain rejected at `Void`.
+    fails("def bad : Void = ();");
+    // No `Void`-domain function eta rule is added.
+    fails(&format!(
+        r#"{prelude}
+        def bad : (f:Void -> (Unit or Unit)) -> (g:Void -> (Unit or Unit)) -> path (Void -> (Unit or Unit)) f g =
+          \f g. id_path (Void -> (Unit or Unit)) f;
+        "#
+    ));
+    // Irrelevance at `Void` does not collapse distinct canonicals of other types.
+    fails(&format!(
+        r#"{prelude}
+        def bad : (v:Void) -> path (Unit or Unit) (inl () : Unit or Unit) (inr () : Unit or Unit) =
+          \v. id_path (Unit or Unit) (inl () : Unit or Unit);
+        "#
+    ));
+}

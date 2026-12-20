@@ -154,7 +154,10 @@ where the motive must generalize over scrutinee-dependent premises
 
 - `Void : *`, no constructors. `absurd : (A:Type(?a)) -> Void -> A` is a
   stuck-neutral primitive (no iota needed — no canonical scrutinee exists).
-  Level-polymorphic explosion. See `examples/void.sig`.
+  Level-polymorphic explosion. Definitional irrelevance: any two neutrals
+  `u, v : Void` convert type-directedly at type `Void` (`u ≡ v : Void`,
+  mirroring `Unit`-eta; canonical non-neutrals remain rejected and no
+  `Void`-domain function eta is added). See `examples/void.sig`.
 - `Unit : *` with `()` and `unit_rect P b u` (motives at any level,
   iota `b`). `()` infers unambiguously, unlocking closed sum inhabitants
   (`inl ()`). Definitional uniqueness: every neutral `u : Unit` converts

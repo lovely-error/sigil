@@ -74,15 +74,16 @@ still requires.
 Each item: the rule's sound premise, the argument, the enforcement point,
 and the pin.
 
-### Beta, delta, eta (Pi, Sigma, Unit)
+### Beta, delta, eta (Pi, Sigma, Unit) and Void irrelevance
 
 - **Premise**: beta/delta preserve typing (standard application-calculus
-  fact); eta (`Pi`, `Sigma`, `Unit`) is **type-directed**: conversion
-  (`conv_type_m`, `conv_at_m`, `conv_neutral_m`, `src/core.rs`) threads
-  the comparison type through every recursive step, so Unit-eta fires
-  solely at type `Unit`, Pair-eta solely at `Sigma`, and Pi-eta (pushing
-  `Some(dom)` into `var_types`) solely at `Pi` — with no untyped
-  `None => true` fallbacks.
+  fact); eta (`Pi`, `Sigma`, `Unit`) and `Void` irrelevance are
+  **type-directed**: conversion (`conv_type_m`, `conv_at_m`,
+  `conv_neutral_m`, `src/core/conv.rs`) threads the comparison type through
+  every recursive step, so Unit-eta fires solely at type `Unit`, `Void`
+  irrelevance (`u ≡ v : Void` for neutrals) solely at type `Void`, Pair-eta
+  solely at `Sigma`, and Pi-eta (pushing `Some(dom)` into `var_types`)
+  solely at `Pi` — with no untyped `None => true` fallbacks.
 - **Why it holds**: every entry point supplies either type-level
   equality (`conv_type_m`) or a concrete comparison type (`conv_at_m`),
   and failed comparisons roll back any speculative universe constraints
@@ -165,6 +166,11 @@ and the pin.
   applications are stuck-neutral, so evaluation can never manufacture a
   canonical `Void` (✗ `examples/fail_void.sig`). This is the concrete
   form of the consistency claim.
+- **Void irrelevance** (`conv_at`, `src/core/conv.rs`): any two neutrals
+  `u, v : Void` convert at type `Void` (canonical values of other types,
+  lambdas, sorts, and type formers are still rejected, and no `Void`-domain
+  function eta is added). Pinned by `void_irrelevance_conv` and
+  `void_irrelevance_holds`.
 - **Unit eta** (`src/check.rs:107-115`): every neutral `u : Unit`
   converts with `()`. Sound under the conv contract; discharges payload
   equalities that older formulations needed axioms for

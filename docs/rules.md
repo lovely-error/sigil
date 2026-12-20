@@ -223,6 +223,11 @@ def inlDemo : (v:Void) -> (Void or Void) = \v. inl (absurd Void v);
   `Void` value exists to drive iota), so evaluation can never manufacture
   one — consistency is sharply statable: no closed `Void` term exists by
   construction (`examples/void.sig`, ✗ `fail_void.sig`).
+- **Definitional irrelevance** (`conv_at` `src/core/conv.rs`): any two
+  neutral expressions convert at type `Void` (`u ≡ v : Void`). This rule is
+  strictly type-directed (mirroring `Unit`-eta) — canonical values of other
+  types, sorts, lambdas, and type formers remain rejected at `Void`, and no
+  `Void`-domain function eta rule is added.
 
 ```sigil
 def exfalso : (A:*) -> Void -> A = \A v. absurd A v;
