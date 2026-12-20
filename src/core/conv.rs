@@ -10,14 +10,18 @@ use super::prim::prim_conv_type;
 use crate::levels::{Constraint, Level, Rel, Sort};
 use crate::meta::{contains_meta, free_levels_value};
 
+/// Maximum nesting depth for recursive endpoint checks inside `is_pmct_eta_type`.
+/// Sequential PMCT transport chains do not decrement this budget.
+pub const PMCT_NESTING_LIMIT: u8 = 8;
+
 /// Shared context for type-directed NbE conversion (`globals`, metavariable
-/// lookup, fuel budget, collected universe constraints, and PMCT eta toggle).
+/// lookup, fuel budget, collected universe constraints, and PMCT eta budget).
 pub struct ConvCtx<'a> {
     pub globals: &'a GlobalVals,
     pub metas: MetaLookup<'a>,
     pub fuel: &'a mut u32,
     pub ucs: &'a mut Vec<Constraint>,
-    pub allow_pmct: bool,
+    pub pmct_budget: u8,
 }
 
 impl<'a> ConvCtx<'a> {
@@ -28,12 +32,28 @@ impl<'a> ConvCtx<'a> {
         ucs: &'a mut Vec<Constraint>,
         allow_pmct: bool,
     ) -> Self {
+        Self::with_pmct_budget(
+            globals,
+            metas,
+            fuel,
+            ucs,
+            if allow_pmct { PMCT_NESTING_LIMIT } else { 0 },
+        )
+    }
+
+    fn with_pmct_budget(
+        globals: &'a GlobalVals,
+        metas: MetaLookup<'a>,
+        fuel: &'a mut u32,
+        ucs: &'a mut Vec<Constraint>,
+        pmct_budget: u8,
+    ) -> Self {
         Self {
             globals,
             metas,
             fuel,
             ucs,
-            allow_pmct,
+            pmct_budget,
         }
     }
 
@@ -58,10 +78,42 @@ impl<'a> ConvCtx<'a> {
         var_types: &[Option<Value>],
         depth: u32,
     ) -> Result<bool, EvalError> {
-        if depth > DEPTH_LIMIT || contains_meta(ty) {
+        if depth > DEPTH_LIMIT || self.pmct_budget == 0 || contains_meta(ty) {
             return Ok(false);
         }
-        let ty = self.eval_ctx().whnf(ty)?;
+        let wty = self.eval_ctx().whnf(ty)?;
+        if contains_meta(&wty) || (!matches!(wty, Value::Pi { .. }) && !may_be_pmct(&wty)) {
+            return Ok(false);
+        }
+        let mut local_ucs = Vec::new();
+        let eq = {
+            let mut sub = ConvCtx::with_pmct_budget(
+                self.globals,
+                self.metas,
+                self.fuel,
+                &mut local_ucs,
+                self.pmct_budget - 1,
+            );
+            sub.is_pmct_eta_type_inner(&wty, level, var_types, depth)?
+        };
+        if eq {
+            self.ucs.extend(local_ucs);
+        }
+        Ok(eq)
+    }
+
+    fn is_pmct_eta_type_inner(
+        &mut self,
+        wty: &Value,
+        level: usize,
+        var_types: &[Option<Value>],
+        depth: u32,
+    ) -> Result<bool, EvalError> {
+        let ty = if may_be_pmct(wty) {
+            self.norm_for_conv(wty, level, var_types, depth + 1)?
+        } else {
+            wty.clone()
+        };
         if contains_meta(&ty) {
             return Ok(false);
         }
@@ -73,26 +125,48 @@ impl<'a> ConvCtx<'a> {
         else {
             return Ok(false);
         };
-        let pdom = self.eval_ctx().whnf(&pdom)?;
+        let pdom_w = self.eval_ctx().whnf(&pdom)?;
+        let pdom = if may_be_pmct(&pdom_w) {
+            self.norm_for_conv(&pdom_w, level, var_types, depth + 1)?
+        } else {
+            pdom_w
+        };
         let Value::Pi {
+            name: pdom_name,
             dom: t_dom,
             cod: pdom_cod,
-            ..
         } = pdom
         else {
             return Ok(false);
         };
-        let sort = self
-            .eval_ctx()
-            .apply_closure(&pdom_cod, Value::Var(level), EVAL_DEPTH_LIMIT)?;
-        let sort = self.eval_ctx().whnf(&sort)?;
+        let sort_raw =
+            self.eval_ctx()
+                .apply_closure(&pdom_cod, Value::Var(level), EVAL_DEPTH_LIMIT)?;
+        let sort_w = self.eval_ctx().whnf(&sort_raw)?;
+        let sort = if !matches!(sort_w, Value::Sort(Sort::Star)) && may_be_pmct(&sort_w) {
+            let vt = extend_var_types(var_types, level, &[(*t_dom).clone()]);
+            self.norm_for_conv(&sort_w, level + 1, &vt, depth + 1)?
+        } else {
+            sort_w
+        };
         if !matches!(sort, Value::Sort(Sort::Star)) {
             return Ok(false);
         }
-        let body =
+        let body_raw =
             self.eval_ctx()
                 .apply_closure(&outer_cod, Value::Var(level), EVAL_DEPTH_LIMIT)?;
-        let body = self.eval_ctx().whnf(&body)?;
+        let body_w = self.eval_ctx().whnf(&body_raw)?;
+        let body = if !matches!(body_w, Value::Pi { .. }) && may_be_pmct(&body_w) {
+            let pdom_ty = Value::Pi {
+                name: pdom_name.clone(),
+                dom: t_dom.clone(),
+                cod: pdom_cod.clone(),
+            };
+            let vt = extend_var_types(var_types, level, &[pdom_ty]);
+            self.norm_for_conv(&body_w, level + 1, &vt, depth + 1)?
+        } else {
+            body_w
+        };
         let Value::Pi {
             dom,
             cod: inner_cod,
@@ -101,17 +175,44 @@ impl<'a> ConvCtx<'a> {
         else {
             return Ok(false);
         };
-        let dom = self.eval_ctx().whnf(&dom)?;
+        let dom_w = self.eval_ctx().whnf(&dom)?;
+        let dom = if !matches!(&dom_w, Value::App(h, _) if matches!(h.as_ref(), Value::Var(i) if *i == level))
+            && may_be_pmct(&dom_w)
+        {
+            let pdom_ty = Value::Pi {
+                name: pdom_name.clone(),
+                dom: t_dom.clone(),
+                cod: pdom_cod.clone(),
+            };
+            let vt = extend_var_types(var_types, level, &[pdom_ty]);
+            self.norm_for_conv(&dom_w, level + 1, &vt, depth + 1)?
+        } else {
+            dom_w
+        };
         let Value::App(head, arg) = dom else {
             return Ok(false);
         };
         if !matches!(head.as_ref(), Value::Var(i) if *i == level) {
             return Ok(false);
         }
-        let result =
+        let result_raw =
             self.eval_ctx()
                 .apply_closure(&inner_cod, Value::Var(level + 1), EVAL_DEPTH_LIMIT)?;
-        let result = self.eval_ctx().whnf(&result)?;
+        let result_w = self.eval_ctx().whnf(&result_raw)?;
+        let result = if !matches!(&result_w, Value::App(h, _) if matches!(h.as_ref(), Value::Var(i) if *i == level))
+            && may_be_pmct(&result_w)
+        {
+            let pdom_ty = Value::Pi {
+                name: pdom_name,
+                dom: t_dom.clone(),
+                cod: pdom_cod,
+            };
+            let dom_ty = Value::App(head, arg.clone());
+            let vt = extend_var_types(var_types, level, &[pdom_ty, dom_ty]);
+            self.norm_for_conv(&result_w, level + 2, &vt, depth + 1)?
+        } else {
+            result_w
+        };
         let Value::App(head2, arg2) = result else {
             return Ok(false);
         };
@@ -125,16 +226,73 @@ impl<'a> ConvCtx<'a> {
                 return Ok(false);
             }
         }
-        let mut local_types = var_types.to_vec();
-        let mut local_ucs = Vec::new();
-        let eq = {
-            let mut sub = ConvCtx::new(self.globals, self.metas, self.fuel, &mut local_ucs, false);
-            sub.conv_at(level, &arg, &arg2, &t_dom, &mut local_types, depth + 1)?
-        };
-        if eq {
-            self.ucs.extend(local_ucs);
+        let mut local_types = extend_var_types(var_types, level, &[]);
+        self.conv_at(level, &arg, &arg2, &t_dom, &mut local_types, depth + 1)
+    }
+
+    /// Synthesize the type of a neutral value, normalizing intermediate `Pi`/`Sigma`
+    /// type heads via `norm_for_conv` so PMCT-reduced type families expose their shape.
+    pub fn value_type_norm(
+        &mut self,
+        v: &Value,
+        level: usize,
+        var_types: &[Option<Value>],
+        depth: u32,
+    ) -> Result<Option<Value>, EvalError> {
+        if depth > DEPTH_LIMIT {
+            return Ok(None);
         }
-        Ok(eq)
+        match v {
+            Value::Var(i) => Ok(var_types.get(*i).cloned().flatten()),
+            Value::Global(g, inst) => Ok(self.globals.type_of(*g, inst)),
+            Value::Meta { id, spine, .. } => match (self.metas)(*id, spine) {
+                Some(resolved) => self.value_type_norm(&resolved, level, var_types, depth + 1),
+                None => Ok(None),
+            },
+            Value::Prim(p) => Ok(prim_conv_type(*p)),
+            Value::App(f, a) => {
+                let Some(ft) = self.value_type_norm(f, level, var_types, depth + 1)? else {
+                    return Ok(None);
+                };
+                let ft = self.norm_for_conv(&ft, level, var_types, depth + 1)?;
+                match ft {
+                    Value::Pi { cod, .. } => Ok(Some(self.eval_ctx().apply_closure(
+                        &cod,
+                        (**a).clone(),
+                        EVAL_DEPTH_LIMIT,
+                    )?)),
+                    _ => Ok(None),
+                }
+            }
+            Value::Fst(p) => {
+                let Some(pt) = self.value_type_norm(p, level, var_types, depth + 1)? else {
+                    return Ok(None);
+                };
+                let pt = self.norm_for_conv(&pt, level, var_types, depth + 1)?;
+                match pt {
+                    Value::Sigma { dom, .. } => Ok(Some((*dom).clone())),
+                    _ => Ok(None),
+                }
+            }
+            Value::Snd(p) => {
+                let Some(pt) = self.value_type_norm(p, level, var_types, depth + 1)? else {
+                    return Ok(None);
+                };
+                let pt = self.norm_for_conv(&pt, level, var_types, depth + 1)?;
+                match pt {
+                    Value::Sigma { cod, .. } => {
+                        let fst = Value::Fst(Box::new(p.as_ref().clone()));
+                        Ok(Some(self.eval_ctx().apply_closure(
+                            &cod,
+                            fst,
+                            EVAL_DEPTH_LIMIT,
+                        )?))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     fn pmct_eta_step(
@@ -144,30 +302,10 @@ impl<'a> ConvCtx<'a> {
         var_types: &[Option<Value>],
         depth: u32,
     ) -> Result<Option<Value>, EvalError> {
-        if depth > DEPTH_LIMIT || !may_be_pmct(v) {
+        if depth > DEPTH_LIMIT || self.pmct_budget == 0 || !may_be_pmct(v) {
             return Ok(None);
         }
-        match v {
-            Value::Fst(p) => {
-                if let Some(p2) = self.pmct_eta_step(p, level, var_types, depth + 1)? {
-                    let pw = self.eval_ctx().whnf(&p2)?;
-                    return Ok(Some(match pw {
-                        Value::Pair(a, _) => *a,
-                        other => Value::Fst(Box::new(other)),
-                    }));
-                }
-            }
-            Value::Snd(p) => {
-                if let Some(p2) = self.pmct_eta_step(p, level, var_types, depth + 1)? {
-                    let pw = self.eval_ctx().whnf(&p2)?;
-                    return Ok(Some(match pw {
-                        Value::Pair(_, b) => *b,
-                        other => Value::Snd(Box::new(other)),
-                    }));
-                }
-            }
-            _ => {}
-        }
+        let ucs_ckpt = self.ucs.len();
         let mut head = v;
         let mut args: Vec<&Value> = Vec::new();
         while let Value::App(f, a) = head {
@@ -175,47 +313,116 @@ impl<'a> ConvCtx<'a> {
             head = f.as_ref();
         }
         args.reverse();
-        let Some(mut pref_ty) = value_type(head, var_types, &mut self.eval_ctx(), depth + 1)?
-        else {
-            return Ok(None);
-        };
-        for i in 0..=args.len() {
-            if self.is_pmct_eta_type(&pref_ty, level, var_types, depth + 1)? {
-                let rest = &args[i..];
-                return match rest.len() {
-                    0 => Ok(Some(identity_value(2))),
-                    1 => Ok(Some(identity_value(1))),
-                    _ => {
-                        let mut cur = rest[1].clone();
-                        for extra in &rest[2..] {
+
+        // Step A: Prefix PMCT eta along the application spine.
+        if let Some(mut pref_ty) = self.value_type_norm(head, level, var_types, depth + 1)? {
+            for i in 0..=args.len() {
+                if self.is_pmct_eta_type(&pref_ty, level, var_types, depth + 1)? {
+                    let rest = &args[i..];
+                    return match rest.len() {
+                        0 => Ok(Some(identity_value(2))),
+                        1 => Ok(Some(identity_value(1))),
+                        _ => {
+                            let mut cur = rest[1].clone();
+                            for extra in &rest[2..] {
+                                cur = self.eval_ctx().do_apply(
+                                    cur,
+                                    (*extra).clone(),
+                                    EVAL_DEPTH_LIMIT,
+                                )?;
+                            }
+                            Ok(Some(cur))
+                        }
+                    };
+                }
+                if i < args.len() {
+                    let ft = self.norm_for_conv(&pref_ty, level, var_types, depth + 1)?;
+                    match ft {
+                        Value::Pi { cod, .. } => {
+                            pref_ty = self.eval_ctx().apply_closure(
+                                &cod,
+                                args[i].clone(),
+                                EVAL_DEPTH_LIMIT,
+                            )?;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        // Step B: Projection head (bare `fst p` / `snd p` and applied `(fst p) a...`).
+        match head {
+            Value::Fst(p) => {
+                let pw0 = self.eval_ctx().whnf(p)?;
+                if let Some(p2) = self.pmct_eta_step(&pw0, level, var_types, depth + 1)? {
+                    let pw = self.eval_ctx().whnf(&p2)?;
+                    let mut cur = match pw {
+                        Value::Pair(a, _) => *a,
+                        other => Value::Fst(Box::new(other)),
+                    };
+                    for extra in &args {
+                        cur = self
+                            .eval_ctx()
+                            .do_apply(cur, (*extra).clone(), EVAL_DEPTH_LIMIT)?;
+                    }
+                    return Ok(Some(cur));
+                }
+            }
+            Value::Snd(p) => {
+                let pw0 = self.eval_ctx().whnf(p)?;
+                if let Some(p2) = self.pmct_eta_step(&pw0, level, var_types, depth + 1)? {
+                    let pw = self.eval_ctx().whnf(&p2)?;
+                    let mut cur = match pw {
+                        Value::Pair(_, b) => *b,
+                        other => Value::Snd(Box::new(other)),
+                    };
+                    for extra in &args {
+                        cur = self
+                            .eval_ctx()
+                            .do_apply(cur, (*extra).clone(), EVAL_DEPTH_LIMIT)?;
+                    }
+                    return Ok(Some(cur));
+                }
+            }
+            _ => {}
+        }
+
+        // Step C: Eliminator scrutinee normalization (only when the scrutinee
+        // itself reduces by a PMCT eta step).
+        if let Value::Prim(p) = head {
+            if let Some(scrut_idx) = elim_scrutinee_index(*p) {
+                if args.len() > scrut_idx {
+                    let scrut_whnf = self.eval_ctx().whnf(args[scrut_idx])?;
+                    if let Some(new_scrut) =
+                        self.pmct_eta_step(&scrut_whnf, level, var_types, depth + 1)?
+                    {
+                        let mut cur = Value::Prim(*p);
+                        for a in &args[..scrut_idx] {
+                            cur = Value::App(Box::new(cur), Box::new((*a).clone()));
+                        }
+                        cur = self.eval_ctx().do_apply(cur, new_scrut, EVAL_DEPTH_LIMIT)?;
+                        for extra in &args[scrut_idx + 1..] {
                             cur = self.eval_ctx().do_apply(
                                 cur,
                                 (*extra).clone(),
                                 EVAL_DEPTH_LIMIT,
                             )?;
                         }
-                        Ok(Some(cur))
+                        return Ok(Some(cur));
                     }
-                };
-            }
-            if i < args.len() {
-                let ft = self.eval_ctx().whnf(&pref_ty)?;
-                match ft {
-                    Value::Pi { cod, .. } => {
-                        pref_ty = self.eval_ctx().apply_closure(
-                            &cod,
-                            args[i].clone(),
-                            EVAL_DEPTH_LIMIT,
-                        )?;
-                    }
-                    _ => break,
                 }
             }
         }
+
+        self.ucs.truncate(ucs_ckpt);
         Ok(None)
     }
 
-    fn norm_for_conv(
+    /// Normalize a value to WHNF followed by type-directed PMCT eta steps
+    /// (including projection heads and eliminator scrutinees) while fuel and
+    /// `pmct_budget` allow.
+    pub fn norm_for_conv(
         &mut self,
         v: &Value,
         level: usize,
@@ -223,7 +430,7 @@ impl<'a> ConvCtx<'a> {
         depth: u32,
     ) -> Result<Value, EvalError> {
         let mut cur = self.eval_ctx().whnf(v)?;
-        if !self.allow_pmct {
+        if self.pmct_budget == 0 || !may_be_pmct(&cur) {
             return Ok(cur);
         }
         loop {
@@ -235,6 +442,9 @@ impl<'a> ConvCtx<'a> {
             if let Some(next) = self.pmct_eta_step(&cur, level, var_types, depth)? {
                 *self.fuel = self.fuel.saturating_sub(1);
                 cur = self.eval_ctx().whnf(&next)?;
+                if !may_be_pmct(&cur) {
+                    break;
+                }
             } else {
                 break;
             }
@@ -384,7 +594,7 @@ impl<'a> ConvCtx<'a> {
         let ucs_ckpt = self.ucs.len();
         let mut scratch = Vec::new();
         let var_types = ensure_var_types(level, var_types, &mut scratch);
-        let wty = self.eval_ctx().whnf(ty)?;
+        let wty = self.norm_for_conv(ty, level, var_types, depth)?;
         if matches!(wty, Value::Sort(_)) {
             return self.conv_type(level, a, b, var_types, depth + 1);
         }
@@ -399,7 +609,7 @@ impl<'a> ConvCtx<'a> {
             Value::Pi { dom, cod, .. } => {
                 if !is_callable_value(&wa) || !is_callable_value(&wb) {
                     false
-                } else if (self.allow_pmct
+                } else if (self.pmct_budget > 0
                     && self.is_pmct_eta_type(&wty, level, var_types, depth + 1)?)
                     || (!matches!(wa, Value::Lam { .. })
                         && !matches!(wb, Value::Lam { .. })
@@ -547,7 +757,7 @@ impl<'a> ConvCtx<'a> {
             (Value::Prim(p1), Value::Prim(p2)) if p1 == p2 => prim_conv_type(*p1),
             (Value::App(f1, a1), Value::App(f2, a2)) => {
                 match self.conv_neutral(level, f1, f2, var_types, depth + 1)? {
-                    Some(fty) => match self.eval_ctx().whnf(&fty)? {
+                    Some(fty) => match self.norm_for_conv(&fty, level, var_types, depth + 1)? {
                         Value::Pi { dom, cod, .. } => {
                             if self.conv_at(level, a1, a2, &dom, var_types, depth + 1)? {
                                 Some(self.eval_ctx().apply_closure(
@@ -566,7 +776,7 @@ impl<'a> ConvCtx<'a> {
             }
             (Value::Fst(p1), Value::Fst(p2)) => {
                 match self.conv_neutral(level, p1, p2, var_types, depth + 1)? {
-                    Some(pty) => match self.eval_ctx().whnf(&pty)? {
+                    Some(pty) => match self.norm_for_conv(&pty, level, var_types, depth + 1)? {
                         Value::Sigma { dom, .. } => Some(*dom),
                         _ => None,
                     },
@@ -575,7 +785,7 @@ impl<'a> ConvCtx<'a> {
             }
             (Value::Snd(p1), Value::Snd(p2)) => {
                 match self.conv_neutral(level, p1, p2, var_types, depth + 1)? {
-                    Some(pty) => match self.eval_ctx().whnf(&pty)? {
+                    Some(pty) => match self.norm_for_conv(&pty, level, var_types, depth + 1)? {
                         Value::Sigma { cod, .. } => {
                             let fst1 = Value::Fst(p1.clone());
                             Some(
@@ -692,11 +902,45 @@ fn identity_value(arity: usize) -> Value {
     eval(&term, &Vec::new(), &GlobalVals::new()).expect("closed identity evaluates")
 }
 
+fn elim_scrutinee_index(p: Prim) -> Option<usize> {
+    match p {
+        Prim::SigRect => Some(4),
+        Prim::EitherRect => Some(5),
+        Prim::UnitRect => Some(2),
+        Prim::QuotLift | Prim::QuotInd => Some(5),
+        Prim::WRect => Some(4),
+        _ => None,
+    }
+}
+
 fn may_be_pmct(v: &Value) -> bool {
-    matches!(
-        v,
-        Value::Var(_) | Value::Global(_, _) | Value::App(_, _) | Value::Fst(_) | Value::Snd(_)
-    )
+    match v {
+        Value::Var(_) | Value::Global(_, _) | Value::Fst(_) | Value::Snd(_) => true,
+        Value::App(f, _) => {
+            let mut head = f.as_ref();
+            while let Value::App(inner, _) = head {
+                head = inner.as_ref();
+            }
+            !matches!(head, Value::Prim(Prim::W | Prim::Sup) | Value::Meta { .. })
+        }
+        _ => false,
+    }
+}
+
+fn extend_var_types(
+    var_types: &[Option<Value>],
+    level: usize,
+    extra: &[Value],
+) -> Vec<Option<Value>> {
+    let mut out = Vec::with_capacity(level + extra.len());
+    out.extend(var_types.iter().take(level).cloned());
+    while out.len() < level {
+        out.push(None);
+    }
+    for v in extra {
+        out.push(Some(v.clone()));
+    }
+    out
 }
 
 fn is_neutral_value(v: &Value) -> bool {

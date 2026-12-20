@@ -98,7 +98,7 @@ impl Checker {
                     match existing_ty {
                         Some(ety) => {
                             let mut fuel = FUEL_LIMIT;
-                            if !matches!(self.whnf(&ety, &mut fuel)?, Value::Sort(_)) {
+                            if !matches!(self.norm_head(&ety, ctx, &mut fuel)?, Value::Sort(_)) {
                                 return Err(CheckError::new(format!(
                                     "hole `_` at {} is used as a type, but has non-sort type {}",
                                     self.hole_loc(*span),
@@ -120,7 +120,7 @@ impl Checker {
 
     pub(super) fn infer_sort_value(&mut self, v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let w = self.whnf(v, &mut fuel)?;
+        let w = self.norm_head(v, ctx, &mut fuel)?;
         match w {
             // Axioms: `* : Type0`; `Type(n) : Type(n+1)`; `Type(?a)` gets a
             // fresh successor with `?a < ?m` (no symbolic successors).
@@ -176,7 +176,7 @@ impl Checker {
                 let c = self.quote(ctx.len(), &w, &mut fuel2)?;
                 let tty = self.infer(&c, ctx)?;
                 let mut fuel3 = FUEL_LIMIT;
-                match self.whnf(&tty, &mut fuel3)? {
+                match self.norm_head(&tty, ctx, &mut fuel3)? {
                     Value::Sort(s) => Ok(s),
                     _ => Err(CheckError::new(format!(
                         "expected a type (in `*` or a `Type` level), got {} : {}",
@@ -207,7 +207,7 @@ impl Checker {
 
     pub(super) fn is_type_value(&mut self, v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
         let mut fuel = FUEL_LIMIT;
-        if let Ok(Value::Sort(s)) = self.whnf(v, &mut fuel) {
+        if let Ok(Value::Sort(s)) = self.norm_head(v, ctx, &mut fuel) {
             if let Sort::Type(Level::Const(n)) = s {
                 n.checked_add(1)
                     .ok_or_else(|| CheckError::new("universe level overflow".to_string()))?;
@@ -470,7 +470,7 @@ impl Checker {
             Core::App(f, a) => {
                 let fty = self.infer(f, ctx)?;
                 let mut fuel = FUEL_LIMIT;
-                let w = self.whnf(&fty, &mut fuel)?;
+                let w = self.norm_head(&fty, ctx, &mut fuel)?;
                 match w {
                     Value::Pi { dom, cod, .. } => {
                         // Full `W A B` spine: only check if `f`'s codomain can be a `Sort`
@@ -570,7 +570,7 @@ impl Checker {
         }
         let pty = self.infer(p, ctx)?;
         let mut fuel = FUEL_LIMIT;
-        match self.whnf(&pty, &mut fuel)? {
+        match self.norm_head(&pty, ctx, &mut fuel)? {
             Value::Sigma { dom, .. } => Ok((*dom).clone()),
             _ => Err(CheckError::new(format!(
                 "fst expects a pair value; {} has type {}",
@@ -590,7 +590,7 @@ impl Checker {
         }
         let pty = self.infer(p, ctx)?;
         let mut fuel = FUEL_LIMIT;
-        match self.whnf(&pty, &mut fuel)? {
+        match self.norm_head(&pty, ctx, &mut fuel)? {
             Value::Sigma { cod, .. } => {
                 let fst_v = self.eval(&Core::Fst(Box::new(p.clone())), &ctx.values)?;
                 self.apply_closure(&cod, fst_v).map_err(CheckError::from)
@@ -695,7 +695,7 @@ impl Checker {
         // Lambdas against Pi (introduce a fresh var).
         if let Core::Lam { name, body } = val {
             let mut fuel = FUEL_LIMIT;
-            let w = self.whnf(expected, &mut fuel)?;
+            let w = self.norm_head(expected, ctx, &mut fuel)?;
             match w {
                 Value::Pi {
                     name: pi_name,
@@ -753,10 +753,12 @@ impl Checker {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         let mut fuel_inf = FUEL_LIMIT;
-                        let inferred_is_sort =
-                            matches!(self.whnf(&inferred, &mut fuel_inf)?, Value::Sort(_));
+                        let inferred_is_sort = matches!(
+                            self.norm_head(&inferred, ctx, &mut fuel_inf)?,
+                            Value::Sort(_)
+                        );
                         let mut fuel_exp = FUEL_LIMIT;
-                        match self.whnf(expected, &mut fuel_exp)? {
+                        match self.norm_head(expected, ctx, &mut fuel_exp)? {
                             Value::Sort(s)
                                 if !contains_meta(&inferred)
                                     && (!inferred_is_sort || !contains_meta_core(val)) =>
@@ -781,7 +783,7 @@ impl Checker {
             _ => {}
         }
         let mut fuel = FUEL_LIMIT;
-        let exp = self.whnf(expected, &mut fuel)?;
+        let exp = self.norm_head(expected, ctx, &mut fuel)?;
         match &exp {
             Value::Sort(s) => {
                 let actual = self.infer_sort(val, ctx)?;
@@ -843,9 +845,9 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<bool, CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let wi = self.whnf(inferred, &mut fuel)?;
+        let wi = self.norm_head(inferred, ctx, &mut fuel)?;
         let mut fuel2 = FUEL_LIMIT;
-        let we = self.whnf(expected, &mut fuel2)?;
+        let we = self.norm_head(expected, ctx, &mut fuel2)?;
         match (wi, we) {
             (Value::Sort(a), Value::Sort(b)) => Ok(self.require_sort_le(&a, &b).is_ok()),
             (
@@ -901,7 +903,7 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<(), CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let exp = self.whnf(expected, &mut fuel)?;
+        let exp = self.norm_head(expected, ctx, &mut fuel)?;
         match &exp {
             Value::Sigma { dom, cod, .. } => {
                 let (dom, cod) = (dom.clone(), cod.clone());
@@ -933,7 +935,7 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<(), CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let exp = self.whnf(expected, &mut fuel)?;
+        let exp = self.norm_head(expected, ctx, &mut fuel)?;
         match &exp {
             Value::Either(l, r) => {
                 let side = if is_left { l } else { r };
@@ -964,7 +966,7 @@ impl Checker {
         ctx: &Ctx,
     ) -> Result<(), CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let exp = self.whnf(expected, &mut fuel)?;
+        let exp = self.norm_head(expected, ctx, &mut fuel)?;
         match &exp {
             Value::Quotient(dom, _) => self.check(payload, dom, ctx),
             _ => {

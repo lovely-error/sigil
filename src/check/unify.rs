@@ -135,6 +135,38 @@ impl Checker {
         }
     }
 
+    /// Normalize and zonk a value through WHNF and PMCT eta steps until it is
+    /// no longer an assigned `Meta` at head.
+    pub(super) fn zonk_norm_head(
+        &mut self,
+        v: &Value,
+        ctx: &Ctx,
+        level: usize,
+        fuel: &mut u32,
+    ) -> Result<Value, CheckError> {
+        let mut cur = self.zonk_whnf(v, fuel)?;
+        loop {
+            if !matches!(
+                cur,
+                Value::Var(_)
+                    | Value::Global(_, _)
+                    | Value::App(_, _)
+                    | Value::Fst(_)
+                    | Value::Snd(_)
+            ) {
+                return Ok(cur);
+            }
+            let next = self.norm_head_at(&cur, ctx, level, fuel)?;
+            let z = self.zonk_whnf(&next, fuel)?;
+            if matches!(&next, Value::Meta { id, .. } if self.metas.get(id).is_some_and(|e| e.assigned.is_some()))
+            {
+                cur = z;
+                continue;
+            }
+            return Ok(z);
+        }
+    }
+
     /// One type-directed unification step between elaborated values.
     pub(super) fn unify_inner(
         &mut self,
@@ -144,11 +176,27 @@ impl Checker {
         ctx: &Ctx,
         level: usize,
     ) -> Result<UOut, CheckError> {
+        let ucons_ckpt = self.ucons.len();
+        let res = self.unify_inner_body(a, b, ty, ctx, level);
+        if matches!(res, Ok(UOut::Mismatch)) {
+            self.ucons.truncate(ucons_ckpt);
+        }
+        res
+    }
+
+    fn unify_inner_body(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        ty: Option<&Value>,
+        ctx: &Ctx,
+        level: usize,
+    ) -> Result<UOut, CheckError> {
         let mut fuel = FUEL_LIMIT;
-        let wa = self.zonk_whnf(a, &mut fuel)?;
-        let wb = self.zonk_whnf(b, &mut fuel)?;
+        let wa = self.zonk_norm_head(a, ctx, level, &mut fuel)?;
+        let wb = self.zonk_norm_head(b, ctx, level, &mut fuel)?;
         let wty_opt = match ty {
-            Some(t) => Some(self.zonk_whnf(t, &mut fuel)?),
+            Some(t) => Some(self.zonk_norm_head(t, ctx, level, &mut fuel)?),
             None => None,
         };
         // Flex cases (at least one side a stuck unknown after zonk+whnf).
@@ -260,7 +308,10 @@ impl Checker {
                         Err(e) => Err(CheckError::from(e)),
                     };
                 }
-                if matches!((&wa, &wb), (Value::Prim(Prim::Pt), Value::Prim(Prim::Pt))) {
+                if matches!((&wa, &wb), (Value::Prim(Prim::Pt), Value::Prim(Prim::Pt)))
+                    || matches!((&wa, &wb), (Value::Var(x), Value::Var(y)) if x == y)
+                    || matches!((&wa, &wb), (Value::Prim(p1), Value::Prim(p2)) if p1 == p2)
+                {
                     return Ok(UOut::Eq);
                 }
                 let syn = match self.synth_value_type(&wa, ctx, level)? {
@@ -435,7 +486,9 @@ impl Checker {
                         let zf1 = self.zonk_value(f1)?;
                         if let Some(fty) = self.synth_value_type(&zf1, ctx, level)? {
                             let mut fuel_f = FUEL_LIMIT;
-                            if let Value::Pi { dom, .. } = self.zonk_whnf(&fty, &mut fuel_f)? {
+                            if let Value::Pi { dom, .. } =
+                                self.zonk_norm_head(&fty, ctx, level, &mut fuel_f)?
+                            {
                                 return self.unify_inner(
                                     a1.as_ref(),
                                     a2.as_ref(),
@@ -986,7 +1039,7 @@ impl Checker {
             return self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx);
         }
         let mut fuel = FUEL_LIMIT;
-        let exp = self.whnf(expected, &mut fuel)?;
+        let exp = self.norm_head(expected, ctx, &mut fuel)?;
         match &exp {
             Value::Prim(Prim::Unit) => {
                 self.ensure_meta(id, span, Some(expected.clone()), ctx.len(), ctx)?;

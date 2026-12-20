@@ -646,7 +646,7 @@ impl Checker {
             }
         };
         let mut fuel_body = FUEL_LIMIT;
-        match self.whnf(&body_ty, &mut fuel_body) {
+        match self.norm_head(&body_ty, &ctx, &mut fuel_body) {
             Ok(Value::Sort(_)) => {}
             Ok(_) => {
                 self.urollback(&ckpt);

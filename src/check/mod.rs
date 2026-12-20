@@ -166,8 +166,8 @@ pub use query::{ScratchpadOutput, ScratchpadQuery};
 
 use crate::core::{
     eval_m, pretty_core, pretty_core_display, pretty_value_display, quote, quote_m,
-    subst_level_value, subst_vars_value, value_type, whnf_m, Closure, ConvCtx, Core, Env, EvalCtx,
-    EvalError, GlobalVals, RewriteReject, RewriteTable, Sort, Value, DEPTH_LIMIT, FUEL_LIMIT,
+    subst_level_value, subst_vars_value, whnf_m, Closure, ConvCtx, Core, Env, EvalError,
+    GlobalVals, RewriteReject, RewriteTable, Sort, Value, DEPTH_LIMIT, FUEL_LIMIT,
 };
 use crate::levels::{subst_level_constraint, Constraint, Level, LevelSupply};
 use crate::lexer::{line_col, Span};
@@ -708,6 +708,31 @@ impl Checker {
         )
     }
 
+    fn norm_head(&mut self, v: &Value, ctx: &Ctx, fuel: &mut u32) -> Result<Value, EvalError> {
+        self.norm_head_at(v, ctx, ctx.len(), fuel)
+    }
+
+    fn norm_head_at(
+        &mut self,
+        v: &Value,
+        ctx: &Ctx,
+        level: usize,
+        fuel: &mut u32,
+    ) -> Result<Value, EvalError> {
+        let w = self.whnf(v, fuel)?;
+        if !matches!(
+            w,
+            Value::Var(_) | Value::Global(_, _) | Value::App(_, _) | Value::Fst(_) | Value::Snd(_)
+        ) {
+            return Ok(w);
+        }
+        let var_types = ctx.conv_types(level);
+        let metas = &self.metas;
+        let lookup = |id, sp: &[Value]| resolve_meta(metas, id, sp);
+        let mut conv = ConvCtx::new(&self.gvals, &lookup, fuel, &mut self.ucons, true);
+        conv.norm_for_conv(&w, level, &var_types, 0)
+    }
+
     fn quote(&self, level: usize, v: &Value, fuel: &mut u32) -> Result<Core, EvalError> {
         quote_m(
             level,
@@ -763,16 +788,24 @@ impl Checker {
     }
 
     fn synth_value_type(
-        &self,
+        &mut self,
         v: &Value,
         ctx: &Ctx,
         level: usize,
     ) -> Result<Option<Value>, CheckError> {
         let var_types = ctx.conv_types(level);
         let mut fuel = FUEL_LIMIT;
-        let lookup = |id, sp: &[Value]| resolve_meta(&self.metas, id, sp);
-        let mut ectx = EvalCtx::new(&self.gvals, &lookup, &mut fuel);
-        value_type(v, &var_types, &mut ectx, 0).map_err(CheckError::from)
+        let ucs_ckpt = self.ucons.len();
+        let metas = &self.metas;
+        let lookup = |id, sp: &[Value]| resolve_meta(metas, id, sp);
+        let mut conv = ConvCtx::new(&self.gvals, &lookup, &mut fuel, &mut self.ucons, true);
+        let res = conv
+            .value_type_norm(v, level, &var_types, 0)
+            .map_err(CheckError::from);
+        if !matches!(res, Ok(Some(_))) {
+            self.ucons.truncate(ucs_ckpt);
+        }
+        res
     }
 
     fn apply_closure(&self, c: &Closure, arg: Value) -> Result<Value, EvalError> {

@@ -107,16 +107,29 @@ and the pin.
   trusted rule*, alongside `quot_sound`. The rule is restricted to small
   predicate families `P : T -> *`; `P : T -> Type` is deliberately not
   identified (`✗ examples/fail_subsumes_pmct.sig`).
-- **Enforcement**: `conv_at_m` and `pmct_eta_step` (`src/core.rs`) use
+- **Enforcement**: `conv_at_m` and `pmct_eta_step` (`src/core/conv.rs`) use
   the threaded comparison type, context variable types (including domain
   types pushed under `Lam`/`Lam`), primitive constant types
   (`prim_conv_type`), and recorded global types (`GlobalDef.ty`),
-  comparing endpoints type-directed at `T` (with `allow_pmct = false` to
-  prevent recursion). Because `Lam`/`Lam` pushes `Some(dom)` and
-  `subsumes` binds `d2`, `PMCT eta` is transitive, congruent under Pi
-  subsumption, and never leaks onto `P : T -> Type0`. Pins:
+  comparing endpoints type-directed at `T` under a bounded nesting budget
+  (`PMCT_NESTING_LIMIT = 8`, decremented in `is_pmct_eta_type` so nested
+  PMCT-equal endpoints reduce while recursion stays strictly bounded;
+  sequential PMCT chains do not consume the budget). `pmct_eta_step` also
+  normalizes projection heads (both bare `fst p`/`snd p` and applied
+  `(fst p) a...`) and eliminator scrutinees (only when the scrutinee
+  itself takes a PMCT step), and `typing.rs` / `unify.rs` reuse
+  PMCT-aware head normalization (`norm_head`, `zonk_norm_head`,
+  `value_type_norm`) with universe-constraint rollback on failure. Because
+  `Lam`/`Lam` pushes `Some(dom)` and `subsumes` binds `d2`, `PMCT eta` is
+  transitive, congruent under Pi subsumption and eliminators, and never
+  leaks onto `P : T -> Type0`. Pins:
   `pmct_eta_holds`, `pmct_eta_preserves_extra_args`,
   `pmct_eta_lambda_transitivity_and_reflexive_sound`,
+  `pmct_eta_eliminator_scrutinees_and_congruence`,
+  `pmct_eta_proj_headed_applications`,
+  `pmct_eta_type_head_normalization`,
+  `pmct_eta_nested_endpoints`,
+  `pmct_eta_unification_with_holes`,
   `subsumes_binds_subtype_domain_and_allows_small_congruence`.
 
 ### Sigma (pairs)

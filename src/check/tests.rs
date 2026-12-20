@@ -347,7 +347,7 @@ fn nat_ind_stuck_at_sound() {
     // numerals (`wtwo`) even into `Bool`!
     let base = include_str!("../../examples/nat.sig");
     let comp_src = format!(
-        "{base}\ndef indBool : WNat -> Bool = nat_ind (\\_. Bool) (inl () : Bool) (\\_ _. (inr () : Bool));\ndef indBoolComp : path Bool (indBool wtwo) (inr () : Bool) = id_path Bool (inr () : Bool);"
+        "{base}\ndef indBool : WNat -> Bool = nat_ind (\\_. Bool) (inl () : Bool) (\\_ _. (inr () : Bool));\ndef bnot : Bool -> Bool = \\b. either_rect Unit Unit (\\_. Bool) (\\_. inr ()) (\\_. inl ()) b;\ndef indBoolComp : path Bool (indBool wtwo) (inr () : Bool) = id_path Bool (inr () : Bool);\ndef indBoolBnotComp : path Bool (bnot (indBool wtwo)) (inl () : Bool) = id_path Bool (inl () : Bool);"
     );
     let checker = check_program(&comp_src).expect("must parse");
     assert!(
@@ -2750,4 +2750,169 @@ fn error_mismatch_falls_back_to_normalized_when_folded_prints_identically() {
         err.contains("makeT : Unit :! T"),
         "expected normalized fallback distinguishing global T and local T, got: {err}"
     );
+}
+
+#[test]
+fn pmct_eta_eliminator_scrutinees_and_congruence() {
+    let prelude = r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> (P a) -> (P b);
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def path_subst : (T:Type) -> (a:T) -> (b:T) -> (p:path T a b) -> (M:(T -> *)) -> (v:M a) -> M b = \T a b p M v. p M v;
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+        def bfalse : Bool = inr ();
+        def bnot : Bool -> Bool = \b. either_rect Unit Unit (\_. Bool) (\_. bfalse) (\_. btrue) b;
+        def Q : * = Quot Unit (\_ _. Unit);
+        def e_refl : path Q (quot_mk () : Q) (quot_mk () : Q) = quot_sound Unit (\_ _. Unit) () () ();
+        def PEq : (A:*) -> (B:(A -> *)) -> ((f:(x:A) -> B x) -> (g:(x:A) -> B x) -> *) =
+          \A B f g. (x:A) -> path (B x) (f x) (g x);
+        def ExtEqFun : (A:*) -> (B:(A -> *)) -> * = \A B. Quot ((x:A) -> B x) (PEq A B);
+        def ext_fun_app : (A:*) -> (B:(A -> *)) -> (q:ExtEqFun A B) -> (x:A) -> B x =
+          \A B q x. quot_lift ((x:A) -> B x) (PEq A B) (B x) (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x) -> ((x:A) -> path (B x) (f x) (g x)) -> path ((x:A) -> B x) f g
+          = \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B)
+              (quot_sound ((x:A) -> B x) (PEq A B) f g p)
+              (\c. path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c))
+              (id_path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+        def f_id : Bool -> Bool = \b. b;
+        def fe_refl : path (Bool -> Bool) f_id f_id = fext Bool (\_. Bool) f_id f_id (\b. id_path Bool b);
+        def WUnit : * = W Unit (\_. Void);
+        def leaf : WUnit = sup Unit (\_. Void) () (\v. absurd WUnit v);
+    "#;
+    ok(&format!(
+        r#"{prelude}
+        def ok_either : path Bool (bnot (e_refl (\_. Bool) btrue)) bfalse = id_path Bool bfalse;
+        def ok_either_nested : path Bool (bnot (bnot (e_refl (\_. Bool) btrue))) btrue = id_path Bool btrue;
+        def ok_fext_either : path Bool (bnot (fe_refl (\_. Bool) btrue)) bfalse = id_path Bool bfalse;
+        def ok_unit : path Bool (unit_rect (\_. Bool) btrue (e_refl (\_. Unit) ())) btrue = id_path Bool btrue;
+        def ok_sig : path Bool (sig_rect Bool (\_. Unit) (\_. Bool) (\a _. a) (e_refl (\_. Bool and Unit) (btrue, ()))) btrue = id_path Bool btrue;
+        def ok_qlift : path Bool (quot_lift Unit (\_ _. Unit) Bool (\_. btrue) (\_ _ _ _ x. x) (e_refl (\_. Q) (quot_mk () : Q))) btrue = id_path Bool btrue;
+        def ok_qind : path Bool (quot_ind Unit (\_ _. Unit) (\_. Bool) (\_. btrue) (\a b h Q2 x. x) (e_refl (\_. Q) (quot_mk () : Q))) btrue = id_path Bool btrue;
+        def ok_wrect : path Bool (w_rect Unit (\_. Void) (\_. Bool) (\_ _ _. btrue) (e_refl (\_. WUnit) leaf)) btrue = id_path Bool btrue;
+        def ok_abs_cong : (f : Bool -> Bool) -> path Bool (f (e_refl (\_. Bool) btrue)) (f btrue) = \f. id_path Bool (f btrue);
+        def ok_bnot_cong : path Bool (bnot (e_refl (\_. Bool) btrue)) (bnot btrue) = id_path Bool (bnot btrue);
+        "#
+    ));
+    // Negative control: non-reflexive `quot_sound` inside `either_rect` stays stuck.
+    fails(&format!(
+        r#"{prelude}
+        def bad_nonrefl_either : path Bool (bnot (quot_sound Bool (\_ _. Unit) btrue bfalse () (\_. Bool) btrue)) bfalse = id_path Bool bfalse;
+        "#
+    ));
+}
+
+#[test]
+fn pmct_eta_proj_headed_applications() {
+    ok(r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> (P a) -> (P b);
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+        def Q : * = Quot Unit (\_ _. Unit);
+        def e_refl : path Q (quot_mk () : Q) (quot_mk () : Q) = quot_sound Unit (\_ _. Unit) () () ();
+        def ok_fst_app : path Bool ((fst (e_refl (\_. (Bool -> Bool) and Unit) ((\x. x), ()))) btrue) btrue = id_path Bool btrue;
+        def ok_snd_app : path Bool ((snd (e_refl (\_. Unit and (Bool -> Bool)) ((), (\x. x)))) btrue) btrue = id_path Bool btrue;
+        def ok_nested_fst_app : path Bool ((fst (fst (e_refl (\_. ((Bool -> Bool) and Unit) and Unit) (((\x. x), ()), ())))) btrue) btrue = id_path Bool btrue;
+    "#);
+}
+
+#[test]
+fn pmct_eta_type_head_normalization() {
+    ok(r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> (P a) -> (P b);
+        def Bool : * = Unit or Unit;
+        def bfalse : Bool = inr ();
+        def Q : * = Quot Unit (\_ _. Unit);
+        def e_refl : path Q (quot_mk () : Q) (quot_mk () : Q) = quot_sound Unit (\_ _. Unit) () () ();
+        def Bf : Bool -> * = \b. either_rect Unit Unit (\_. *) (\_. Void) (\_. Unit) b;
+        def F_pi : Bool -> * = \b. either_rect Unit Unit (\_. *) (\_. Void) (\_. Unit -> Unit) b;
+        def F_sig : Bool -> * = \b. either_rect Unit Unit (\_. *) (\_. Void) (\_. Unit and Unit) b;
+        def F_sum : Bool -> * = \b. either_rect Unit Unit (\_. *) (\_. Void) (\_. Unit or Void) b;
+        def F_quot : Bool -> * = \b. either_rect Unit Unit (\_. *) (\_. Void) (\_. Q) b;
+        def ok_unit_ty : Bf (e_refl (\_. Bool) bfalse) = ();
+        def ok_hole_unit : Bf (e_refl (\_. Bool) bfalse) = _;
+        def ok_pi_intro : F_pi (e_refl (\_. Bool) bfalse) = \x. x;
+        def ok_pi_elim : (g : F_pi (e_refl (\_. Bool) bfalse)) -> Unit = \g. g ();
+        def ok_sig_intro : F_sig (e_refl (\_. Bool) bfalse) = ((), ());
+        def ok_sig_elim : (p : F_sig (e_refl (\_. Bool) bfalse)) -> Unit = \p. fst p;
+        def ok_sum_intro : F_sum (e_refl (\_. Bool) bfalse) = inl ();
+        def ok_quot_intro : F_quot (e_refl (\_. Bool) bfalse) = quot_mk ();
+    "#);
+}
+
+#[test]
+fn pmct_eta_nested_endpoints() {
+    let prelude = r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> (P a) -> (P b);
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def path_subst : (T:Type) -> (a:T) -> (b:T) -> (p:path T a b) -> (M:(T -> *)) -> (v:M a) -> M b = \T a b p M v. p M v;
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+        def bfalse : Bool = inr ();
+        def PEq : (A:*) -> (B:(A -> *)) -> ((f:(x:A) -> B x) -> (g:(x:A) -> B x) -> *) =
+          \A B f g. (x:A) -> path (B x) (f x) (g x);
+        def ExtEqFun : (A:*) -> (B:(A -> *)) -> * = \A B. Quot ((x:A) -> B x) (PEq A B);
+        def ext_fun_app : (A:*) -> (B:(A -> *)) -> (q:ExtEqFun A B) -> (x:A) -> B x =
+          \A B q x. quot_lift ((x:A) -> B x) (PEq A B) (B x) (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x) -> ((x:A) -> path (B x) (f x) (g x)) -> path ((x:A) -> B x) f g
+          = \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B)
+              (quot_sound ((x:A) -> B x) (PEq A B) f g p)
+              (\c. path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c))
+              (id_path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+    "#;
+    ok(&format!(
+        r#"{prelude}
+        def ok_nested_qs : (p : path Bool btrue btrue) -> path Bool (quot_sound Bool (\_ _. Unit) (p (\_. Bool) btrue) btrue () (\_. Bool) btrue) btrue =
+          \p. id_path Bool btrue;
+        def ok_nested_fext : (q : path Bool btrue btrue) -> path Bool (fext Unit (\_. Bool) (\_. q (\_. Bool) btrue) (\_. btrue) (\_. id_path Bool btrue) (\_. Bool) btrue) btrue =
+          \q. id_path Bool btrue;
+        "#
+    ));
+    // Negative control: `p : path Bool btrue bfalse` does not collapse endpoints.
+    fails(&format!(
+        r#"{prelude}
+        def bad_nested_qs : (p : path Bool btrue bfalse) -> path Bool (quot_sound Bool (\_ _. Unit) (p (\_. Bool) btrue) btrue () (\_. Bool) btrue) btrue =
+          \p. id_path Bool btrue;
+        "#
+    ));
+}
+
+#[test]
+fn pmct_eta_unification_with_holes() {
+    let prelude = r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> (P a) -> (P b);
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+        def Q : * = Quot Unit (\_ _. Unit);
+        def e_refl : path Q (quot_mk () : Q) (quot_mk () : Q) = quot_sound Unit (\_ _. Unit) () () ();
+    "#;
+    ok(&format!(
+        r#"{prelude}
+        def ok_hole_ctor : Bool =
+          let x : Bool = _ in
+          let eq : path (Bool or Unit) (e_refl (\_. Bool or Unit) (inl btrue)) (inl x) =
+            id_path (Bool or Unit) (e_refl (\_. Bool or Unit) (inl btrue)) in
+          x;
+        def ok_hole_payload : Bool =
+          let x : Bool = _ in
+          let eq : path Bool (e_refl (\_. Bool) x) btrue = id_path Bool btrue in
+          x;
+        def ok_hole_flex_rhs : Bool =
+          let x : Bool = _ in
+          let eq : path Bool (e_refl (\_. Bool) btrue) x =
+            id_path Bool (e_refl (\_. Bool) btrue) in
+          x;
+        "#
+    ));
+    // Negative control: unsolved hole in endpoint prevents PMCT eta reduction.
+    fails(&format!(
+        r#"{prelude}
+        def bad_hole_endpoint : Bool =
+          let x : Bool = _ in
+          let eq : path Bool (quot_sound Bool (\_ _. Unit) x btrue () (\_. Bool) btrue) btrue =
+            id_path Bool btrue in
+          x;
+        "#
+    ));
 }

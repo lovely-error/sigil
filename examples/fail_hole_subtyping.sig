@@ -33,12 +33,12 @@ def bad_second_order_spine : * =
   g *;
 
 -- Attack 4: bypass `fail_leib_lift.sig` via a hole under `P : T -> Type0`
--- unified at `Q : T -> *`.
-def bad_lift_path : (T:*) -> (a:T) -> path T a a -> (P:(T -> Type0)) -> P a -> P a =
-  \T a eq.
-    let lift : (P:(T -> Type0)) -> P a -> P a = \P x. _ in
-    let solve : (Q:(T -> *)) -> (x:Q a) -> path (Q a) (lift Q x) (eq Q x) =
-      \Q x. id_path (Q a) (eq Q x) in
+-- unified at `Q : T -> *` (distinct endpoints `a, b` so `eq` is non-reflexive).
+def bad_lift_path : (T:*) -> (a:T) -> (b:T) -> path T a b -> (P:(T -> Type0)) -> P a -> P b =
+  \T a b eq.
+    let lift : (P:(T -> Type0)) -> P a -> P b = \P x. _ in
+    let solve : (Q:(T -> *)) -> (x:Q a) -> path (Q b) (lift Q x) (eq Q x) =
+      \Q x. id_path (Q b) (eq Q x) in
     lift;
 
 -- Attack 5: closed `def bad_boom : Void` via Hurkens' paradox parameterized
