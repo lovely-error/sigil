@@ -2986,15 +2986,165 @@ fn funext_beta_examples_rejected_individually() {
             );
         }
     }
-    assert_eq!(bad_count, 8, "expected all 8 bad_* cases");
+    assert_eq!(bad_count, 6, "expected all 6 bad_* cases");
     assert_eq!(checker.rewrites.len(), 1);
-    assert!(checker.rewrite_rules().is_empty());
     assert!(
-        matches!(
-            checker.rewrites[0].outcome,
-            Err(RewriteReject::Unorientable { .. })
-        ),
-        "expected rewrite happly_fext_prop to be rejected as Unorientable, got: {:?}",
+        checker.rewrites[0].outcome.is_ok(),
+        "expected rewrite happly_fext_prop to be admitted, got: {:?}",
         checker.rewrites[0].outcome
     );
+    assert_eq!(checker.rewrite_rules().len(), 1);
+}
+
+#[test]
+fn rewrite_cpo_higher_order_either_rect_app() {
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def either_rect_app :
+          (A:*) -> (B:*) -> (C:*) -> (D:*) ->
+          (f:A -> C -> D) -> (g:B -> C -> D) -> (e:A or B) -> (x:C) ->
+          path D (either_rect A B (\_. C -> D) f g e x)
+                 (either_rect A B (\_. D) (\a. f a x) (\b. g b x) e) =
+          \A B C D f g e x. either_rect A B
+            (\s. path D (either_rect A B (\_. C -> D) f g s x)
+                        (either_rect A B (\_. D) (\a. f a x) (\b. g b x) s))
+            (\a. id_path D (f a x))
+            (\b. id_path D (g b x))
+            e;
+        rewrite either_rect_app;
+        def ok_app :
+          (A:*) -> (B:*) -> (C:*) -> (D:*) ->
+          (f:A -> C -> D) -> (g:B -> C -> D) -> (e:A or B) -> (x:C) ->
+          path D (either_rect A B (\_. C -> D) f g e x)
+                 (either_rect A B (\_. D) (\a. f a x) (\b. g b x) e) =
+          \A B C D f g e x. id_path D (either_rect A B (\_. D) (\a. f a x) (\b. g b x) e);
+        "#
+    );
+    let c = ok(&src);
+    assert_eq!(c.rewrite_rules().len(), 1);
+    assert_eq!(c.rewrite_rules()[0].proof_name, "either_rect_app");
+}
+
+#[test]
+fn rewrite_forced_dots_polymorphic_either_eta_and_w_id() {
+    let src = format!(
+        r#"{RW_PRELUDE}
+        def PEq : (A:*) -> (B:*) -> ((A -> B) -> (A -> B) -> *) =
+          \A B f g. (x:A) -> path B (f x) (g x);
+        def ExtEqFun : (A:*) -> (B:*) -> * = \A B. Quot (A -> B) (PEq A B);
+        def ext_fun_app : (A:*) -> (B:*) -> ExtEqFun A B -> A -> B =
+          \A B q x. quot_lift (A -> B) (PEq A B) B (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:*) -> (B:*) -> (f:A -> B) -> (g:A -> B) -> ((x:A) -> path B (f x) (g x)) -> path (A -> B) f g =
+          \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B)
+            (quot_sound (A -> B) (PEq A B) f g p)
+            (\c. path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c))
+            (id_path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+        def either_eta : (A:*) -> (B:*) -> (e:A or B) ->
+          path (A or B) (either_rect A B (\_. A or B) (\a. inl a) (\b. inr b) e) e =
+          \A B e. either_rect A B
+            (\x. path (A or B) (either_rect A B (\_. A or B) (\a. inl a) (\b. inr b) x) x)
+            (\a. id_path (A or B) (inl a))
+            (\b. id_path (A or B) (inr b))
+            e;
+        rewrite either_eta;
+        def ok_either_eta : (A:*) -> (B:*) -> (e:A or B) ->
+          path (A or B) (either_rect A B (\_. A or B) (\a. inl a) (\b. inr b) e) e =
+          \A B e. id_path (A or B) e;
+        def w_id_poly : (A:*) -> (B:A -> *) -> W A B -> W A B =
+          \A B w. w_rect A B (\_. W A B) (\a f ih. sup A B a ih) w;
+        def w_id_poly_eq : (A:*) -> (B:A -> *) -> (w:W A B) -> path (W A B) (w_id_poly A B w) w =
+          \A B w. w_rect A B (\x. path (W A B) (w_id_poly A B x) x)
+            (\a f ih. path_subst (B a -> W A B) (\b. w_id_poly A B (f b)) f
+              (fext (B a) (W A B) (\b. w_id_poly A B (f b)) f ih)
+              (\g. path (W A B) (sup A B a (\b. w_id_poly A B (f b))) (sup A B a g))
+              (id_path (W A B) (sup A B a (\b. w_id_poly A B (f b)))))
+            w;
+        rewrite w_id_poly_eq;
+        def ok_w_id_poly : (A:*) -> (B:A -> *) -> (w:W A B) -> path (W A B) (w_id_poly A B w) w =
+          \A B w. id_path (W A B) w;
+        "#
+    );
+    let c = ok(&src);
+    assert_eq!(c.rewrite_rules().len(), 2);
+}
+
+#[test]
+fn rewrite_happly_fext_prop_admitted_and_scope_sound() {
+    let prelude = r#"
+        def path : (T:*) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:*) -> (v:T) -> path T v v = \T v P h. h;
+        def path_subst : (T:*) -> (a:T) -> (b:T) -> path T a b -> (M:(T -> *)) -> M a -> M b = \T a b p M v. p M v;
+        def path_symm : (T:*) -> (a:T) -> (b:T) -> path T a b -> path T b a = \T a b p. p (\i. path T i a) (id_path T a);
+        def pmct_eta_1 : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) -> path ((P:(T -> *)) -> P v -> P v) p (\P x. x) = \T v p. id_path ((P:(T -> *)) -> P v -> P v) p;
+        def PEq : (A:Type) -> (B:(A -> *)) -> ((f:(x:A) -> B x) -> (g:(x:A) -> B x) -> *) = \A B f g. (x:A) -> path (B x) (f x) (g x);
+        def ExtEqFun : (A:Type) -> (B:(A -> *)) -> * = \A B. Quot ((x:A) -> B x) (PEq A B);
+        def ext_fun_app : (A:Type) -> (B:(A -> *)) -> (q:ExtEqFun A B) -> (x:A) -> B x = \A B q x. quot_lift ((x:A) -> B x) (PEq A B) (B x) (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:Type) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x) -> ((x:A) -> path (B x) (f x) (g x)) -> path ((x:A) -> B x) f g
+          = \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B) (quot_sound ((x:A) -> B x) (PEq A B) f g p) (\c. path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c)) (id_path ((x:A) -> B x) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+        def pmct_q1 : (T:*) -> (a:T) -> (b:T) -> (p1:(P:(T -> *)) -> P a -> P b) -> (Q:(T -> *)) -> Q b -> Q a = \T a b p1 Q qb. p1 (\t. Q t -> Q a) (\qa. qa) qb;
+        def pmct_eta_2 : (T:*) -> (a:T) -> (b:T) -> (p1:(P:(T -> *)) -> P a -> P b) -> (p2:(P:(T -> *)) -> P a -> P b) -> path ((P:(T -> *)) -> P a -> P b) p1 p2 =
+          \T a b p1 p2.
+            fext (T -> *) (\P. P a -> P b) p1 p2
+              (\P. fext (P a) (\x. P b) (p1 P) (p2 P)
+                (\x.
+                  let f1 : (Q:(T -> *)) -> Q a -> Q a = \Q y. pmct_q1 T a b p1 Q (p1 Q y) in
+                  let f2 : (Q:(T -> *)) -> Q b -> Q b = \Q y. p2 Q (pmct_q1 T a b p1 Q y) in
+                  let h_a : path (P a) (pmct_q1 T a b p1 P (p1 P x)) x =
+                    path_subst ((Q:(T -> *)) -> Q a -> Q a) (\Q y. y) f1
+                      (path_symm ((Q:(T -> *)) -> Q a -> Q a) f1 (\Q y. y) (pmct_eta_1 T a f1))
+                      (\g. path (P a) (g P x) x) (id_path (P a) x) in
+                  let h_b : path (P b) (p2 P (pmct_q1 T a b p1 P (p1 P x))) (p1 P x) =
+                    path_subst ((Q:(T -> *)) -> Q b -> Q b) (\Q y. y) f2
+                      (path_symm ((Q:(T -> *)) -> Q b -> Q b) f2 (\Q y. y) (pmct_eta_1 T b f2))
+                      (\g. path (P b) (g P (p1 P x)) (p1 P x)) (id_path (P b) (p1 P x)) in
+                  path_symm (P b) (p2 P x) (p1 P x)
+                    (path_subst (P a) (pmct_q1 T a b p1 P (p1 P x)) x h_a
+                      (\z. path (P b) (p2 P z) (p1 P x)) h_b)));
+        def happly : (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x) -> path ((x:A) -> B x) f g -> (a:A) -> path (B a) (f a) (g a)
+          = \A B f g eq a. eq (\h. path (B a) (f a) (h a)) (id_path (B a) (f a));
+        def happly_fext_prop :
+          (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
+          -> (p:(x:A) -> path (B x) (f x) (g x)) -> (a:A)
+          -> path (path (B a) (f a) (g a)) (happly A B f g (fext A B f g p) a) (p a)
+          = \A B f g p a. pmct_eta_2 (B a) (f a) (g a) (happly A B f g (fext A B f g p) a) (p a);
+        rewrite happly_fext_prop;
+    "#;
+    let c = ok(&format!(
+        r#"{prelude}
+        def ok_gen :
+          (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
+          -> (p:(x:A) -> path (B x) (f x) (g x)) -> (a:A)
+          -> path (path (B a) (f a) (g a)) (happly A B f g (fext A B f g p) a) (p a)
+          = \A B f g p a. id_path (path (B a) (f a) (g a)) (p a);
+        def Bool : * = Unit or Unit;
+        def bnot : Bool -> Bool = \b. either_rect Unit Unit (\_. Bool) (\_. inr ()) (\_. inl ()) b;
+        def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bnot x)) x) (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        def ok_bool_open :
+          (b:Bool) -> path (path Bool (bnot (bnot b)) b)
+            (happly Bool (\_. Bool) (\x. bnot (bnot x)) (\x. x) (fext Bool (\_. Bool) (\x. bnot (bnot x)) (\x. x) bnot_bnot) b)
+            (bnot_bnot b)
+          = \b. id_path (path Bool (bnot (bnot b)) b) (bnot_bnot b);
+        def ok_transport :
+          (b:Bool) -> (P:(Bool -> *)) -> (x:P (bnot (bnot b)))
+          -> path (P b)
+               (happly Bool (\_. Bool) (\x. bnot (bnot x)) (\x. x) (fext Bool (\_. Bool) (\x. bnot (bnot x)) (\x. x) bnot_bnot) b P x)
+               (bnot_bnot b P x)
+          = \b P x. id_path (P b) (bnot_bnot b P x);
+        "#
+    ));
+    assert_eq!(c.rewrite_rules().len(), 1);
+    // Negative control: wrong motive `\h. path (B a) (h a) (h a)` does NOT falsely rewrite to `p a`.
+    fails(&format!(
+        r#"{prelude}
+        def bad_wrong_motive :
+          (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
+          -> (p:(x:A) -> path (B x) (f x) (g x)) -> (a:A)
+          -> path (B a) (f a) (g a)
+          = \A B f g p a.
+              path_subst ((x:A) -> B x) f g (fext A B f g p)
+                (\h. path (B a) (h a) (h a))
+                (id_path (B a) (f a));
+        "#
+    ));
 }

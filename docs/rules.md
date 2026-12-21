@@ -405,14 +405,21 @@ def pmct_beta : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) ->
      `(P : T -> *) -> P l -> P r`, reject if `l ≡ r` already holds, and
      quote both sides to full $\beta\delta\iota R$-normal form (unfolding
      all transparent `def`s and eliminating $\delta$-overlaps).
-  3. **Pattern hygiene & LPO orientation**: try `nf(l) ⇝ nf(r)`, then
-     `nf(r) ⇝ nf(l)`. The LHS must be rooted at a non-variable stuck neutral
-     (`w_rect`, `either_rect`, `sig_rect`, `quot_lift`, `quot_ind`,
-     `unit_rect`, `absurd`, `quot_sound`, `fst`, `snd`, or a projection
-     application spine), contain no $\beta$/$\iota$-redexes, use every
-     quantified binder `x_i` **exactly once** (left-linear and exhaustive),
-     pass the higher-order arity guard, and strictly decrease under the
-     fixed LPO precedence.
+  3. **Pattern hygiene, forced dot-patterns, & CPO orientation**: try
+     `nf(l) ⇝ nf(r)`, then `nf(r) ⇝ nf(l)`. The LHS must be rooted at a
+     non-variable stuck neutral (`w_rect`, `either_rect`, `sig_rect`,
+     `quot_lift`, `quot_ind`, `unit_rect`, `absurd`, `quot_sound`, `fst`,
+     `snd`, or a projection application spine) and contain no
+     $\beta$/$\iota$-redexes. Every quantified binder `x_i` must occur at
+     least once; repeated occurrences are accepted only when type-forced
+     dot-patterns (`Pat::Wild`, inferred by speculative `infer` with
+     local-binder scope guards and zero new universe constraints on the
+     rule's scheme variables) linearize them so runtime matching stays
+     conversion-free. Termination uses relaxed structural CPO (`@_right`,
+     `λ_right`, matched `Lam`/`App` descent, variadic `Prim` spines, and
+     `QuotSound`/`Absurd` above constructors; impredicative edge cases rely
+     on `FUEL_LIMIT`), and unary Miller codomain patterns `B x` bind
+     dependent/non-dependent families directly.
   4. **Confluence**: verify joinability (via typed `conv_at`) of all
      $\iota$-critical pairs on eliminator scrutinee variables in the LHS and
      all rule-vs-rule critical pairs (including proper self-overlaps).

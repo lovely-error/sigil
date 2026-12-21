@@ -39,9 +39,10 @@ pub use pretty::{
 pub use prim::{eval_prim_type, prim_conv_type, prim_type_core};
 pub use quote::{quote, quote_m};
 pub use rewrite::{
-    apply_pat_subst, classify_lhs_head, core_to_pat, has_free_local, is_admissible_prim_head,
-    lpo_gt, unify_pats, validate_direction, DirectionReject, Pat, PatUnify, RewriteHead,
-    RewriteReject, RewriteRule, RewriteTable,
+    apply_pat_subst, classify_lhs_head, core_to_pat, cpo_gt, has_free_local,
+    is_admissible_prim_head, is_unary_miller_var, unify_pats, validate_direction,
+    validate_direction_pat, DirectionReject, Pat, PatUnify, RewriteHead, RewriteReject,
+    RewriteRule, RewriteTable,
 };
 pub use subst::{
     level_vars_constraint, level_vars_core, level_vars_value, subst_level_core, subst_level_sort,

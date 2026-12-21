@@ -1,13 +1,16 @@
--- Must FAIL (each `bad_*` independently, plus `rewrite happly_fext_prop`).
--- Demonstrates where `happly (fext p) a = p a` (and single-point funext-beta
--- more broadly) fails definitionally in Sigil:
---   1. Non-reflexive `fext` is derived from `quot_sound`, which is stuck-neutral.
---   2. Even with a primitive `happly (fext p) a = p a` rule, motives that are
---      constant, multi-point, bind `h` under a binder, or place `h` inside a
---      constructor (like `WNat`'s `inlTransport`) cannot reduce via single-point
---      application.
---   3. Registering the proved proposition `happly_fext_prop` as a `rewrite`
---      rule is rejected as unorientable.
+-- Must FAIL (each `bad_*` independently).
+-- `rewrite happly_fext_prop;` IS now admitted by Sigil's upgraded rewrite
+-- subsystem (relaxed structural CPO + type-forced dot-patterns + Miller
+-- codomain capture), so `happly (fext p) a ≡ p a` holds definitionally.
+-- However, single-point `happly` STILL cannot reduce general `fext`
+-- transports whose motive is not syntactically `happly`'s exact shape:
+--   1. Direct Leibniz transport `\h. Q (h a)`
+--   2. Constant motive `\_. Bool` (no evaluation point `a : A`)
+--   3. Multi-point motive `\h. R (h a) (h b)`
+--   4. Quantified/binder motive `\h. (x:A) -> Q x (h x)`
+--   5. Constructor/eliminator motive (`WNat`'s `inlTransport`)
+--   6. Scope guard soundness: `\h. path (B a) (h a) (h a)` must NOT falsely
+--      match `happly_fext_prop` (whose forced dot-patterns forbid `h`).
 
 -- Helpers (must all typecheck cleanly).
 def path : (T:*) -> (a:T) -> (b:T) -> * =
@@ -91,24 +94,23 @@ def isZero : WNat -> Bool =
         (\a f ih. either_rect Unit Unit (\_. Bool) (\_. btrue) (\_. bfalse) a)
         w;
 
--- Propositionally, `happly (fext p) a = p a` IS provable via `pmct_eta_2` (UIP).
+-- Propositionally proved via `pmct_eta_2` and now admitted as a rewrite rule!
 def happly_fext_prop :
   (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
   -> (p:(x:A) -> path (B x) (f x) (g x)) -> (a:A)
   -> path (path (B a) (f a) (g a)) (happly A B f g (fext A B f g p) a) (p a)
   = \A B f g p a.
       pmct_eta_2 (B a) (f a) (g a) (happly A B f g (fext A B f g p) a) (p a);
+rewrite happly_fext_prop;
 
--- 1. Generic open `happly (fext p) a = p a` fails definitionally.
-def bad_happly_fext_generic :
+-- Sanity check: with `rewrite happly_fext_prop;` active, `happly (fext p) a ≡ p a` passes!
+def happly_fext_generic_ok :
   (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
   -> (p:(x:A) -> path (B x) (f x) (g x)) -> (a:A)
   -> path (path (B a) (f a) (g a)) (happly A B f g (fext A B f g p) a) (p a)
   = \A B f g p a. id_path (path (B a) (f a) (g a)) (p a);
 
--- 2. Concrete `\x. bnot (bnot x)` vs `\x. x` with closed proof `bnot_bnot` at open `b : Bool`.
---    Contrast closed `btrue`, where `f btrue ≡ g btrue ≡ btrue` lets PMCT eta collapse both sides.
-def bad_happly_fext_open_bool :
+def happly_fext_open_bool_ok :
   (b:Bool)
   -> path (path Bool (bnot (bnot b)) b)
        (happly Bool (\_. Bool) (\x. bnot (bnot x)) (\x. x)
@@ -116,16 +118,7 @@ def bad_happly_fext_open_bool :
        (bnot_bnot b)
   = \b. id_path (path Bool (bnot (bnot b)) b) (bnot_bnot b);
 
--- 3. Transporting `x : P (bnot (bnot b))` along `happly (fext bnot_bnot) b` vs `bnot_bnot b`.
-def bad_happly_fext_open_bool_transport :
-  (b:Bool) -> (P:(Bool -> *)) -> (x:P (bnot (bnot b)))
-  -> path (P b)
-       (happly Bool (\_. Bool) (\x. bnot (bnot x)) (\x. x)
-          (fext Bool (\_. Bool) (\x. bnot (bnot x)) (\x. x) bnot_bnot) b P x)
-       (bnot_bnot b P x)
-  = \b P x. id_path (P b) (bnot_bnot b P x);
-
--- 4. Direct Leibniz transport form of `happly (fext p) a = p a`.
+-- 1. Direct Leibniz transport form with `\h. Q (h a)` still fails.
 def bad_fext_single_point_transport :
   (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
   -> (p:(x:A) -> path (B x) (f x) (g x)) -> (a:A) -> (Q:(B a -> *)) -> (x:Q (f a))
@@ -134,14 +127,14 @@ def bad_fext_single_point_transport :
        (path_subst (B a) (f a) (g a) (p a) Q x)
   = \A B f g p a Q x. id_path (Q (g a)) (path_subst (B a) (f a) (g a) (p a) Q x);
 
--- 5. Constant motive `\_. Bool`: there is no evaluation point `a : A` in scope.
+-- 2. Constant motive `\_. Bool`: there is no evaluation point `a : A` in scope.
 def bad_fext_const_motive :
   (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
   -> (p:(x:A) -> path (B x) (f x) (g x))
   -> path Bool (path_subst ((x:A) -> B x) f g (fext A B f g p) (\_. Bool) btrue) btrue
   = \A B f g p. id_path Bool btrue;
 
--- 6. Multi-point motive `\h. R (h a) (h b)`: cannot reduce to a single evaluation point `h a`.
+-- 3. Multi-point motive `\h. R (h a) (h b)`: cannot reduce to a single evaluation point `h a`.
 def bad_fext_multi_point :
   (A:*) -> (B:*) -> (f:A -> B) -> (g:A -> B)
   -> (p:(x:A) -> path B (f x) (g x)) -> (a:A) -> (b:A)
@@ -155,7 +148,7 @@ def bad_fext_multi_point :
         (path_subst B (f b) (g b) (p b) (\y. R (g a) y)
           (path_subst B (f a) (g a) (p a) (\z. R z (f b)) x));
 
--- 7. Quantified/binder motive `\h. (x:A) -> Q x (h x)`: needs structural Pi coercion,
+-- 4. Quantified/binder motive `\h. (x:A) -> Q x (h x)`: needs structural Pi coercion,
 --    not single-point `happly`.
 def bad_fext_under_binder :
   (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
@@ -167,12 +160,20 @@ def bad_fext_under_binder :
   = \A B f g p Q k.
       id_path ((x:A) -> Q x (g x)) (\x. path_subst (B x) (f x) (g x) (p x) (Q x) (k x));
 
--- 8. Constructor/eliminator motive on `WNat`: `f : Void -> WNat` sits inside `sup`
+-- 5. Constructor/eliminator motive on `WNat`: `f : Void -> WNat` sits inside `sup`
 --    without ever being applied to an argument (and `Void` has no closed `a`).
 def bad_fext_ctor_motive :
   (Q:(Bool -> *)) -> (z:Q btrue) -> (f:(Void -> WNat))
   -> path (Q btrue) (inlTransport (\w. Q (isZero w)) z f) z
   = \Q z f. id_path (Q btrue) z;
 
--- Proof-gated `rewrite` rejects orienting `happly_fext_prop` as a reduction rule.
-rewrite happly_fext_prop;
+-- 6. Scope guard soundness: `\h. path (B a) (h a) (h a)` produces `path (B a) (g a) (g a)`,
+--    NOT `p a : path (B a) (f a) (g a)`.
+def bad_happly_fext_wrong_motive_no_false_match :
+  (A:*) -> (B:(A -> *)) -> (f:(x:A) -> B x) -> (g:(x:A) -> B x)
+  -> (p:(x:A) -> path (B x) (f x) (g x)) -> (a:A)
+  -> path (B a) (f a) (g a)
+  = \A B f g p a.
+      path_subst ((x:A) -> B x) f g (fext A B f g p)
+        (\h. path (B a) (h a) (h a))
+        (id_path (B a) (f a));

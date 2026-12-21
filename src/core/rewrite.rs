@@ -48,7 +48,7 @@ pub fn is_admissible_prim_head(p: Prim) -> bool {
 pub enum DirectionReject {
     /// LHS head is a variable, constructor, type former, or lambda.
     InvalidHead,
-    /// A telescope variable appears more than once in LHS.
+    /// A telescope variable appears more than once in LHS and is not forced by typing.
     NonLinearVar(usize),
     /// A telescope variable does not appear in LHS (unsafe if its type is uninhabited).
     UnusedBinder(usize),
@@ -58,9 +58,7 @@ pub enum DirectionReject {
     ContainsRedex,
     /// LHS or RHS contains an unexpected non-normal node (`Global`, `Let`, `Ann`, `Hole`, out-of-range `Bound`).
     InvalidPatternNode,
-    /// A pattern variable is applied to more arguments in RHS than in LHS (higher-order safety guard).
-    HigherOrderArityIncrease(usize),
-    /// RHS does not strictly decrease under the LPO termination ordering.
+    /// RHS does not strictly decrease under the CPO termination ordering.
     NotDecreasing,
 }
 
@@ -71,7 +69,10 @@ impl fmt::Display for DirectionReject {
                 write!(f, "LHS head is not an admissible non-variable neutral")
             }
             DirectionReject::NonLinearVar(v) => {
-                write!(f, "pattern variable #{v} occurs more than once in LHS")
+                write!(
+                    f,
+                    "pattern variable #{v} occurs more than once in LHS (and is not forced by typing)"
+                )
             }
             DirectionReject::UnusedBinder(v) => {
                 write!(f, "quantified binder #{v} does not occur in LHS")
@@ -85,14 +86,11 @@ impl fmt::Display for DirectionReject {
             DirectionReject::InvalidPatternNode => {
                 write!(f, "pattern contains a non-normal node")
             }
-            DirectionReject::HigherOrderArityIncrease(v) => {
+            DirectionReject::NotDecreasing => {
                 write!(
                     f,
-                    "pattern variable #{v} is applied to more arguments in RHS than in LHS"
+                    "RHS is not strictly smaller under CPO termination ordering"
                 )
-            }
-            DirectionReject::NotDecreasing => {
-                write!(f, "RHS is not strictly smaller under termination ordering")
             }
         }
     }
@@ -172,6 +170,14 @@ impl fmt::Display for RewriteReject {
 pub enum Pat {
     /// Quantified theorem variable `0..arity` (level-independent ID).
     Var(usize),
+    /// Type-forced dot-pattern wildcard: matches any well-typed subterm that
+    /// does not mention local sentinels outside `allowed_locals`.
+    Wild {
+        /// Local binder depths (`0..bdepth`) that matched values may reference.
+        allowed_locals: Vec<usize>,
+        /// Original normalized pattern preserved for `to_core` and CP reconstruction.
+        orig: Box<Pat>,
+    },
     /// Bound variable referencing an enclosing pattern binder (`Lam`/`Pi`/`Sigma`), de Bruijn index.
     Local(usize),
     Sort(Sort),
@@ -201,6 +207,7 @@ impl Pat {
     pub fn to_core(&self, arity: usize, bdepth: usize) -> Core {
         match self {
             Pat::Var(v) => Core::Bound(bdepth + (arity - 1 - *v)),
+            Pat::Wild { orig, .. } => orig.to_core(arity, bdepth),
             Pat::Local(ix) => Core::Bound(*ix),
             Pat::Sort(s) => Core::Sort(*s),
             Pat::Prim(p) => Core::Prim(*p),
@@ -261,6 +268,13 @@ impl Pat {
         }
         match self {
             Pat::Var(v) => Pat::Var(*v + offset),
+            Pat::Wild {
+                allowed_locals,
+                orig,
+            } => Pat::Wild {
+                allowed_locals: allowed_locals.clone(),
+                orig: Box::new(orig.shift_vars(offset)),
+            },
             Pat::Local(ix) => Pat::Local(*ix),
             Pat::Sort(s) => Pat::Sort(*s),
             Pat::Prim(p) => Pat::Prim(*p),
@@ -464,7 +478,7 @@ pub fn classify_lhs_head(lhs: &Pat) -> Option<(RewriteHead, usize)> {
 
 /// Validate one orientation `lhs_core ⇝ rhs_core`:
 /// head admissibility, pattern hygiene, left-linearity, strict binder exhaustiveness,
-/// universe level binding, higher-order arity guard, and LPO decrease.
+/// universe level binding, and relaxed structural CPO decrease.
 pub fn validate_direction(
     lhs_core: &Core,
     rhs_core: &Core,
@@ -472,12 +486,26 @@ pub fn validate_direction(
     scheme_vars: &[u32],
 ) -> Result<(RewriteHead, usize, Pat, Pat), DirectionReject> {
     let lhs = core_to_pat(lhs_core, arity, true)?;
+    validate_direction_pat(lhs, lhs_core, rhs_core, arity, scheme_vars)
+}
+
+/// Validate an already-linearized LHS pattern (possibly containing verified
+/// `Pat::Wild` forced dot-patterns) against `rhs_core`: head admissibility,
+/// strict left-linearity & binder exhaustiveness of non-wildcard vars,
+/// universe level binding, and relaxed structural CPO decrease.
+pub fn validate_direction_pat(
+    lhs: Pat,
+    lhs_core: &Core,
+    rhs_core: &Core,
+    arity: usize,
+    scheme_vars: &[u32],
+) -> Result<(RewriteHead, usize, Pat, Pat), DirectionReject> {
     let rhs = core_to_pat(rhs_core, arity, false)?;
     let Some((head, spine_arity)) = classify_lhs_head(&lhs) else {
         return Err(DirectionReject::InvalidHead);
     };
 
-    // Count pattern variable occurrences in LHS: must be strictly linear and exhaustive (count == 1).
+    // Count non-wildcard pattern variable occurrences in LHS: must be strictly linear and exhaustive (count == 1).
     let mut counts = vec![0usize; arity];
     count_pat_vars(&lhs, &mut counts);
     for (v, &c) in counts.iter().enumerate() {
@@ -502,29 +530,29 @@ pub fn validate_direction(
         }
     }
 
-    // Higher-order safety guard: no pattern variable may be applied to more arguments in RHS than in LHS.
-    let mut lhs_max_arity = vec![0usize; arity];
-    let mut rhs_max_arity = vec![0usize; arity];
-    max_var_app_arity(&lhs, &mut lhs_max_arity);
-    max_var_app_arity(&rhs, &mut rhs_max_arity);
-    for v in 0..arity {
-        if rhs_max_arity[v] > lhs_max_arity[v] {
-            return Err(DirectionReject::HigherOrderArityIncrease(v));
-        }
-    }
-
-    // Termination check: LPO strict decrease.
-    if !lpo_gt(&lhs, &rhs) {
+    // Termination check: relaxed structural CPO strict decrease.
+    if !cpo_gt(&lhs, &rhs) {
         return Err(DirectionReject::NotDecreasing);
     }
 
     Ok((head, spine_arity, lhs, rhs))
 }
 
+/// Returns `Some(v)` if `p` is a unary Miller codomain pattern `App(Var(v), Local(0))`.
+pub fn is_unary_miller_var(p: &Pat) -> Option<usize> {
+    match p {
+        Pat::App(base, arg) => match (base.as_ref(), arg.as_ref()) {
+            (Pat::Var(v), Pat::Local(0)) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn count_pat_vars(p: &Pat, counts: &mut [usize]) {
     match p {
         Pat::Var(v) => counts[*v] += 1,
-        Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+        Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
         Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
             count_pat_vars(dom, counts);
             count_pat_vars(cod, counts);
@@ -539,44 +567,15 @@ fn count_pat_vars(p: &Pat, counts: &mut [usize]) {
     }
 }
 
-fn max_var_app_arity(p: &Pat, out: &mut [usize]) {
-    match p {
-        Pat::App(_, _) => {
-            let (base, args) = p.flatten_app();
-            if let Pat::Var(v) = base {
-                out[*v] = out[*v].max(args.len());
-            } else {
-                max_var_app_arity(base, out);
-            }
-            for a in args {
-                max_var_app_arity(a, out);
-            }
-        }
-        Pat::Var(_) | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
-        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
-            max_var_app_arity(dom, out);
-            max_var_app_arity(cod, out);
-        }
-        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) => {
-            max_var_app_arity(a, out);
-            max_var_app_arity(b, out);
-        }
-        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) | Pat::Lam(a) => {
-            max_var_app_arity(a, out);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// LPO termination ordering on `Pat`
+// Relaxed structural CPO termination ordering on `Pat`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LpoSym {
+enum CpoSym {
     Prim(Prim),
     Fst,
     Snd,
-    App,
     QuotMk,
     Inl,
     Inr,
@@ -585,74 +584,142 @@ enum LpoSym {
     Either,
     Sigma,
     Pi,
-    Lam,
     Sort(Sort),
-    Local(usize),
 }
 
-impl LpoSym {
+impl CpoSym {
     /// Strict well-founded precedence rank. Symmetric pairs (`Fst`/`Snd`, `Inl`/`Inr`,
     /// type formers) share rank so distinct siblings remain incomparable.
     fn rank(self) -> u8 {
         match self {
-            LpoSym::Prim(Prim::WRect) => 16,
-            LpoSym::Prim(Prim::QuotInd) => 15,
-            LpoSym::Prim(Prim::QuotLift) => 14,
-            LpoSym::Prim(Prim::EitherRect) => 13,
-            LpoSym::Prim(Prim::SigRect) => 12,
-            LpoSym::Prim(Prim::UnitRect) => 11,
-            LpoSym::Fst | LpoSym::Snd => 10,
-            LpoSym::App => 9,
-            LpoSym::Prim(Prim::Absurd) => 8,
-            LpoSym::Prim(Prim::QuotSound) => 7,
-            LpoSym::Prim(Prim::Sup) => 6,
-            LpoSym::QuotMk => 5,
-            LpoSym::Inl | LpoSym::Inr => 4,
-            LpoSym::Pair => 3,
-            LpoSym::Prim(Prim::Pt) => 2,
-            LpoSym::Quotient
-            | LpoSym::Prim(Prim::W)
-            | LpoSym::Prim(Prim::Void)
-            | LpoSym::Prim(Prim::Unit)
-            | LpoSym::Either
-            | LpoSym::Sigma
-            | LpoSym::Pi
-            | LpoSym::Lam => 1,
-            LpoSym::Sort(_) | LpoSym::Local(_) => 0,
+            CpoSym::Prim(Prim::WRect) => 16,
+            CpoSym::Prim(Prim::QuotInd) => 15,
+            CpoSym::Prim(Prim::QuotLift) => 14,
+            CpoSym::Prim(Prim::EitherRect) => 13,
+            CpoSym::Prim(Prim::SigRect) => 12,
+            CpoSym::Prim(Prim::UnitRect) => 11,
+            CpoSym::Fst | CpoSym::Snd => 10,
+            CpoSym::Prim(Prim::QuotSound) => 9,
+            CpoSym::Prim(Prim::Absurd) => 8,
+            CpoSym::Prim(Prim::Sup) => 6,
+            CpoSym::QuotMk => 5,
+            CpoSym::Inl | CpoSym::Inr => 4,
+            CpoSym::Pair => 3,
+            CpoSym::Prim(Prim::Pt) => 2,
+            CpoSym::Quotient
+            | CpoSym::Prim(Prim::W)
+            | CpoSym::Prim(Prim::Void)
+            | CpoSym::Prim(Prim::Unit)
+            | CpoSym::Either
+            | CpoSym::Sigma
+            | CpoSym::Pi => 1,
+            CpoSym::Sort(_) => 0,
         }
     }
 }
 
-/// Decompose a non-`Var` `Pat` into `(head_symbol, children, binds_child_1)`.
-/// `binds_child_idx` records which child index (if any) opens a local binder.
-fn lpo_view(p: &Pat) -> Option<(LpoSym, Vec<&Pat>, Option<usize>)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalTag {
+    /// Matched binder opened on both LHS and RHS simultaneously.
+    Shared(usize),
+    /// Unmatched binder crossed inside LHS during subterm extraction.
+    SOnly,
+    /// Fresh binder opened on RHS (`X`-variable in CPO).
+    XVar,
+}
+
+/// Decompose a function-symbol `Pat` (excluding `Var`, `Wild`, `Local`, `Lam`,
+/// and non-`Prim` `App`) into `(head_symbol, children, binder_child_idx)`.
+fn cpo_sym_view(p: &Pat) -> Option<(CpoSym, Vec<&Pat>, Option<usize>)> {
     match p {
-        Pat::Var(_) => None,
-        Pat::Local(ix) => Some((LpoSym::Local(*ix), Vec::new(), None)),
-        Pat::Sort(s) => Some((LpoSym::Sort(*s), Vec::new(), None)),
-        Pat::Prim(pr) => Some((LpoSym::Prim(*pr), Vec::new(), None)),
-        Pat::Pi { dom, cod } => Some((LpoSym::Pi, vec![dom.as_ref(), cod.as_ref()], Some(1))),
-        Pat::Sigma { dom, cod } => Some((LpoSym::Sigma, vec![dom.as_ref(), cod.as_ref()], Some(1))),
-        Pat::Pair(a, b) => Some((LpoSym::Pair, vec![a.as_ref(), b.as_ref()], None)),
-        Pat::Fst(a) => Some((LpoSym::Fst, vec![a.as_ref()], None)),
-        Pat::Snd(a) => Some((LpoSym::Snd, vec![a.as_ref()], None)),
-        Pat::Either(a, b) => Some((LpoSym::Either, vec![a.as_ref(), b.as_ref()], None)),
-        Pat::Inl(a) => Some((LpoSym::Inl, vec![a.as_ref()], None)),
-        Pat::Inr(b) => Some((LpoSym::Inr, vec![b.as_ref()], None)),
-        Pat::Quotient(a, r) => Some((LpoSym::Quotient, vec![a.as_ref(), r.as_ref()], None)),
-        Pat::QuotMk(a) => Some((LpoSym::QuotMk, vec![a.as_ref()], None)),
-        Pat::Lam(b) => Some((LpoSym::Lam, vec![b.as_ref()], Some(0))),
+        Pat::Var(_) | Pat::Wild { .. } | Pat::Local(_) | Pat::Lam(_) => None,
+        Pat::Sort(s) => Some((CpoSym::Sort(*s), Vec::new(), None)),
+        Pat::Prim(pr) => Some((CpoSym::Prim(*pr), Vec::new(), None)),
+        Pat::Pi { dom, cod } => Some((CpoSym::Pi, vec![dom.as_ref(), cod.as_ref()], Some(1))),
+        Pat::Sigma { dom, cod } => Some((CpoSym::Sigma, vec![dom.as_ref(), cod.as_ref()], Some(1))),
+        Pat::Pair(a, b) => Some((CpoSym::Pair, vec![a.as_ref(), b.as_ref()], None)),
+        Pat::Fst(a) => Some((CpoSym::Fst, vec![a.as_ref()], None)),
+        Pat::Snd(a) => Some((CpoSym::Snd, vec![a.as_ref()], None)),
+        Pat::Either(a, b) => Some((CpoSym::Either, vec![a.as_ref(), b.as_ref()], None)),
+        Pat::Inl(a) => Some((CpoSym::Inl, vec![a.as_ref()], None)),
+        Pat::Inr(b) => Some((CpoSym::Inr, vec![b.as_ref()], None)),
+        Pat::Quotient(a, r) => Some((CpoSym::Quotient, vec![a.as_ref(), r.as_ref()], None)),
+        Pat::QuotMk(a) => Some((CpoSym::QuotMk, vec![a.as_ref()], None)),
         Pat::App(_, _) => {
             let (base, args) = p.flatten_app();
             if let Pat::Prim(pr) = base {
-                Some((LpoSym::Prim(*pr), args, None))
+                Some((CpoSym::Prim(*pr), args, None))
             } else {
-                let mut children = Vec::with_capacity(1 + args.len());
-                children.push(base);
-                children.extend(args);
-                Some((LpoSym::App, children, None))
+                None
             }
         }
+    }
+}
+
+fn lookup_local_tag(env: &[LocalTag], ix: usize) -> Option<LocalTag> {
+    if ix < env.len() {
+        Some(env[env.len() - 1 - ix])
+    } else {
+        None
+    }
+}
+
+/// Structural equality under CPO binder stacks (`Pat::Wild` never equals anything
+/// so subterms are never extracted from wildcard positions).
+fn pat_eq_cpo(
+    s: &Pat,
+    t: &Pat,
+    s_env: &mut Vec<LocalTag>,
+    t_env: &mut Vec<LocalTag>,
+    next_id: &mut usize,
+) -> bool {
+    match (s, t) {
+        (Pat::Wild { .. }, _) | (_, Pat::Wild { .. }) => false,
+        (Pat::Var(a), Pat::Var(b)) => a == b,
+        (Pat::Local(si), Pat::Local(ti)) => {
+            match (lookup_local_tag(s_env, *si), lookup_local_tag(t_env, *ti)) {
+                (Some(LocalTag::Shared(a)), Some(LocalTag::Shared(b))) => a == b,
+                _ => false,
+            }
+        }
+        (Pat::Sort(a), Pat::Sort(b)) => a == b,
+        (Pat::Prim(a), Pat::Prim(b)) => a == b,
+        (Pat::Lam(sb), Pat::Lam(tb)) => {
+            let id = *next_id;
+            *next_id += 1;
+            s_env.push(LocalTag::Shared(id));
+            t_env.push(LocalTag::Shared(id));
+            let eq = pat_eq_cpo(sb, tb, s_env, t_env, next_id);
+            s_env.pop();
+            t_env.pop();
+            eq
+        }
+        (Pat::Pi { dom: sd, cod: sc }, Pat::Pi { dom: td, cod: tc })
+        | (Pat::Sigma { dom: sd, cod: sc }, Pat::Sigma { dom: td, cod: tc }) => {
+            if !pat_eq_cpo(sd, td, s_env, t_env, next_id) {
+                return false;
+            }
+            let id = *next_id;
+            *next_id += 1;
+            s_env.push(LocalTag::Shared(id));
+            t_env.push(LocalTag::Shared(id));
+            let eq = pat_eq_cpo(sc, tc, s_env, t_env, next_id);
+            s_env.pop();
+            t_env.pop();
+            eq
+        }
+        (Pat::Pair(a1, b1), Pat::Pair(a2, b2))
+        | (Pat::Either(a1, b1), Pat::Either(a2, b2))
+        | (Pat::Quotient(a1, b1), Pat::Quotient(a2, b2))
+        | (Pat::App(a1, b1), Pat::App(a2, b2)) => {
+            pat_eq_cpo(a1, a2, s_env, t_env, next_id) && pat_eq_cpo(b1, b2, s_env, t_env, next_id)
+        }
+        (Pat::Fst(a), Pat::Fst(b))
+        | (Pat::Snd(a), Pat::Snd(b))
+        | (Pat::Inl(a), Pat::Inl(b))
+        | (Pat::Inr(a), Pat::Inr(b))
+        | (Pat::QuotMk(a), Pat::QuotMk(b)) => pat_eq_cpo(a, b, s_env, t_env, next_id),
+        _ => false,
     }
 }
 
@@ -660,6 +727,7 @@ fn lpo_view(p: &Pat) -> Option<(LpoSym, Vec<&Pat>, Option<usize>)> {
 pub fn has_free_local(p: &Pat, inner_bdepth: usize) -> bool {
     match p {
         Pat::Local(ix) => *ix >= inner_bdepth,
+        Pat::Wild { orig, .. } => has_free_local(orig, inner_bdepth),
         Pat::Var(_) | Pat::Sort(_) | Pat::Prim(_) => false,
         Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
             has_free_local(dom, inner_bdepth) || has_free_local(cod, inner_bdepth + 1)
@@ -674,53 +742,176 @@ pub fn has_free_local(p: &Pat, inner_bdepth: usize) -> bool {
     }
 }
 
-/// Strict Lexicographic Path Ordering `s >_LPO t` over normalized `Pat` terms.
-pub fn lpo_gt(s: &Pat, t: &Pat) -> bool {
-    let Some((fs, s_args, s_binder)) = lpo_view(s) else {
-        // Variables are never strictly greater than anything.
-        return false;
-    };
-
-    // Rule 1 (subterm): ∃ i, s_i >=_LPO t (only cross a binder when `t` has no free `Local`s).
-    for (i, si) in s_args.iter().enumerate() {
-        let crosses_binder = s_binder == Some(i);
-        if (!crosses_binder || !has_free_local(t, 0)) && lpo_ge(si, t) {
-            return true;
-        }
-    }
-
-    let Some((ft, t_args, _t_binder)) = lpo_view(t) else {
-        // `t` is `Pat::Var(v)`: already checked via Rule 1 above.
-        return false;
-    };
-
-    // Rule 2 (precedence): fs > ft and ∀ j, s >_LPO t_j.
-    if fs.rank() > ft.rank() {
-        return t_args.iter().all(|tj| {
-            // Note: crossing t's binder is fine if `tj` has no free locals, or if we compare
-            // structurally via Rule 2/3 below.
-            lpo_gt(s, tj)
-        });
-    }
-
-    // Rule 3 (same symbol, lexicographic status): fs == ft, s_args >_lex t_args, and ∀ j, s >_LPO t_j.
-    if fs == ft && s_args.len() == t_args.len() {
-        for (si, ti) in s_args.iter().zip(t_args.iter()) {
-            if si == ti {
-                continue;
-            }
-            if lpo_gt(si, ti) {
-                return t_args.iter().all(|tj| lpo_gt(s, tj));
-            }
-            return false;
-        }
-    }
-
-    false
+/// Relaxed structural Computability Path Ordering `s >_CPO t` over normalized `Pat` terms.
+/// Supports higher-order `@-right`, `λ-right`, matched `Lam`/`App` descent, and variadic
+/// `Prim` spines; relies on `FUEL_LIMIT` for impredicative edge cases.
+pub fn cpo_gt(s: &Pat, t: &Pat) -> bool {
+    let mut s_env = Vec::new();
+    let mut t_env = Vec::new();
+    let mut next_id = 0usize;
+    cpo_gt_in(s, t, &mut s_env, &mut t_env, &mut next_id)
 }
 
-fn lpo_ge(s: &Pat, t: &Pat) -> bool {
-    s == t || lpo_gt(s, t)
+fn cpo_ge_in(
+    s: &Pat,
+    t: &Pat,
+    s_env: &mut Vec<LocalTag>,
+    t_env: &mut Vec<LocalTag>,
+    next_id: &mut usize,
+) -> bool {
+    pat_eq_cpo(s, t, s_env, t_env, next_id) || cpo_gt_in(s, t, s_env, t_env, next_id)
+}
+
+fn cpo_gt_in(
+    s: &Pat,
+    t: &Pat,
+    s_env: &mut Vec<LocalTag>,
+    t_env: &mut Vec<LocalTag>,
+    next_id: &mut usize,
+) -> bool {
+    match s {
+        Pat::Var(_) | Pat::Local(_) | Pat::Wild { .. } => false,
+        Pat::Lam(sb) => {
+            // Subterm extraction across `s`'s binder.
+            s_env.push(LocalTag::SOnly);
+            let sub = cpo_ge_in(sb, t, s_env, t_env, next_id);
+            s_env.pop();
+            if sub {
+                return true;
+            }
+            // Matched `Lam` descent only (no `@-right`/`λ-right`/`X`-var under `Lam`).
+            if let Pat::Lam(tb) = t {
+                let id = *next_id;
+                *next_id += 1;
+                s_env.push(LocalTag::Shared(id));
+                t_env.push(LocalTag::Shared(id));
+                let ok = cpo_gt_in(sb, tb, s_env, t_env, next_id);
+                s_env.pop();
+                t_env.pop();
+                return ok;
+            }
+            false
+        }
+        Pat::App(u1, u2) if cpo_sym_view(s).is_none() => {
+            // Non-`Prim` application: subterm or strict monotone descent on matched `App`.
+            if cpo_ge_in(u1, t, s_env, t_env, next_id) || cpo_ge_in(u2, t, s_env, t_env, next_id) {
+                return true;
+            }
+            if let Pat::App(v1, v2) = t {
+                if cpo_sym_view(t).is_none() {
+                    let g1 = cpo_gt_in(u1, v1, s_env, t_env, next_id);
+                    let ge2 = cpo_ge_in(u2, v2, s_env, t_env, next_id);
+                    if g1 && ge2 {
+                        return true;
+                    }
+                    let ge1 = cpo_ge_in(u1, v1, s_env, t_env, next_id);
+                    let g2 = cpo_gt_in(u2, v2, s_env, t_env, next_id);
+                    return ge1 && g2;
+                }
+            }
+            false
+        }
+        _ => {
+            let Some((fs, s_args, s_binder)) = cpo_sym_view(s) else {
+                return false;
+            };
+            // Rule 1 (subterm): ∃ i, s_i >=_CPO t.
+            for (i, si) in s_args.iter().enumerate() {
+                if s_binder == Some(i) {
+                    s_env.push(LocalTag::SOnly);
+                    let ok = cpo_ge_in(si, t, s_env, t_env, next_id);
+                    s_env.pop();
+                    if ok {
+                        return true;
+                    }
+                } else if cpo_ge_in(si, t, s_env, t_env, next_id) {
+                    return true;
+                }
+            }
+            // Rule 2 (`X`-var): freshly opened RHS-only local variable.
+            if let Pat::Local(ix) = t {
+                if lookup_local_tag(t_env, *ix) == Some(LocalTag::XVar) {
+                    return true;
+                }
+            }
+            // Rule 3 (`@-right`): non-`Prim` application on RHS.
+            if let Pat::App(v1, v2) = t {
+                if cpo_sym_view(t).is_none() {
+                    return cpo_gt_in(s, v1, s_env, t_env, next_id)
+                        && cpo_gt_in(s, v2, s_env, t_env, next_id);
+                }
+            }
+            // Rule 4 (`λ-right`): abstraction on RHS opens an `X`-var.
+            if let Pat::Lam(tb) = t {
+                t_env.push(LocalTag::XVar);
+                let ok = cpo_gt_in(s, tb, s_env, t_env, next_id);
+                t_env.pop();
+                return ok;
+            }
+            let Some((ft, t_args, t_binder)) = cpo_sym_view(t) else {
+                return false;
+            };
+            // Rule 5 (precedence): fs > ft and ∀ j, s >_CPO t_j.
+            if fs.rank() > ft.rank() {
+                return t_args.iter().enumerate().all(|(j, tj)| {
+                    if t_binder == Some(j) {
+                        t_env.push(LocalTag::XVar);
+                        let ok = cpo_gt_in(s, tj, s_env, t_env, next_id);
+                        t_env.pop();
+                        ok
+                    } else {
+                        cpo_gt_in(s, tj, s_env, t_env, next_id)
+                    }
+                });
+            }
+            // Rule 6 (same symbol, variadic/prefix lexicographic status).
+            if fs == ft {
+                let prefix_len = s_args.len().min(t_args.len());
+                for k in 0..prefix_len {
+                    let both_bind = s_binder == Some(k) && t_binder == Some(k);
+                    if both_bind {
+                        let id = *next_id;
+                        *next_id += 1;
+                        s_env.push(LocalTag::Shared(id));
+                        t_env.push(LocalTag::Shared(id));
+                        let eq = pat_eq_cpo(s_args[k], t_args[k], s_env, t_env, next_id);
+                        if eq {
+                            s_env.pop();
+                            t_env.pop();
+                            continue;
+                        }
+                        let gt = cpo_gt_in(s_args[k], t_args[k], s_env, t_env, next_id);
+                        s_env.pop();
+                        t_env.pop();
+                        if !gt {
+                            return false;
+                        }
+                    } else {
+                        if pat_eq_cpo(s_args[k], t_args[k], s_env, t_env, next_id) {
+                            continue;
+                        }
+                        if !cpo_gt_in(s_args[k], t_args[k], s_env, t_env, next_id) {
+                            return false;
+                        }
+                    }
+                    // Strictly decreased at index `k`: verify `s > t_j` for all remaining `j > k`.
+                    return t_args.iter().enumerate().skip(k + 1).all(|(j, tj)| {
+                        if t_binder == Some(j) {
+                            t_env.push(LocalTag::XVar);
+                            let ok = cpo_gt_in(s, tj, s_env, t_env, next_id);
+                            t_env.pop();
+                            ok
+                        } else {
+                            cpo_gt_in(s, tj, s_env, t_env, next_id)
+                        }
+                    });
+                }
+                // Equal prefixes: strictly longer spine is strictly larger.
+                return s_args.len() > t_args.len();
+            }
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -740,7 +931,7 @@ pub enum PatUnify {
 /// Unify two `Pat`s over a shared variable space `0..total_vars`.
 pub fn unify_pats(p1: &Pat, p2: &Pat, total_vars: usize) -> PatUnify {
     let mut subst = vec![None; total_vars];
-    match unify_pat_in(p1, p2, &mut subst, 0) {
+    match unify_pat_in(p1, p2, &mut subst, 0, 0) {
         UnifyStep::Ok => PatUnify::Unified(subst),
         UnifyStep::Fail => PatUnify::NoOverlap,
         UnifyStep::Ambiguous => PatUnify::Ambiguous,
@@ -777,7 +968,7 @@ fn occurs_pat_var(v: usize, p: &Pat, subst: &[Option<Pat>]) -> bool {
                 false
             }
         }
-        Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => false,
+        Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => false,
         Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
             occurs_pat_var(v, dom, subst) || occurs_pat_var(v, cod, subst)
         }
@@ -800,6 +991,13 @@ pub fn apply_pat_subst(p: &Pat, subst: &[Option<Pat>]) -> Pat {
                 Pat::Var(*v)
             }
         }
+        Pat::Wild {
+            allowed_locals,
+            orig,
+        } => Pat::Wild {
+            allowed_locals: allowed_locals.clone(),
+            orig: Box::new(apply_pat_subst(orig, subst)),
+        },
         Pat::Local(ix) => Pat::Local(*ix),
         Pat::Sort(s) => Pat::Sort(*s),
         Pat::Prim(pr) => Pat::Prim(*pr),
@@ -843,10 +1041,80 @@ fn is_pat_neutral(p: &Pat) -> bool {
     ) || matches!(p, Pat::Prim(pr) if pr.is_callable_const())
 }
 
-fn unify_pat_in(p1: &Pat, p2: &Pat, subst: &mut [Option<Pat>], depth: usize) -> UnifyStep {
+fn pat_only_uses_allowed_locals(p: &Pat, bdepth: usize, inner: usize, allowed: &[usize]) -> bool {
+    match p {
+        Pat::Local(ix) => {
+            if *ix < inner {
+                true
+            } else {
+                let outer = *ix - inner;
+                if outer < bdepth {
+                    allowed.contains(&(bdepth - 1 - outer))
+                } else {
+                    false
+                }
+            }
+        }
+        Pat::Wild { orig, .. } => pat_only_uses_allowed_locals(orig, bdepth, inner, allowed),
+        Pat::Var(_) | Pat::Sort(_) | Pat::Prim(_) => true,
+        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
+            pat_only_uses_allowed_locals(dom, bdepth, inner, allowed)
+                && pat_only_uses_allowed_locals(cod, bdepth, inner + 1, allowed)
+        }
+        Pat::Lam(b) => pat_only_uses_allowed_locals(b, bdepth, inner + 1, allowed),
+        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) | Pat::App(a, b) => {
+            pat_only_uses_allowed_locals(a, bdepth, inner, allowed)
+                && pat_only_uses_allowed_locals(b, bdepth, inner, allowed)
+        }
+        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) => {
+            pat_only_uses_allowed_locals(a, bdepth, inner, allowed)
+        }
+    }
+}
+
+fn unify_pat_in(
+    p1: &Pat,
+    p2: &Pat,
+    subst: &mut [Option<Pat>],
+    depth: usize,
+    bdepth: usize,
+) -> UnifyStep {
     let a = resolve_pat_var(p1, subst);
     let b = resolve_pat_var(p2, subst);
     match (&a, &b) {
+        (Pat::Wild { .. }, Pat::Wild { .. }) => UnifyStep::Ok,
+        (
+            Pat::Wild {
+                allowed_locals,
+                orig,
+            },
+            other,
+        ) => {
+            if !pat_only_uses_allowed_locals(other, bdepth, 0, allowed_locals) {
+                return UnifyStep::Fail;
+            }
+            unify_pat_in(orig, other, subst, depth, bdepth)
+        }
+        (
+            other,
+            Pat::Wild {
+                allowed_locals,
+                orig,
+            },
+        ) => {
+            if !pat_only_uses_allowed_locals(other, bdepth, 0, allowed_locals) {
+                return UnifyStep::Fail;
+            }
+            unify_pat_in(other, orig, subst, depth, bdepth)
+        }
+        // Conservative fail-closed guard for unary Miller codomain patterns `App(Var(v), Local(0))`.
+        (m, other) | (other, m)
+            if depth > 0
+                && is_unary_miller_var(m).is_some()
+                && !matches!(other, Pat::Var(_) | Pat::Wild { .. }) =>
+        {
+            UnifyStep::Ambiguous
+        }
         (Pat::Var(v1), Pat::Var(v2)) if v1 == v2 => UnifyStep::Ok,
         (Pat::Var(v), other) => {
             if occurs_pat_var(*v, other, subst) || has_free_local(other, 0) {
@@ -892,24 +1160,26 @@ fn unify_pat_in(p1: &Pat, p2: &Pat, subst: &mut [Option<Pat>], depth: usize) -> 
         },
         (Pat::Pi { dom: d1, cod: c1 }, Pat::Pi { dom: d2, cod: c2 })
         | (Pat::Sigma { dom: d1, cod: c1 }, Pat::Sigma { dom: d2, cod: c2 }) => {
-            match unify_pat_in(d1, d2, subst, depth + 1) {
-                UnifyStep::Ok => unify_pat_in(c1, c2, subst, depth + 1),
+            match unify_pat_in(d1, d2, subst, depth + 1, bdepth) {
+                UnifyStep::Ok => unify_pat_in(c1, c2, subst, depth + 1, bdepth + 1),
                 other => other,
             }
         }
         (Pat::Pair(a1, b1), Pat::Pair(a2, b2))
         | (Pat::Either(a1, b1), Pat::Either(a2, b2))
         | (Pat::Quotient(a1, b1), Pat::Quotient(a2, b2))
-        | (Pat::App(a1, b1), Pat::App(a2, b2)) => match unify_pat_in(a1, a2, subst, depth + 1) {
-            UnifyStep::Ok => unify_pat_in(b1, b2, subst, depth + 1),
-            other => other,
-        },
+        | (Pat::App(a1, b1), Pat::App(a2, b2)) => {
+            match unify_pat_in(a1, a2, subst, depth + 1, bdepth) {
+                UnifyStep::Ok => unify_pat_in(b1, b2, subst, depth + 1, bdepth),
+                other => other,
+            }
+        }
         (Pat::Fst(x), Pat::Fst(y))
         | (Pat::Snd(x), Pat::Snd(y))
         | (Pat::Inl(x), Pat::Inl(y))
         | (Pat::Inr(x), Pat::Inr(y))
-        | (Pat::QuotMk(x), Pat::QuotMk(y))
-        | (Pat::Lam(x), Pat::Lam(y)) => unify_pat_in(x, y, subst, depth + 1),
+        | (Pat::QuotMk(x), Pat::QuotMk(y)) => unify_pat_in(x, y, subst, depth + 1, bdepth),
+        (Pat::Lam(x), Pat::Lam(y)) => unify_pat_in(x, y, subst, depth + 1, bdepth + 1),
         // Conservative fail-closed guard for η-overlap between a lambda and a callable neutral
         // inside already-matched compound heads (`depth > 0`); at root `depth == 0`, a rule LHS
         // is never a `Lam` so a `Lam` subterm cannot match a rule root.
@@ -1015,27 +1285,79 @@ fn is_callable_for_eta(v: &Value) -> bool {
 /// referenced by `Closure.term` (so unused captured sentinels inside `\_. (\z. z)`
 /// do not spuriously fail the scope check).
 fn mentions_sentinel_value(v: &Value, sentinel_base: usize) -> bool {
-    match v {
-        Value::Var(l) => *l >= sentinel_base,
-        Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => false,
-        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
-            mentions_sentinel_value(f, sentinel_base) || mentions_sentinel_value(a, sentinel_base)
-        }
-        Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
-            mentions_sentinel_value(dom, sentinel_base)
-                || mentions_sentinel_core(&cod.term, &cod.env, 0, sentinel_base)
-        }
-        Value::Lam { body, .. } => mentions_sentinel_core(&body.term, &body.env, 0, sentinel_base),
-        Value::Inl(a) | Value::Inr(a) | Value::Fst(a) | Value::Snd(a) | Value::QuotMk(a) => {
-            mentions_sentinel_value(a, sentinel_base)
-        }
-        Value::Meta { spine, .. } => spine
-            .iter()
-            .any(|e| mentions_sentinel_value(e, sentinel_base)),
-    }
+    mentions_forbidden_sentinel_value(v, sentinel_base, &[], &[])
 }
 
 fn mentions_sentinel_core(t: &Core, env: &[Value], c: usize, sentinel_base: usize) -> bool {
+    mentions_forbidden_sentinel_core(t, env, c, sentinel_base, &[], &[])
+}
+
+fn is_forbidden_sentinel(
+    l: usize,
+    sentinel_base: usize,
+    local_sentinels: &[usize],
+    allowed_locals: &[usize],
+) -> bool {
+    l >= sentinel_base
+        && !allowed_locals
+            .iter()
+            .any(|&d| local_sentinels.get(d) == Some(&l))
+}
+
+fn mentions_forbidden_sentinel_value(
+    v: &Value,
+    sentinel_base: usize,
+    local_sentinels: &[usize],
+    allowed_locals: &[usize],
+) -> bool {
+    match v {
+        Value::Var(l) => is_forbidden_sentinel(*l, sentinel_base, local_sentinels, allowed_locals),
+        Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => false,
+        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
+            mentions_forbidden_sentinel_value(f, sentinel_base, local_sentinels, allowed_locals)
+                || mentions_forbidden_sentinel_value(
+                    a,
+                    sentinel_base,
+                    local_sentinels,
+                    allowed_locals,
+                )
+        }
+        Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
+            mentions_forbidden_sentinel_value(dom, sentinel_base, local_sentinels, allowed_locals)
+                || mentions_forbidden_sentinel_core(
+                    &cod.term,
+                    &cod.env,
+                    0,
+                    sentinel_base,
+                    local_sentinels,
+                    allowed_locals,
+                )
+        }
+        Value::Lam { body, .. } => mentions_forbidden_sentinel_core(
+            &body.term,
+            &body.env,
+            0,
+            sentinel_base,
+            local_sentinels,
+            allowed_locals,
+        ),
+        Value::Inl(a) | Value::Inr(a) | Value::Fst(a) | Value::Snd(a) | Value::QuotMk(a) => {
+            mentions_forbidden_sentinel_value(a, sentinel_base, local_sentinels, allowed_locals)
+        }
+        Value::Meta { spine, .. } => spine.iter().any(|e| {
+            mentions_forbidden_sentinel_value(e, sentinel_base, local_sentinels, allowed_locals)
+        }),
+    }
+}
+
+fn mentions_forbidden_sentinel_core(
+    t: &Core,
+    env: &[Value],
+    c: usize,
+    sentinel_base: usize,
+    local_sentinels: &[usize],
+    allowed_locals: &[usize],
+) -> bool {
     match t {
         Core::Bound(ix) => {
             if *ix < c + 1 {
@@ -1045,38 +1367,110 @@ fn mentions_sentinel_core(t: &Core, env: &[Value], c: usize, sentinel_base: usiz
             if e >= env.len() {
                 return false;
             }
-            mentions_sentinel_value(&env[env.len() - 1 - e], sentinel_base)
+            mentions_forbidden_sentinel_value(
+                &env[env.len() - 1 - e],
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            )
         }
         Core::Hole {
             spine: Some(sp), ..
-        } => sp
-            .iter()
-            .any(|e| mentions_sentinel_core(e, env, c, sentinel_base)),
-        Core::Hole { spine: None, .. } => env
-            .iter()
-            .any(|e| mentions_sentinel_value(e, sentinel_base)),
+        } => sp.iter().any(|e| {
+            mentions_forbidden_sentinel_core(
+                e,
+                env,
+                c,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            )
+        }),
+        Core::Hole { spine: None, .. } => env.iter().any(|e| {
+            mentions_forbidden_sentinel_value(e, sentinel_base, local_sentinels, allowed_locals)
+        }),
         Core::Global(_, _) | Core::Sort(_) | Core::Prim(_) => false,
         Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
-            mentions_sentinel_core(dom, env, c, sentinel_base)
-                || mentions_sentinel_core(cod, env, c + 1, sentinel_base)
+            mentions_forbidden_sentinel_core(
+                dom,
+                env,
+                c,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            ) || mentions_forbidden_sentinel_core(
+                cod,
+                env,
+                c + 1,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            )
         }
         Core::Pair(a, b)
         | Core::Either(a, b)
         | Core::App(a, b)
         | Core::Quotient(a, b)
         | Core::Ann(a, b) => {
-            mentions_sentinel_core(a, env, c, sentinel_base)
-                || mentions_sentinel_core(b, env, c, sentinel_base)
+            mentions_forbidden_sentinel_core(
+                a,
+                env,
+                c,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            ) || mentions_forbidden_sentinel_core(
+                b,
+                env,
+                c,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            )
         }
         Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
-            mentions_sentinel_core(a, env, c, sentinel_base)
+            mentions_forbidden_sentinel_core(
+                a,
+                env,
+                c,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            )
         }
-        Core::Lam { body, .. } => mentions_sentinel_core(body, env, c + 1, sentinel_base),
+        Core::Lam { body, .. } => mentions_forbidden_sentinel_core(
+            body,
+            env,
+            c + 1,
+            sentinel_base,
+            local_sentinels,
+            allowed_locals,
+        ),
         Core::Let { ann, val, body, .. } => {
-            ann.as_ref()
-                .is_some_and(|a| mentions_sentinel_core(a, env, c, sentinel_base))
-                || mentions_sentinel_core(val, env, c, sentinel_base)
-                || mentions_sentinel_core(body, env, c + 1, sentinel_base)
+            ann.as_ref().is_some_and(|a| {
+                mentions_forbidden_sentinel_core(
+                    a,
+                    env,
+                    c,
+                    sentinel_base,
+                    local_sentinels,
+                    allowed_locals,
+                )
+            }) || mentions_forbidden_sentinel_core(
+                val,
+                env,
+                c,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            ) || mentions_forbidden_sentinel_core(
+                body,
+                env,
+                c + 1,
+                sentinel_base,
+                local_sentinels,
+                allowed_locals,
+            )
         }
     }
 }
@@ -1177,6 +1571,31 @@ fn match_pat_node(
             return Ok(false);
         }
         bindings[*v] = Some(val_ref.clone());
+        return Ok(true);
+    }
+
+    if let Pat::Wild { allowed_locals, .. } = pat {
+        // Resolve an already-assigned Meta at head without forcing WHNF on arbitrary terms.
+        let resolved;
+        let val_ref = if let Value::Meta { id, spine, .. } = val {
+            if let Some(r) = (ctx.metas)(*id, spine) {
+                resolved = r;
+                &resolved
+            } else {
+                return Ok(false);
+            }
+        } else {
+            val
+        };
+        // Scope guard: forced dot-pattern must not reference forbidden local sentinels.
+        if mentions_forbidden_sentinel_value(
+            val_ref,
+            sentinel_base,
+            local_sentinels,
+            allowed_locals,
+        ) {
+            return Ok(false);
+        }
         return Ok(true);
     }
 
@@ -1294,6 +1713,16 @@ fn match_pat_node(
             level_map,
         ),
         (Pat::Lam(pbody), Value::Lam { body, .. }) => {
+            if let Some(v) = is_unary_miller_var(pbody) {
+                if mentions_sentinel_core(&body.term, &body.env, 0, sentinel_base) {
+                    return Ok(false);
+                }
+                bindings[v] = Some(Value::Lam {
+                    name: "_".to_string(),
+                    body: body.clone(),
+                });
+                return Ok(true);
+            }
             let s_lvl = *next_sentinel;
             *next_sentinel += 1;
             let vbody = ctx.apply_closure(body, Value::Var(s_lvl), depth - 1)?;
@@ -1315,6 +1744,13 @@ fn match_pat_node(
             res
         }
         (Pat::Lam(pbody), other) if is_callable_for_eta(other) => {
+            if let Some(v) = is_unary_miller_var(pbody) {
+                if mentions_sentinel_value(other, sentinel_base) {
+                    return Ok(false);
+                }
+                bindings[v] = Some(other.clone());
+                return Ok(true);
+            }
             let s_lvl = *next_sentinel;
             *next_sentinel += 1;
             let vbody = ctx.do_apply(other.clone(), Value::Var(s_lvl), depth - 1)?;
@@ -1361,6 +1797,16 @@ fn match_pat_node(
                 level_map,
             )? {
                 return Ok(false);
+            }
+            if let Some(v) = is_unary_miller_var(pc) {
+                if mentions_sentinel_core(&vc.term, &vc.env, 0, sentinel_base) {
+                    return Ok(false);
+                }
+                bindings[v] = Some(Value::Lam {
+                    name: "_".to_string(),
+                    body: vc.clone(),
+                });
+                return Ok(true);
             }
             let s_lvl = *next_sentinel;
             *next_sentinel += 1;

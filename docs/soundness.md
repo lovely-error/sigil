@@ -270,18 +270,26 @@ and the pin.
      ✗ `examples/fail_leib_lift.sig`).
   3. **Confluence & termination**: normalizing both sides to full
      $\beta\delta\iota R$-normal form eliminates $\delta$-overlaps; Gate 2
-     enforces non-variable neutral heads, redex freedom, strict
-     left-linearity, a higher-order arity guard, and a fixed well-founded
-     LPO precedence; Gate 3 verifies joinability of every $\iota$-critical
-     pair (for every eliminator scrutinee variable in LHS) and every
-     rule-vs-rule critical pair (including proper self-overlaps) via typed
-     `conv_at` (failing closed on ambiguous $\lambda$/neutral overlaps).
-     `FUEL_LIMIT` and `EVAL_DEPTH_LIMIT` remain the hard totality backstop.
-     Note: confluence of user rewrite rules combined with typed $\eta$
-     remains an open theoretical gap outside mechanized metatheory.
-- **Enforcement**: `src/core/rewrite.rs` (pattern validation, LPO, pattern
-  unification, binder-aware matching) and `src/check/rewrite.rs` (4-gate
-  admission pipeline). Pins: `examples/rewrite.sig`,
+     enforces non-variable neutral heads, redex freedom, strict binder
+     exhaustiveness, type-forced dot-patterns (`Pat::Wild` with
+     `allowed_locals` scope guards verified by speculative `infer`,
+     keeping non-forced duplicates rejected and `whnf_in` conversion-free),
+     unary Miller codomain matching with outer-sentinel scope checks, and a
+     relaxed structural CPO termination ordering (`@_right`, `λ_right`,
+     matched `Lam`/`App` descent, variadic `Prim` spines; relaxed
+     impredicative extraction relies on `FUEL_LIMIT`). Gate 3 verifies
+     joinability of every $\iota$-critical pair (for every eliminator
+     scrutinee variable in LHS) and every rule-vs-rule critical pair
+     (including proper self-overlaps) via typed `conv_at` (failing closed
+     on ambiguous $\lambda$/neutral or unary Miller overlaps). `FUEL_LIMIT`
+     and `EVAL_DEPTH_LIMIT` remain the hard totality backstop. Note:
+     confluence of user rewrite rules combined with typed $\eta$ remains an
+     open theoretical gap outside mechanized metatheory.
+- **Enforcement**: `src/core/rewrite.rs` (pattern validation, CPO, pattern
+  unification, forced-wildcard & Miller-codomain matching) and
+  `src/check/rewrite.rs` (4-gate admission pipeline with speculative forced
+  dot-pattern inference). Pins: `examples/rewrite.sig`,
+  `examples/fail_funext_beta.sig`,
   ✗ `examples/fail_rewrite_comm.sig`,
   ✗ `examples/fail_rewrite_unused_void.sig`,
   ✗ `examples/fail_rewrite_iota_cp.sig`,

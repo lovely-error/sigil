@@ -660,40 +660,40 @@ fn rewrite_pattern_validation_and_redex_rejection() {
         DirectionReject::ContainsRedex
     );
 
-    // Higher-order arity increase rejected: `fst f ~> f f` (or `absurd A f ~> f A`).
+    // Higher-order application on RHS (`absurd A f ~> f A`) is now admitted by CPO `@-right`.
     let ho_lhs = Core::app(
         Core::app(Core::Prim(Prim::Absurd), Core::Bound(1)),
         Core::Bound(0),
     );
     let ho_rhs = Core::app(Core::Bound(0), Core::Bound(1));
-    assert_eq!(
-        validate_direction(&ho_lhs, &ho_rhs, 2, &[]).unwrap_err(),
-        DirectionReject::HigherOrderArityIncrease(1)
-    );
+    let (ho_head, ho_arity, _, _) =
+        validate_direction(&ho_lhs, &ho_rhs, 2, &[]).expect("CPO admits absurd A f ~> f A");
+    assert_eq!(ho_head, RewriteHead::Prim(Prim::Absurd));
+    assert_eq!(ho_arity, 2);
 }
 
 #[test]
-fn rewrite_lpo_ordering() {
-    use super::rewrite::{lpo_gt, Pat};
+fn rewrite_cpo_ordering() {
+    use super::rewrite::{cpo_gt, Pat};
     let x = Pat::Var(0);
     let y = Pat::Var(1);
 
     // Subterm decrease: `fst x > x`.
     let fst_x = Pat::Fst(Box::new(x.clone()));
-    assert!(lpo_gt(&fst_x, &x));
-    assert!(!lpo_gt(&x, &fst_x));
-    assert!(!lpo_gt(&fst_x, &fst_x));
+    assert!(cpo_gt(&fst_x, &x));
+    assert!(!cpo_gt(&x, &fst_x));
+    assert!(!cpo_gt(&fst_x, &fst_x));
 
     // Symmetric siblings incomparable: `fst x` vs `snd x`, `inl x` vs `inr x`.
     let snd_x = Pat::Snd(Box::new(x.clone()));
-    assert!(!lpo_gt(&fst_x, &snd_x));
-    assert!(!lpo_gt(&snd_x, &fst_x));
+    assert!(!cpo_gt(&fst_x, &snd_x));
+    assert!(!cpo_gt(&snd_x, &fst_x));
     let inl_x = Pat::Inl(Box::new(x.clone()));
     let inr_x = Pat::Inr(Box::new(x.clone()));
-    assert!(!lpo_gt(&inl_x, &inr_x));
-    assert!(!lpo_gt(&inr_x, &inl_x));
+    assert!(!cpo_gt(&inl_x, &inr_x));
+    assert!(!cpo_gt(&inr_x, &inl_x));
 
-    // Eliminator > constructor: `absurd Unit x > inl x` (Wait: Absurd rank 8 > Inl rank 4).
+    // Eliminator > constructor: `absurd Unit x > inl x`.
     let abs_ux = Pat::App(
         Box::new(Pat::App(
             Box::new(Pat::Prim(Prim::Absurd)),
@@ -701,8 +701,94 @@ fn rewrite_lpo_ordering() {
         )),
         Box::new(x.clone()),
     );
-    assert!(lpo_gt(&abs_ux, &inl_x));
-    assert!(!lpo_gt(&inl_x, &abs_ux));
+    assert!(cpo_gt(&abs_ux, &inl_x));
+    assert!(!cpo_gt(&inl_x, &abs_ux));
+
+    // CPO `@-right`: `absurd A f > f A`.
+    let abs_af = Pat::App(
+        Box::new(Pat::App(
+            Box::new(Pat::Prim(Prim::Absurd)),
+            Box::new(x.clone()),
+        )),
+        Box::new(y.clone()),
+    );
+    let f_a = Pat::App(Box::new(y.clone()), Box::new(x.clone()));
+    assert!(cpo_gt(&abs_af, &f_a));
+    assert!(!cpo_gt(&f_a, &abs_af));
+
+    // Irreflexivity of non-Prim `App` and `Lam`.
+    assert!(!cpo_gt(&f_a, &f_a));
+    let lam_x = Pat::Lam(Box::new(Pat::Local(0)));
+    assert!(!cpo_gt(&lam_x, &lam_x));
+
+    // CPO `λ-right`: `absurd f x > \z. f z x`.
+    let lam_fzx = Pat::Lam(Box::new(Pat::App(
+        Box::new(Pat::App(Box::new(y.clone()), Box::new(Pat::Local(0)))),
+        Box::new(x.clone()),
+    )));
+    assert!(cpo_gt(&abs_af, &lam_fzx));
+
+    // Matched `Lam` decrease: `\z. fst z > \z. z`, not reversed.
+    let lam_fst_z = Pat::Lam(Box::new(Pat::Fst(Box::new(Pat::Local(0)))));
+    assert!(cpo_gt(&lam_fst_z, &lam_x));
+    assert!(!cpo_gt(&lam_x, &lam_fst_z));
+
+    // Variadic `Prim` spine: `either_rect A B (\_. C -> D) f g e x > either_rect A B (\_. D) (\a. f a x) (\b. g b x) e`.
+    let mk_app = |f: Pat, a: Pat| Pat::App(Box::new(f), Box::new(a));
+    let er_lhs = mk_app(
+        mk_app(
+            mk_app(
+                mk_app(
+                    mk_app(
+                        mk_app(
+                            mk_app(Pat::Prim(Prim::EitherRect), Pat::Var(0)),
+                            Pat::Var(1),
+                        ),
+                        Pat::Lam(Box::new(Pat::Pi {
+                            dom: Box::new(Pat::Var(2)),
+                            cod: Box::new(Pat::Var(3)),
+                        })),
+                    ),
+                    Pat::Var(4),
+                ),
+                Pat::Var(5),
+            ),
+            Pat::Var(6),
+        ),
+        Pat::Var(7),
+    );
+    let er_rhs = mk_app(
+        mk_app(
+            mk_app(
+                mk_app(
+                    mk_app(
+                        mk_app(Pat::Prim(Prim::EitherRect), Pat::Var(0)),
+                        Pat::Var(1),
+                    ),
+                    Pat::Lam(Box::new(Pat::Var(3))),
+                ),
+                Pat::Lam(Box::new(mk_app(
+                    mk_app(Pat::Var(4), Pat::Local(0)),
+                    Pat::Var(7),
+                ))),
+            ),
+            Pat::Lam(Box::new(mk_app(
+                mk_app(Pat::Var(5), Pat::Local(0)),
+                Pat::Var(7),
+            ))),
+        ),
+        Pat::Var(6),
+    );
+    assert!(cpo_gt(&er_lhs, &er_rhs));
+    assert!(!cpo_gt(&er_rhs, &er_lhs));
+
+    // `Pat::Wild` never participates in subterm extraction.
+    let wild_x = Pat::Wild {
+        allowed_locals: vec![],
+        orig: Box::new(x.clone()),
+    };
+    let fst_wild_x = Pat::Fst(Box::new(wild_x));
+    assert!(!cpo_gt(&fst_wild_x, &x));
 
     // Commutativity incomparable: `absurd x y` vs `absurd y x`.
     let ab_xy = Pat::App(
@@ -719,8 +805,138 @@ fn rewrite_lpo_ordering() {
         )),
         Box::new(x.clone()),
     );
-    assert!(!lpo_gt(&ab_xy, &ab_yx));
-    assert!(!lpo_gt(&ab_yx, &ab_xy));
+    assert!(!cpo_gt(&ab_xy, &ab_yx));
+    assert!(!cpo_gt(&ab_yx, &ab_xy));
+}
+
+#[test]
+fn rewrite_wild_scope_guard_and_miller_codomain() {
+    use super::rewrite::{Pat, RewriteHead, RewriteRule};
+
+    // Rule: `absurd (\h. .(x)) y ~> x` where `.(x)` is a `Pat::Wild` forbidding `h` (local depth 0).
+    let wild_no_local = Pat::Wild {
+        allowed_locals: vec![],
+        orig: Box::new(Pat::Var(0)),
+    };
+    let lhs = Pat::App(
+        Box::new(Pat::App(
+            Box::new(Pat::Prim(Prim::Absurd)),
+            Box::new(Pat::Lam(Box::new(wild_no_local))),
+        )),
+        Box::new(Pat::Var(0)),
+    );
+    let mut globals = GlobalVals::new();
+    globals.rules.push(RewriteRule {
+        id: 0,
+        proof_global: 0,
+        proof_name: "wild_guard".into(),
+        level_vars: vec![],
+        arity: 1,
+        var_types: vec![],
+        eq_ty: Core::Sort(Sort::Star),
+        head: RewriteHead::Prim(Prim::Absurd),
+        spine_arity: 2,
+        lhs,
+        rhs: Core::Bound(0),
+    });
+
+    // Allowed: `\h. Var(0)` does not mention `h`.
+    let ok_t = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::Prim(Prim::Absurd)),
+            Box::new(Value::Lam {
+                name: "h".into(),
+                body: Closure::new(vec![Value::Var(0)], Core::Bound(1)),
+            }),
+        )),
+        Box::new(Value::Var(1)),
+    );
+    let mut fuel = FUEL_LIMIT;
+    assert!(matches!(
+        whnf(&ok_t, &globals, &mut fuel).unwrap(),
+        Value::Var(1)
+    ));
+
+    // Forbidden: `\h. h` references local binder `h` outside `allowed_locals = []`.
+    let bad_t = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::Prim(Prim::Absurd)),
+            Box::new(Value::Lam {
+                name: "h".into(),
+                body: Closure::new(vec![], Core::Bound(0)),
+            }),
+        )),
+        Box::new(Value::Var(1)),
+    );
+    let mut fuel2 = FUEL_LIMIT;
+    assert!(matches!(
+        whnf(&bad_t, &globals, &mut fuel2).unwrap(),
+        Value::App(_, _)
+    ));
+
+    // Miller codomain capture: `absurd ((x:A) -> B x) y ~> B y`.
+    let miller_lhs = Pat::App(
+        Box::new(Pat::App(
+            Box::new(Pat::Prim(Prim::Absurd)),
+            Box::new(Pat::Pi {
+                dom: Box::new(Pat::Var(0)),
+                cod: Box::new(Pat::App(Box::new(Pat::Var(1)), Box::new(Pat::Local(0)))),
+            }),
+        )),
+        Box::new(Pat::Var(2)),
+    );
+    // arity = 3 -> A=Var(0)/Bound(2), B=Var(1)/Bound(1), y=Var(2)/Bound(0).
+    let miller_rhs = Core::app(Core::Bound(1), Core::Bound(0));
+    let mut mg = GlobalVals::new();
+    mg.rules.push(RewriteRule {
+        id: 0,
+        proof_global: 0,
+        proof_name: "miller_cod".into(),
+        level_vars: vec![],
+        arity: 3,
+        var_types: vec![],
+        eq_ty: Core::Sort(Sort::Star),
+        head: RewriteHead::Prim(Prim::Absurd),
+        spine_arity: 2,
+        lhs: miller_lhs,
+        rhs: miller_rhs,
+    });
+
+    // Non-dependent codomain `Unit -> Bool` (i.e. `B = \_. Bool`) matches and reduces to `Bool`.
+    let nondep_target = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::Prim(Prim::Absurd)),
+            Box::new(Value::Pi {
+                name: "_".into(),
+                dom: Box::new(Value::Prim(Prim::Unit)),
+                cod: Closure::new(vec![], Core::Prim(Prim::Void)),
+            }),
+        )),
+        Box::new(Value::Prim(Prim::Pt)),
+    );
+    let mut fuel3 = FUEL_LIMIT;
+    assert!(matches!(
+        whnf(&nondep_target, &mg, &mut fuel3).unwrap(),
+        Value::Prim(Prim::Void)
+    ));
+
+    // Dependent codomain `(x:Unit) -> x` applied to `()` reduces to `()`.
+    let dep_target = Value::App(
+        Box::new(Value::App(
+            Box::new(Value::Prim(Prim::Absurd)),
+            Box::new(Value::Pi {
+                name: "x".into(),
+                dom: Box::new(Value::Prim(Prim::Unit)),
+                cod: Closure::new(vec![], Core::Bound(0)),
+            }),
+        )),
+        Box::new(Value::Prim(Prim::Pt)),
+    );
+    let mut fuel4 = FUEL_LIMIT;
+    assert!(matches!(
+        whnf(&dep_target, &mg, &mut fuel4).unwrap(),
+        Value::Prim(Prim::Pt)
+    ));
 }
 
 #[test]

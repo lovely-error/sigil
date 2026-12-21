@@ -14,12 +14,15 @@
 
 use std::collections::HashMap;
 
-use super::{Checker, RewriteEntry};
+use super::{Checker, Ctx, RewriteEntry};
 use crate::core::{
-    apply_pat_subst, core_to_pat, eval, level_vars_constraint, level_vars_core, no_metas, quote_m,
-    unify_pats, validate_direction, Closure, ConvCtx, Core, Env, EvalCtx, GlobalVals, Pat,
-    PatUnify, Prim, RewriteReject, RewriteRule, Sort, Value, EVAL_DEPTH_LIMIT, FUEL_LIMIT,
+    apply_pat_subst, classify_lhs_head, core_to_pat, eval, is_unary_miller_var,
+    level_vars_constraint, level_vars_core, no_metas, quote_m, unify_pats, validate_direction,
+    validate_direction_pat, Closure, ConvCtx, Core, DirectionReject, Env, EvalCtx, GlobalVals, Pat,
+    PatUnify, Prim, RewriteHead, RewriteReject, RewriteRule, Sort, Value, EVAL_DEPTH_LIMIT,
+    FUEL_LIMIT,
 };
+use crate::levels::check_satisfiable;
 use crate::lexer::Span;
 use crate::meta::free_levels_value;
 
@@ -130,18 +133,26 @@ impl Checker {
             }
         }
 
-        // Gate 2: Orientation & termination (`l ~> r`, then `r ~> l`).
+        // Gate 2: Orientation, forced dot-pattern inference & CPO termination (`l ~> r`, then `r ~> l`).
         let (head, spine_arity, lhs_pat, rhs_core) =
-            match validate_direction(&lhs_norm, &rhs_norm, arity, &ty_lvs) {
+            match self.orient_direction(&lhs_norm, &rhs_norm, &var_types_norm, arity, &ty_lvs) {
                 Ok((head, spine_arity, lhs_pat, _rhs_pat)) => {
                     (head, spine_arity, lhs_pat, rhs_norm.clone())
                 }
-                Err(fwd) => match validate_direction(&rhs_norm, &lhs_norm, arity, &ty_lvs) {
-                    Ok((head, spine_arity, lhs_pat, _rhs_pat)) => {
-                        (head, spine_arity, lhs_pat, lhs_norm.clone())
+                Err(fwd) => {
+                    match self.orient_direction(
+                        &rhs_norm,
+                        &lhs_norm,
+                        &var_types_norm,
+                        arity,
+                        &ty_lvs,
+                    ) {
+                        Ok((head, spine_arity, lhs_pat, _rhs_pat)) => {
+                            (head, spine_arity, lhs_pat, lhs_norm.clone())
+                        }
+                        Err(rev) => return Err(RewriteReject::Unorientable { fwd, rev }),
                     }
-                    Err(rev) => return Err(RewriteReject::Unorientable { fwd, rev }),
-                },
+                }
             };
 
         let candidate = RewriteRule {
@@ -168,6 +179,284 @@ impl Checker {
         // Gate 4: Commit.
         let rule_id = self.gvals.rules.push(candidate);
         Ok(rule_id)
+    }
+
+    /// Try strict-linear validation first; if a variable repeats, attempt to
+    /// infer type-forced dot-patterns (`Pat::Wild`) verified by speculative `infer`.
+    fn orient_direction(
+        &mut self,
+        lhs_core: &Core,
+        rhs_core: &Core,
+        var_types_norm: &[Core],
+        arity: usize,
+        ty_lvs: &[u32],
+    ) -> Result<(RewriteHead, usize, Pat, Pat), DirectionReject> {
+        match validate_direction(lhs_core, rhs_core, arity, ty_lvs) {
+            Ok(ok) => Ok(ok),
+            Err(DirectionReject::NonLinearVar(_)) => {
+                let lin_lhs =
+                    self.try_linearize_forced_dots(lhs_core, var_types_norm, arity, ty_lvs)?;
+                validate_direction_pat(lin_lhs, lhs_core, rhs_core, arity, ty_lvs)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn try_linearize_forced_dots(
+        &mut self,
+        lhs_core: &Core,
+        var_types_norm: &[Core],
+        arity: usize,
+        ty_lvs: &[u32],
+    ) -> Result<Pat, DirectionReject> {
+        let base_pat = core_to_pat(lhs_core, arity, true)?;
+        if classify_lhs_head(&base_pat).is_none() {
+            return Err(DirectionReject::InvalidHead);
+        }
+
+        let mut occs: Vec<VarOcc> = Vec::new();
+        let mut path_buf = Vec::new();
+        let mut scrutinee_paths: Vec<Vec<PathStep>> = Vec::new();
+        collect_var_occs(&base_pat, &mut path_buf, 3, &mut occs, &mut scrutinee_paths);
+
+        // Group occurrences by variable id and enforce strict binder exhaustiveness.
+        let mut by_var: Vec<Vec<usize>> = vec![Vec::new(); arity];
+        for (idx, occ) in occs.iter().enumerate() {
+            by_var[occ.var].push(idx);
+        }
+        let mut first_nonlin = 0usize;
+        let mut found_nonlin = false;
+        for (v, list) in by_var.iter().enumerate() {
+            if list.is_empty() {
+                return Err(DirectionReject::UnusedBinder(v));
+            }
+            if list.len() > 1 && !found_nonlin {
+                first_nonlin = v;
+                found_nonlin = true;
+            }
+        }
+        if !found_nonlin {
+            return Ok(base_pat);
+        }
+
+        // Choose one primary occurrence per variable (highest priority; ties leftmost).
+        let mut primary_of: Vec<Vec<PathStep>> = vec![Vec::new(); arity];
+        let mut wild_paths: Vec<Vec<PathStep>> = Vec::new();
+        for (v, list) in by_var.iter().enumerate() {
+            let best_idx = *list
+                .iter()
+                .max_by_key(|&&idx| (occs[idx].priority, usize::MAX - idx))
+                .expect("non-empty list");
+            primary_of[v] = occs[best_idx].path.clone();
+            for &idx in list {
+                if idx != best_idx {
+                    wild_paths.push(occs[idx].path.clone());
+                }
+            }
+        }
+
+        // Pre-coarsen `App`-head wild paths (`?B x` -> `.(B x)`, `?f a` -> `.(f a)`)
+        // to fixed point so holes never sit in `infer`-head position.
+        loop {
+            let mut lifted = false;
+            let snapshot = wild_paths.clone();
+            for wp in &snapshot {
+                if wp.last() == Some(&PathStep::AppF) && wp.len() > 1 {
+                    let parent = wp[..wp.len() - 1].to_vec();
+                    if !scrutinee_paths.contains(&parent)
+                        && !primary_of.iter().any(|p| p.starts_with(&parent))
+                    {
+                        wild_paths.retain(|p| !p.starts_with(&parent));
+                        wild_paths.push(parent);
+                        lifted = true;
+                        break;
+                    }
+                }
+            }
+            if !lifted {
+                break;
+            }
+        }
+
+        // Build telescope typing context once for speculative inference.
+        let mut base_ctx = Ctx::default();
+        let mut env: Env = Vec::with_capacity(arity);
+        for (k, vt_core) in var_types_norm.iter().enumerate().take(arity) {
+            let Ok(vt_v) = eval(vt_core, &env, &self.gvals) else {
+                return Err(DirectionReject::NonLinearVar(first_nonlin));
+            };
+            base_ctx.push_named(format!("x{k}"), vt_v, Value::Var(k));
+            env.push(Value::Var(k));
+        }
+
+        let mut rotated_vars: Vec<Vec<Vec<PathStep>>> = vec![Vec::new(); arity];
+
+        for _attempt in 0..8 {
+            let candidate_pat = build_wild_pat(&base_pat, &mut Vec::new(), &wild_paths, 0);
+            let mut holes: Vec<ForcedHoleInfo> = Vec::new();
+            let holed_core = pat_to_holed_core(
+                &candidate_pat,
+                arity,
+                0,
+                &mut Vec::new(),
+                &mut holes,
+                &mut self.hole_supply,
+            );
+
+            let ckpt = self.ucheckpoint();
+            let infer_res = self.infer(&holed_core, &base_ctx);
+            let drain_res = if infer_res.is_ok() {
+                self.drain_postponed()
+            } else {
+                Ok(())
+            };
+
+            let constraints_ok = if infer_res.is_ok() && drain_res.is_ok() {
+                let no_new_ty_lv_constraints = !self.ucons[ckpt.ucons..].iter().any(|c| {
+                    let mut clvs = Vec::new();
+                    level_vars_constraint(c, &mut clvs);
+                    clvs.iter().any(|u| ty_lvs.contains(u))
+                });
+                no_new_ty_lv_constraints && check_satisfiable(&self.ucons).is_ok()
+            } else {
+                false
+            };
+
+            let postponed_ok = self.postponed.len() == ckpt.postponed;
+            let mut unsolved_paths: Vec<Vec<PathStep>> = Vec::new();
+            let mut all_verified =
+                infer_res.is_ok() && drain_res.is_ok() && postponed_ok && constraints_ok;
+
+            if all_verified {
+                for h in &holes {
+                    let Some(entry) = self.metas.get(&h.id).cloned() else {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    };
+                    if entry.assigned.is_none() {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    }
+                    let (Some(octx), Some(raw_ty)) = (entry.origin_ctx.as_ref(), entry.ty.as_ref())
+                    else {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    };
+                    let Ok(ty_v) = self.zonk_value(raw_ty) else {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    };
+                    let sol_meta = Value::Meta {
+                        id: h.id,
+                        span: entry.span,
+                        spine: octx.values.clone(),
+                    };
+                    let Ok(sol_val) = self.zonk_value(&sol_meta) else {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    };
+                    if crate::meta::contains_meta(&sol_val) {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    }
+                    let orig_core = remap_orig_to_octx(&h.orig, arity, h.bdepth, &h.allowed_locals);
+                    let Ok(orig_val) = eval(&orig_core, &octx.values, &self.gvals) else {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    };
+                    let mut vt: Vec<Option<Value>> = Vec::with_capacity(octx.len());
+                    let mut vt_ok = true;
+                    for t_opt in octx.types.iter().take(octx.len()) {
+                        match t_opt {
+                            Some(t) => match self.zonk_value(t) {
+                                Ok(zt) => vt.push(Some(zt)),
+                                Err(_) => {
+                                    vt_ok = false;
+                                    break;
+                                }
+                            },
+                            None => vt.push(None),
+                        }
+                    }
+                    if !vt_ok {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                        continue;
+                    }
+                    let mut fuel = FUEL_LIMIT;
+                    let mut local_ucs = Vec::new();
+                    let mut conv =
+                        ConvCtx::new(&self.gvals, &no_metas, &mut fuel, &mut local_ucs, true);
+                    let eq = conv
+                        .conv_at(octx.len(), &sol_val, &orig_val, &ty_v, &mut vt, 0)
+                        .unwrap_or(false);
+                    if !eq || !local_ucs.is_empty() {
+                        all_verified = false;
+                        unsolved_paths.push(h.path.clone());
+                    }
+                }
+            }
+
+            self.urollback(&ckpt);
+
+            if all_verified {
+                return Ok(candidate_pat);
+            }
+
+            // Decide how to refine `wild_paths` for the next attempt (only on actual unsolved paths).
+            let mut progressed = false;
+
+            if !unsolved_paths.is_empty() {
+                // First try coarsening any unsolved hole inside a compound non-primary `App` subtree.
+                for up in &unsolved_paths {
+                    if let Some(anc) = find_coarsenable_ancestor(
+                        &base_pat,
+                        up,
+                        &primary_of,
+                        &scrutinee_paths,
+                        &wild_paths,
+                    ) {
+                        wild_paths.retain(|wp| !wp.starts_with(&anc));
+                        wild_paths.push(anc);
+                        progressed = true;
+                        break;
+                    }
+                }
+                // Otherwise, try rotating the primary occurrence of an unsolved leaf variable.
+                if !progressed {
+                    for up in &unsolved_paths {
+                        if let Some(Pat::Var(v)) = pat_at_path(&base_pat, up) {
+                            let old_primary = primary_of[*v].clone();
+                            if !scrutinee_paths.contains(&old_primary)
+                                && !rotated_vars[*v].contains(up)
+                            {
+                                rotated_vars[*v].push(old_primary.clone());
+                                wild_paths.retain(|wp| wp != up);
+                                if !wild_paths.contains(&old_primary) {
+                                    wild_paths.push(old_primary);
+                                }
+                                primary_of[*v] = up.clone();
+                                progressed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !progressed {
+                break;
+            }
+        }
+
+        Err(DirectionReject::NonLinearVar(first_nonlin))
     }
 
     /// Peel leading `Pi` binders from a closed theorem type and recognize
@@ -366,7 +655,7 @@ fn collect_iota_sites(pat: &Pat, out: &mut Vec<IotaSite>) {
         Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) | Pat::Lam(a) => {
             collect_iota_sites(a, out);
         }
-        Pat::Var(_) | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+        Pat::Var(_) | Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
     }
 }
 
@@ -591,12 +880,12 @@ fn collect_non_var_subterms<'a>(
     path: &mut Vec<PathStep>,
     out: &mut Vec<(Vec<PathStep>, &'a Pat)>,
 ) {
-    if matches!(pat, Pat::Var(_)) {
+    if matches!(pat, Pat::Var(_) | Pat::Wild { .. }) || is_unary_miller_var(pat).is_some() {
         return;
     }
     out.push((path.clone(), pat));
     match pat {
-        Pat::Var(_) | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+        Pat::Var(_) | Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
         Pat::Pi { dom, cod } => {
             path.push(PathStep::PiDom);
             collect_non_var_subterms(dom, path, out);
@@ -892,6 +1181,13 @@ fn check_pair_overlaps(
 fn remap_pat_vars(p: &Pat, lvl_of: &HashMap<usize, usize>) -> Pat {
     match p {
         Pat::Var(v) => Pat::Var(*lvl_of.get(v).expect("resolved pat has only free vars")),
+        Pat::Wild {
+            allowed_locals,
+            orig,
+        } => Pat::Wild {
+            allowed_locals: allowed_locals.clone(),
+            orig: Box::new(remap_pat_vars(orig, lvl_of)),
+        },
         Pat::Local(ix) => Pat::Local(*ix),
         Pat::Sort(s) => Pat::Sort(*s),
         Pat::Prim(pr) => Pat::Prim(*pr),
@@ -926,4 +1222,626 @@ fn remap_pat_vars(p: &Pat, lvl_of: &HashMap<usize, usize>) -> Pat {
             Box::new(remap_pat_vars(a, lvl_of)),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 2 helper: type-forced dot-pattern inference
+// ---------------------------------------------------------------------------
+
+struct VarOcc {
+    var: usize,
+    path: Vec<PathStep>,
+    priority: u8,
+}
+
+struct ForcedHoleInfo {
+    id: u32,
+    orig: Pat,
+    bdepth: usize,
+    allowed_locals: Vec<usize>,
+    path: Vec<PathStep>,
+}
+
+fn collect_var_occs(
+    pat: &Pat,
+    path: &mut Vec<PathStep>,
+    priority: u8,
+    out: &mut Vec<VarOcc>,
+    scrutinee_paths: &mut Vec<Vec<PathStep>>,
+) {
+    let at_root = path.is_empty();
+    match pat {
+        Pat::Var(v) => {
+            out.push(VarOcc {
+                var: *v,
+                path: path.clone(),
+                priority,
+            });
+        }
+        Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+        Pat::Fst(a) | Pat::Snd(a) => {
+            path.push(if matches!(pat, Pat::Fst(_)) {
+                PathStep::Fst
+            } else {
+                PathStep::Snd
+            });
+            if matches!(a.as_ref(), Pat::Var(_)) {
+                scrutinee_paths.push(path.clone());
+            }
+            let child_prio = if at_root || matches!(a.as_ref(), Pat::Var(_)) {
+                4
+            } else {
+                priority
+            };
+            collect_var_occs(a, path, child_prio, out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::App(_, _) => {
+            let (base, args) = pat.flatten_app();
+            let base_prio = if at_root {
+                3
+            } else if matches!(base, Pat::Local(_)) {
+                2
+            } else {
+                priority
+            };
+            let scrut_idx = match base {
+                Pat::Prim(Prim::EitherRect) if args.len() >= 6 => Some(5),
+                Pat::Prim(Prim::SigRect) if args.len() >= 5 => Some(4),
+                Pat::Prim(Prim::UnitRect) if args.len() >= 3 => Some(2),
+                Pat::Prim(Prim::QuotLift) | Pat::Prim(Prim::QuotInd) if args.len() >= 6 => Some(5),
+                Pat::Prim(Prim::WRect) if args.len() >= 5 => Some(4),
+                _ => None,
+            };
+            let type_arg_end = match base {
+                Pat::Prim(Prim::EitherRect)
+                | Pat::Prim(Prim::QuotLift)
+                | Pat::Prim(Prim::QuotInd)
+                | Pat::Prim(Prim::WRect)
+                | Pat::Prim(Prim::Sup)
+                | Pat::Prim(Prim::W) => 2,
+                Pat::Prim(Prim::SigRect) | Pat::Prim(Prim::QuotSound) | Pat::Prim(Prim::Absurd) => {
+                    1
+                }
+                _ => 0,
+            };
+
+            let depth_start = path.len();
+            // Build per-arg step paths: args[i] sits under `(args.len() - 1 - i)` `AppF` steps and one `AppA`.
+            for (i, arg) in args.iter().enumerate() {
+                let f_steps = args.len() - 1 - i;
+                for _ in 0..f_steps {
+                    path.push(PathStep::AppF);
+                }
+                path.push(PathStep::AppA);
+                let is_scrut = scrut_idx == Some(i);
+                if is_scrut && matches!(arg, Pat::Var(_)) {
+                    scrutinee_paths.push(path.clone());
+                }
+                let arg_prio = if is_scrut {
+                    4
+                } else if (at_root && matches!(base, Pat::Prim(_))) || matches!(base, Pat::Local(_))
+                {
+                    3
+                } else if i < type_arg_end {
+                    1
+                } else {
+                    priority.min(2)
+                };
+                collect_var_occs(arg, path, arg_prio, out, scrutinee_paths);
+                path.truncate(depth_start);
+            }
+            for _ in 0..args.len() {
+                path.push(PathStep::AppF);
+            }
+            collect_var_occs(base, path, base_prio, out, scrutinee_paths);
+            path.truncate(depth_start);
+        }
+        Pat::Pi { dom, cod } => {
+            path.push(PathStep::PiDom);
+            collect_var_occs(dom, path, 1, out, scrutinee_paths);
+            path.pop();
+            path.push(PathStep::PiCod);
+            collect_var_occs(cod, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::Sigma { dom, cod } => {
+            path.push(PathStep::SigmaDom);
+            collect_var_occs(dom, path, 1, out, scrutinee_paths);
+            path.pop();
+            path.push(PathStep::SigmaCod);
+            collect_var_occs(cod, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::Pair(a, b) => {
+            path.push(PathStep::PairL);
+            collect_var_occs(a, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+            path.push(PathStep::PairR);
+            collect_var_occs(b, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::Either(a, b) => {
+            path.push(PathStep::EitherL);
+            collect_var_occs(a, path, 1, out, scrutinee_paths);
+            path.pop();
+            path.push(PathStep::EitherR);
+            collect_var_occs(b, path, 1, out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::Quotient(a, r) => {
+            path.push(PathStep::QuotDom);
+            collect_var_occs(a, path, 1, out, scrutinee_paths);
+            path.pop();
+            path.push(PathStep::QuotRel);
+            collect_var_occs(r, path, 1, out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::Inl(a) => {
+            path.push(PathStep::Inl);
+            collect_var_occs(a, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::Inr(a) => {
+            path.push(PathStep::Inr);
+            collect_var_occs(a, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::QuotMk(a) => {
+            path.push(PathStep::QuotMk);
+            collect_var_occs(a, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+        }
+        Pat::Lam(b) => {
+            path.push(PathStep::Lam);
+            collect_var_occs(b, path, priority.min(2), out, scrutinee_paths);
+            path.pop();
+        }
+    }
+}
+
+fn collect_local_depths(pat: &Pat, bdepth: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    collect_local_depths_in(pat, bdepth, 0, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn collect_local_depths_in(pat: &Pat, bdepth: usize, inner: usize, out: &mut Vec<usize>) {
+    match pat {
+        Pat::Local(ix) => {
+            if *ix >= inner {
+                let outer = *ix - inner;
+                if outer < bdepth {
+                    out.push(bdepth - 1 - outer);
+                }
+            }
+        }
+        Pat::Wild { orig, .. } => collect_local_depths_in(orig, bdepth, inner, out),
+        Pat::Var(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
+            collect_local_depths_in(dom, bdepth, inner, out);
+            collect_local_depths_in(cod, bdepth, inner + 1, out);
+        }
+        Pat::Lam(b) => collect_local_depths_in(b, bdepth, inner + 1, out),
+        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) | Pat::App(a, b) => {
+            collect_local_depths_in(a, bdepth, inner, out);
+            collect_local_depths_in(b, bdepth, inner, out);
+        }
+        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) => {
+            collect_local_depths_in(a, bdepth, inner, out);
+        }
+    }
+}
+
+fn build_wild_pat(
+    pat: &Pat,
+    path: &mut Vec<PathStep>,
+    wild_paths: &[Vec<PathStep>],
+    bdepth: usize,
+) -> Pat {
+    if wild_paths.iter().any(|wp| wp == path) {
+        return Pat::Wild {
+            allowed_locals: collect_local_depths(pat, bdepth),
+            orig: Box::new(pat.clone()),
+        };
+    }
+    match pat {
+        Pat::Var(_) | Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => pat.clone(),
+        Pat::Pi { dom, cod } => {
+            path.push(PathStep::PiDom);
+            let d = build_wild_pat(dom, path, wild_paths, bdepth);
+            path.pop();
+            path.push(PathStep::PiCod);
+            let c = build_wild_pat(cod, path, wild_paths, bdepth + 1);
+            path.pop();
+            Pat::Pi {
+                dom: Box::new(d),
+                cod: Box::new(c),
+            }
+        }
+        Pat::Sigma { dom, cod } => {
+            path.push(PathStep::SigmaDom);
+            let d = build_wild_pat(dom, path, wild_paths, bdepth);
+            path.pop();
+            path.push(PathStep::SigmaCod);
+            let c = build_wild_pat(cod, path, wild_paths, bdepth + 1);
+            path.pop();
+            Pat::Sigma {
+                dom: Box::new(d),
+                cod: Box::new(c),
+            }
+        }
+        Pat::Pair(a, b) => {
+            path.push(PathStep::PairL);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            path.push(PathStep::PairR);
+            let pb = build_wild_pat(b, path, wild_paths, bdepth);
+            path.pop();
+            Pat::Pair(Box::new(pa), Box::new(pb))
+        }
+        Pat::Fst(a) => {
+            path.push(PathStep::Fst);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            Pat::Fst(Box::new(pa))
+        }
+        Pat::Snd(a) => {
+            path.push(PathStep::Snd);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            Pat::Snd(Box::new(pa))
+        }
+        Pat::Either(a, b) => {
+            path.push(PathStep::EitherL);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            path.push(PathStep::EitherR);
+            let pb = build_wild_pat(b, path, wild_paths, bdepth);
+            path.pop();
+            Pat::Either(Box::new(pa), Box::new(pb))
+        }
+        Pat::Inl(a) => {
+            path.push(PathStep::Inl);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            Pat::Inl(Box::new(pa))
+        }
+        Pat::Inr(a) => {
+            path.push(PathStep::Inr);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            Pat::Inr(Box::new(pa))
+        }
+        Pat::Quotient(a, r) => {
+            path.push(PathStep::QuotDom);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            path.push(PathStep::QuotRel);
+            let pr = build_wild_pat(r, path, wild_paths, bdepth);
+            path.pop();
+            Pat::Quotient(Box::new(pa), Box::new(pr))
+        }
+        Pat::QuotMk(a) => {
+            path.push(PathStep::QuotMk);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            Pat::QuotMk(Box::new(pa))
+        }
+        Pat::Lam(b) => {
+            path.push(PathStep::Lam);
+            let pb = build_wild_pat(b, path, wild_paths, bdepth + 1);
+            path.pop();
+            Pat::Lam(Box::new(pb))
+        }
+        Pat::App(f, a) => {
+            path.push(PathStep::AppF);
+            let pf = build_wild_pat(f, path, wild_paths, bdepth);
+            path.pop();
+            path.push(PathStep::AppA);
+            let pa = build_wild_pat(a, path, wild_paths, bdepth);
+            path.pop();
+            Pat::App(Box::new(pf), Box::new(pa))
+        }
+    }
+}
+
+fn pat_to_holed_core(
+    pat: &Pat,
+    arity: usize,
+    bdepth: usize,
+    path: &mut Vec<PathStep>,
+    holes: &mut Vec<ForcedHoleInfo>,
+    hole_supply: &mut u32,
+) -> Core {
+    match pat {
+        Pat::Wild {
+            allowed_locals,
+            orig,
+        } => {
+            let id = *hole_supply;
+            *hole_supply += 1;
+            let mut spine = Vec::with_capacity(arity + allowed_locals.len());
+            for v in 0..arity {
+                spine.push(Core::Bound(bdepth + (arity - 1 - v)));
+            }
+            for &d in allowed_locals {
+                spine.push(Core::Bound(bdepth - 1 - d));
+            }
+            holes.push(ForcedHoleInfo {
+                id,
+                orig: (**orig).clone(),
+                bdepth,
+                allowed_locals: allowed_locals.clone(),
+                path: path.clone(),
+            });
+            Core::Hole {
+                id,
+                span: Span::empty(0),
+                spine: Some(spine),
+            }
+        }
+        Pat::Var(v) => Core::Bound(bdepth + (arity - 1 - *v)),
+        Pat::Local(ix) => Core::Bound(*ix),
+        Pat::Sort(s) => Core::Sort(*s),
+        Pat::Prim(p) => Core::Prim(*p),
+        Pat::Pi { dom, cod } => {
+            path.push(PathStep::PiDom);
+            let d = pat_to_holed_core(dom, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            path.push(PathStep::PiCod);
+            let c = pat_to_holed_core(cod, arity, bdepth + 1, path, holes, hole_supply);
+            path.pop();
+            Core::Pi {
+                name: "_".to_string(),
+                dom: Box::new(d),
+                cod: Box::new(c),
+            }
+        }
+        Pat::Sigma { dom, cod } => {
+            path.push(PathStep::SigmaDom);
+            let d = pat_to_holed_core(dom, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            path.push(PathStep::SigmaCod);
+            let c = pat_to_holed_core(cod, arity, bdepth + 1, path, holes, hole_supply);
+            path.pop();
+            Core::Sigma {
+                name: "_".to_string(),
+                dom: Box::new(d),
+                cod: Box::new(c),
+            }
+        }
+        Pat::Pair(a, b) => {
+            path.push(PathStep::PairL);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            path.push(PathStep::PairR);
+            let cb = pat_to_holed_core(b, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::Pair(Box::new(ca), Box::new(cb))
+        }
+        Pat::Fst(a) => {
+            path.push(PathStep::Fst);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::Fst(Box::new(ca))
+        }
+        Pat::Snd(a) => {
+            path.push(PathStep::Snd);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::Snd(Box::new(ca))
+        }
+        Pat::Either(a, b) => {
+            path.push(PathStep::EitherL);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            path.push(PathStep::EitherR);
+            let cb = pat_to_holed_core(b, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::Either(Box::new(ca), Box::new(cb))
+        }
+        Pat::Inl(a) => {
+            path.push(PathStep::Inl);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::Inl(Box::new(ca))
+        }
+        Pat::Inr(a) => {
+            path.push(PathStep::Inr);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::Inr(Box::new(ca))
+        }
+        Pat::Quotient(a, r) => {
+            path.push(PathStep::QuotDom);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            path.push(PathStep::QuotRel);
+            let cr = pat_to_holed_core(r, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::Quotient(Box::new(ca), Box::new(cr))
+        }
+        Pat::QuotMk(a) => {
+            path.push(PathStep::QuotMk);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::QuotMk(Box::new(ca))
+        }
+        Pat::Lam(b) => {
+            path.push(PathStep::Lam);
+            let cb = pat_to_holed_core(b, arity, bdepth + 1, path, holes, hole_supply);
+            path.pop();
+            Core::Lam {
+                name: "_".to_string(),
+                body: Box::new(cb),
+            }
+        }
+        Pat::App(f, a) => {
+            path.push(PathStep::AppF);
+            let cf = pat_to_holed_core(f, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            path.push(PathStep::AppA);
+            let ca = pat_to_holed_core(a, arity, bdepth, path, holes, hole_supply);
+            path.pop();
+            Core::App(Box::new(cf), Box::new(ca))
+        }
+    }
+}
+
+fn remap_orig_to_octx(pat: &Pat, arity: usize, bdepth: usize, allowed_locals: &[usize]) -> Core {
+    remap_orig_in(pat, arity, bdepth, 0, allowed_locals)
+}
+
+fn remap_orig_in(
+    pat: &Pat,
+    arity: usize,
+    bdepth: usize,
+    inner: usize,
+    allowed_locals: &[usize],
+) -> Core {
+    let octx_len = arity + allowed_locals.len();
+    match pat {
+        Pat::Var(v) => Core::Bound(inner + (octx_len - 1 - *v)),
+        Pat::Local(ix) => {
+            if *ix < inner {
+                Core::Bound(*ix)
+            } else {
+                let outer = *ix - inner;
+                let depth = bdepth - 1 - outer;
+                let pos = allowed_locals
+                    .iter()
+                    .position(|&d| d == depth)
+                    .expect("orig local depth must be in allowed_locals");
+                Core::Bound(inner + (octx_len - 1 - (arity + pos)))
+            }
+        }
+        Pat::Wild { orig, .. } => remap_orig_in(orig, arity, bdepth, inner, allowed_locals),
+        Pat::Sort(s) => Core::Sort(*s),
+        Pat::Prim(p) => Core::Prim(*p),
+        Pat::Pi { dom, cod } => Core::Pi {
+            name: "_".to_string(),
+            dom: Box::new(remap_orig_in(dom, arity, bdepth, inner, allowed_locals)),
+            cod: Box::new(remap_orig_in(cod, arity, bdepth, inner + 1, allowed_locals)),
+        },
+        Pat::Sigma { dom, cod } => Core::Sigma {
+            name: "_".to_string(),
+            dom: Box::new(remap_orig_in(dom, arity, bdepth, inner, allowed_locals)),
+            cod: Box::new(remap_orig_in(cod, arity, bdepth, inner + 1, allowed_locals)),
+        },
+        Pat::Pair(a, b) => Core::Pair(
+            Box::new(remap_orig_in(a, arity, bdepth, inner, allowed_locals)),
+            Box::new(remap_orig_in(b, arity, bdepth, inner, allowed_locals)),
+        ),
+        Pat::Fst(a) => Core::Fst(Box::new(remap_orig_in(
+            a,
+            arity,
+            bdepth,
+            inner,
+            allowed_locals,
+        ))),
+        Pat::Snd(a) => Core::Snd(Box::new(remap_orig_in(
+            a,
+            arity,
+            bdepth,
+            inner,
+            allowed_locals,
+        ))),
+        Pat::Either(a, b) => Core::Either(
+            Box::new(remap_orig_in(a, arity, bdepth, inner, allowed_locals)),
+            Box::new(remap_orig_in(b, arity, bdepth, inner, allowed_locals)),
+        ),
+        Pat::Inl(a) => Core::Inl(Box::new(remap_orig_in(
+            a,
+            arity,
+            bdepth,
+            inner,
+            allowed_locals,
+        ))),
+        Pat::Inr(a) => Core::Inr(Box::new(remap_orig_in(
+            a,
+            arity,
+            bdepth,
+            inner,
+            allowed_locals,
+        ))),
+        Pat::Quotient(a, r) => Core::Quotient(
+            Box::new(remap_orig_in(a, arity, bdepth, inner, allowed_locals)),
+            Box::new(remap_orig_in(r, arity, bdepth, inner, allowed_locals)),
+        ),
+        Pat::QuotMk(a) => Core::QuotMk(Box::new(remap_orig_in(
+            a,
+            arity,
+            bdepth,
+            inner,
+            allowed_locals,
+        ))),
+        Pat::Lam(b) => Core::Lam {
+            name: "_".to_string(),
+            body: Box::new(remap_orig_in(b, arity, bdepth, inner + 1, allowed_locals)),
+        },
+        Pat::App(f, a) => Core::App(
+            Box::new(remap_orig_in(f, arity, bdepth, inner, allowed_locals)),
+            Box::new(remap_orig_in(a, arity, bdepth, inner, allowed_locals)),
+        ),
+    }
+}
+
+fn pat_at_path<'a>(pat: &'a Pat, path: &[PathStep]) -> Option<&'a Pat> {
+    let mut cur = pat;
+    for step in path {
+        cur = match (step, cur) {
+            (PathStep::PiDom, Pat::Pi { dom, .. }) => dom,
+            (PathStep::PiCod, Pat::Pi { cod, .. }) => cod,
+            (PathStep::SigmaDom, Pat::Sigma { dom, .. }) => dom,
+            (PathStep::SigmaCod, Pat::Sigma { cod, .. }) => cod,
+            (PathStep::PairL, Pat::Pair(a, _)) => a,
+            (PathStep::PairR, Pat::Pair(_, b)) => b,
+            (PathStep::Fst, Pat::Fst(a)) => a,
+            (PathStep::Snd, Pat::Snd(a)) => a,
+            (PathStep::EitherL, Pat::Either(a, _)) => a,
+            (PathStep::EitherR, Pat::Either(_, b)) => b,
+            (PathStep::Inl, Pat::Inl(a)) => a,
+            (PathStep::Inr, Pat::Inr(a)) => a,
+            (PathStep::QuotDom, Pat::Quotient(a, _)) => a,
+            (PathStep::QuotRel, Pat::Quotient(_, r)) => r,
+            (PathStep::QuotMk, Pat::QuotMk(a)) => a,
+            (PathStep::Lam, Pat::Lam(b)) => b,
+            (PathStep::AppF, Pat::App(f, _)) => f,
+            (PathStep::AppA, Pat::App(_, a)) => a,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn is_coarsenable_node(pat: &Pat) -> bool {
+    matches!(pat, Pat::App(_, _))
+}
+
+fn find_coarsenable_ancestor(
+    base_pat: &Pat,
+    path: &[PathStep],
+    primary_of: &[Vec<PathStep>],
+    scrutinee_paths: &[Vec<PathStep>],
+    wild_paths: &[Vec<PathStep>],
+) -> Option<Vec<PathStep>> {
+    // Walk ancestors from parent up toward root (never coarsen root itself).
+    for len in (1..path.len()).rev() {
+        let anc = path[..len].to_vec();
+        if wild_paths.contains(&anc) || scrutinee_paths.contains(&anc) {
+            continue;
+        }
+        if primary_of.iter().any(|p| p.starts_with(&anc)) {
+            continue;
+        }
+        if let Some(node) = pat_at_path(base_pat, &anc) {
+            if is_coarsenable_node(node) {
+                return Some(anc);
+            }
+        }
+    }
+    None
 }

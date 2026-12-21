@@ -1,12 +1,13 @@
 //! Bidirectional type checking, inference, sort formation, and subsumption.
 
-use super::{whnfed, CheckError, Checker, Ctx, UOut};
+use super::{whnfed, CheckError, Checker, Ctx, MetaEntry, MetaSolution, UOut};
 use crate::core::{
     eval_prim_type, subst_level_value, subst_vars_value, Closure, Core, Prim, Sort, Value,
     FUEL_LIMIT,
 };
 use crate::levels::{Constraint, Level, Rel};
-use crate::meta::{contains_meta, contains_meta_core};
+use crate::lexer::Span;
+use crate::meta::{contains_meta, contains_meta_core, used_free_levels_value};
 use std::collections::HashMap;
 
 impl Checker {
@@ -91,8 +92,13 @@ impl Checker {
                 self.eval(ty, &ctx.values).map_err(CheckError::from)
             }
             Core::Hole { id, span, spine } => {
-                if spine.is_some() {
-                    self.infer(ty, ctx)?;
+                if let Some(sp_c) = spine {
+                    if !self.metas.contains_key(id) {
+                        let sort_ty = Value::Sort(Sort::Type(self.fresh_level()));
+                        self.register_restricted_hole(*id, *span, sp_c, sort_ty, ctx)?;
+                    } else {
+                        self.infer(ty, ctx)?;
+                    }
                 } else {
                     let existing_ty = self.metas.get(id).and_then(|e| e.ty.clone());
                     match existing_ty {
@@ -279,6 +285,97 @@ impl Checker {
     }
 
     // -- inference ----------------------------------------------------------
+
+    /// Register a fresh metavariable restricted to the distinct `Core::Bound`
+    /// variables listed in `sp_c`, remapping `expected_ty` and binder types
+    /// into that compact `origin_ctx`.
+    fn register_restricted_hole(
+        &mut self,
+        id: u32,
+        span: Span,
+        sp_c: &[Core],
+        expected_ty: Value,
+        ctx: &Ctx,
+    ) -> Result<(), CheckError> {
+        let mut orig_lvls = Vec::with_capacity(sp_c.len());
+        let mut fwd_map = HashMap::with_capacity(sp_c.len());
+        for (pos, arg) in sp_c.iter().enumerate() {
+            let Core::Bound(ix) = arg else {
+                return Err(CheckError::new(
+                    "restricted hole spine must contain only bound variables".to_string(),
+                ));
+            };
+            if *ix >= ctx.len() {
+                return Err(CheckError::new(
+                    "restricted hole spine index out of scope".to_string(),
+                ));
+            }
+            let orig_lvl = ctx.len() - 1 - *ix;
+            if fwd_map.contains_key(&orig_lvl) {
+                return Err(CheckError::new(
+                    "restricted hole spine contains duplicate variable".to_string(),
+                ));
+            }
+            orig_lvls.push(orig_lvl);
+            fwd_map.insert(orig_lvl, Value::Var(pos));
+        }
+
+        // Build `clean_map`: map included levels to compact `octx` levels and
+        // scrub dead unused closure-env levels to `Pt` so `free_levels_value`
+        // inside `solve_meta` never spuriously postpones on them.
+        let mut clean_map = fwd_map.clone();
+        for l in 0..ctx.len() {
+            clean_map.entry(l).or_insert(Value::Prim(Prim::Pt));
+        }
+
+        let mut octx = Ctx::default();
+        for (pos, &orig_lvl) in orig_lvls.iter().enumerate() {
+            let Some(Some(orig_ty)) = ctx.types.get(orig_lvl) else {
+                return Err(CheckError::new(
+                    "restricted hole spine references untyped binder".to_string(),
+                ));
+            };
+            let mut lvs = Vec::new();
+            used_free_levels_value(orig_ty, &mut lvs);
+            if lvs.iter().any(|l| !fwd_map.contains_key(l)) {
+                return Err(CheckError::new(
+                    "restricted hole binder type depends on excluded local".to_string(),
+                ));
+            }
+            let name = ctx.names.get(orig_lvl).map(|s| s.as_str()).unwrap_or("_");
+            octx.push_named(name, subst_vars_value(orig_ty, &clean_map), Value::Var(pos));
+        }
+
+        let mut exp_lvs = Vec::new();
+        used_free_levels_value(&expected_ty, &mut exp_lvs);
+        if exp_lvs.iter().any(|l| !fwd_map.contains_key(l)) {
+            return Err(CheckError::new(
+                "restricted hole expected type depends on excluded local".to_string(),
+            ));
+        }
+        let remapped_ty = subst_vars_value(&expected_ty, &clean_map);
+
+        let mut fuel = FUEL_LIMIT;
+        let is_unit = matches!(
+            self.norm_head(&remapped_ty, &octx, &mut fuel)?,
+            Value::Prim(Prim::Unit)
+        );
+        let assigned = is_unit.then(|| MetaSolution {
+            params: (0..octx.len()).collect(),
+            body: Value::Prim(Prim::Pt),
+        });
+        self.metas.insert(
+            id,
+            MetaEntry {
+                span,
+                ty: Some(remapped_ty),
+                origin_len: octx.len(),
+                origin_ctx: Some(octx),
+                assigned,
+            },
+        );
+        Ok(())
+    }
 
     pub(super) fn infer(&mut self, term: &Core, ctx: &Ctx) -> Result<Value, CheckError> {
         match term {
@@ -674,9 +771,13 @@ impl Checker {
         // Holes elaborate against the expected type (synthesis or deferral).
         // Quoted holes with an explicit occurrence spine already have a
         // recorded type; check them via `infer` + `expect_conv` without
-        // mutating their entry.
+        // mutating their entry. Fresh restricted-scope holes (e.g. speculative
+        // forced dot-pattern inference) register against the given spine.
         if let Core::Hole { id, span, spine } = val {
-            if spine.is_some() {
+            if let Some(sp_c) = spine {
+                if !self.metas.contains_key(id) {
+                    return self.register_restricted_hole(*id, *span, sp_c, expected.clone(), ctx);
+                }
                 let inferred = self.infer(val, ctx)?;
                 return self.expect_conv(&inferred, expected, ctx, val);
             }

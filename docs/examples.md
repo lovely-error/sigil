@@ -16,6 +16,7 @@ convention is sampled by the tour below.
 | `sigma.sig` | Small/large Sigma formation (`Void and * : Type0`), intro, `fst`/`snd`, `fst` applying through, `sig_rect`-defined projections. |
 | `either.sig` | Small/large sums, `inl`/`inr` intro, full case `either_rect`, predicative large elimination into `Type0`. |
 | `quot.sig` | Small/large `Quot` formation, classes, `quot_lift` collapse + `collapseBeta`, `quot_sound` transport, vacuous `quot_ind` over empty quotient, derived `Squash` + `squash_rect` + `squashBeta`. |
+| `rewrite.sig` | Proof-gated rewrite rules including `bnot_bnot`, `fst_pair_branch_rev`, `w_id_eq`, polymorphic `either_eta` (forced dot-patterns), higher-order variadic `either_rect_app` (CPO), and `happly_fext_prop` (CPO + forced dots + Miller codomain capture). |
 | `funext.sig` | Derived funext from quotient classes + `quot_sound` transport + iota-under-eta, plus first use (WNat `inl`-case transport). No exactness. |
 | `unit.sig` | `unitVal`, `unit_rect`, first closed sum computation on `inl ()` / `inr ()`. |
 | `nat.sig` | W-derived `WNat` (formation, `wzero`/`wsucc`, `nat_rec` computing, full `nat_ind`, `wplus` + commutativity) and Church `Nat` (`plus one one ≡ two`). |
@@ -36,7 +37,7 @@ convention is sampled by the tour below.
 | `fail_bogus_rec.sig` | Bogus recursion shapes rejected. |
 | `fail_either.sig` | Non-sum scrutinees, bad motives, bare injections rejected. |
 | `fail_forward.sig`, `fail_self.sig` | Forward/self references rejected. |
-| `fail_funext_beta.sig` | Non-reflexive `happly (fext p) a = p a` fails definitionally (generic, open `Bool`, transport, constant, multi-point, binder, and `WNat` constructor motives); `rewrite happly_fext_prop` rejected as unorientable. |
+| `fail_funext_beta.sig` | With `rewrite happly_fext_prop;` admitted, `happly (fext p) a ≡ p a` holds definitionally, while non-`happly` motives (single-point transport, constant, multi-point, binder, `WNat` constructor) still fail and the `Pat::Wild` scope guard blocks `\h. path (B a) (h a) (h a)`. |
 | `fail_global_scheme_ty.sig` | Bare global type aliases must instantiate retained universe scheme constraints in `check_ty`. |
 | `fail_hole.sig` | Undetermined holes fail with typed-hole errors; infer-position holes need annotations. |
 | `fail_hole_subtyping.sig` | Creation-context hole checking blocks `* : *`, `Type0 : Type0`, second-order spine smuggling, path lifting, and closed Hurkens `Void`. |

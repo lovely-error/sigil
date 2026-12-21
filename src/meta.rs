@@ -216,6 +216,88 @@ fn free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
     }
 }
 
+/// Collect only the *actually used* free de Bruijn levels of a value:
+/// unlike [`free_levels_value`], skips unused `Closure.env` slots (while
+/// conservatively inspecting all `env` slots on `Core::Hole { spine: None }`).
+pub fn used_free_levels_value(v: &Value, out: &mut Vec<usize>) {
+    match v {
+        Value::Var(l) => out.push(*l),
+        Value::Global(_, _) | Value::Sort(_) | Value::Prim(_) => {}
+        Value::App(f, a) | Value::Pair(f, a) | Value::Either(f, a) | Value::Quotient(f, a) => {
+            used_free_levels_value(f, out);
+            used_free_levels_value(a, out);
+        }
+        Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
+            used_free_levels_value(dom, out);
+            used_free_levels_core(&cod.term, &cod.env, 0, out);
+        }
+        Value::Lam { body, .. } => used_free_levels_core(&body.term, &body.env, 0, out),
+        Value::Inl(a) | Value::Inr(a) | Value::Fst(a) | Value::Snd(a) | Value::QuotMk(a) => {
+            used_free_levels_value(a, out);
+        }
+        Value::Meta { spine, .. } => {
+            for e in spine {
+                used_free_levels_value(e, out);
+            }
+        }
+    }
+}
+
+fn used_free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
+    match t {
+        Core::Bound(ix) => {
+            if *ix < c + 1 {
+                return;
+            }
+            let e = ix - c - 1;
+            if e >= env.len() {
+                return;
+            }
+            let entry = &env[env.len() - 1 - e];
+            match entry {
+                Value::Var(l) => out.push(*l),
+                _ => used_free_levels_value(entry, out),
+            }
+        }
+        Core::Hole {
+            spine: Some(sp), ..
+        } => {
+            for e in sp {
+                used_free_levels_core(e, env, c, out);
+            }
+        }
+        Core::Hole { spine: None, .. } => {
+            for e in env {
+                used_free_levels_value(e, out);
+            }
+        }
+        Core::Global(_, _) | Core::Sort(_) | Core::Prim(_) => {}
+        Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
+            used_free_levels_core(dom, env, c, out);
+            used_free_levels_core(cod, env, c + 1, out);
+        }
+        Core::Pair(a, b)
+        | Core::Either(a, b)
+        | Core::App(a, b)
+        | Core::Quotient(a, b)
+        | Core::Ann(a, b) => {
+            used_free_levels_core(a, env, c, out);
+            used_free_levels_core(b, env, c, out);
+        }
+        Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
+            used_free_levels_core(a, env, c, out);
+        }
+        Core::Lam { body: a, .. } => used_free_levels_core(a, env, c + 1, out),
+        Core::Let { ann, val, body, .. } => {
+            if let Some(a) = ann {
+                used_free_levels_core(a, env, c, out);
+            }
+            used_free_levels_core(val, env, c, out);
+            used_free_levels_core(body, env, c + 1, out);
+        }
+    }
+}
+
 /// Whether a value contains any metavariable that remains unsolved after
 /// following assignments in `metas`.
 pub fn has_unsolved_meta(v: &Value, metas: MetaLookup<'_>) -> bool {
