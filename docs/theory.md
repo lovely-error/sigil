@@ -207,7 +207,12 @@ generalization (`examples/afsw.sig`, Bronsveld `arXiv:2505.13495v1` ch. 8)
 derives impredicative W-types (`WImp A B := Σ(w:WStar A B) LimW A B w`,
 `supW`, `recW`, definitional `betaW`, `RecWId`, `etaW`, and dependent
 `indW` for small parameters/motives in `*`) without using primitive
-`W`/`sup`/`w_rect`.
+`W`/`sup`/`w_rect`, and its dual (`examples/afsm.sig`, Bronsveld
+`arXiv:2505.13495v1` ch. 9) derives impredicative M-types
+(`MImp A B := Quot (MStar A B) (CoLimM A B)`, `corecM`, `elimM`,
+definitional `betaM`, `corecM_id`, `etaM`, bisimulation `BiSimM`, and
+coinduction `CoIndM`, eliminating `ExistsId` via `IndEx`) for small
+parameters/coalgebras in `*`.
 
 Leibniz `path T a b ≡ (P:(T -> *) -> P a -> P b)` lives in `*` and
 eliminates by application (`path_subst`). Funext
@@ -234,5 +239,6 @@ meta-free (`examples/holes.sig`, `fail_hole*.sig`).
 Fuel + evaluation-nesting + parser-depth caps make the checker total on host
 behavior: divergence is a checked error. Deliberate non-goals: `Type(n) :
 Type(n)`, general fixpoints, raw mu/nu combinators (recursion via `W`,
-co-recursion deferred to guarded M-types), proof-irrelevance/cubical
-extensions (needed for full quotient coherence discharge).
+primitive guarded M-types deferred while impredicative M-types are derived
+in `examples/afsm.sig`), proof-irrelevance/cubical extensions (needed for
+full quotient coherence discharge).

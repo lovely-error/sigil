@@ -24,6 +24,7 @@ convention is sampled by the tour below.
 | `wmap.sig` | Weak maps, fibers, quotient splicing ported from Lean (transports, both quotient maps, roundtrip equation). Coherence proofs documented as future work in-file. |
 | `afsnat.sig` | AFS refinement `Nat := Σ(ν:NatStar) Lim(ν)` (arXiv:1802.02820 §4): subtype + `Lim′` certificates (`nlim`/`limZero`/`limSucc`/`limTwo`), `rec` as `pr₁`-application, definitional `beta_zero`/`beta_succ`, numeral computation, `etaMid`, and—via PMCT-derived UIP + quotient `fext`—`nlim_prop`, eq. (4.7) (`rec_id`), full `eta`, dependent `nat_ind`, `plus_zero_right`, and decidable equality (`decEq` via `isZero`, Kleene-pair `pred`, `zero_ne_succ`, and `succ_inj`). |
 | `afsw.sig` | Impredicative W-types `WImp A B := Σ(w:WStar A B) LimW A B w` (Bronsveld, arXiv:2505.13495v1 ch. 8) derived without primitive `W`/`sup`/`w_rect`: `WStar`/`supStar`/`recWStar`, `MorphW`, `LimW` + single-quotient `limW_prop`, `LimWSup`, `supW`, `recW`, definitional `betaW`, `RecWId`, `etaW`, dependent `indW`, plus `NatW` (`doubleW`, `natW_ind`, `addW_zero_right`) and `ListW` (`lengthW`). |
+| `afsm.sig` | Impredicative M-types `MImp A B := Quot (MStar A B) (CoLimM A B)` (Bronsveld, arXiv:2505.13495v1 ch. 9) derived without primitive M-types or `ExistsId`: `Ex`/`IndEx`, `MStar`/`corecMStar`/`elimMStar`/definitional `betaMStar`, `MorphM`/`CoLimM`, `MImp`/`corecM`/`elimM`/definitional `betaM`, `corecM_id`, `etaM`, `IsBisimM`/`BiSimM`/`path_to_bisim`/`CoIndM`, plus `StreamM` (`hd_beta`, `tl_beta`, coinductive `trues_eq`) and `PIListM` (`pinil`, `pirepeat`). |
 | `berardi.sig` | Excluded middle on `*` is refutable: `((P:*) -> P or (P -> Void)) -> Void` checks, so strong elimination keeps `Bool`'s elements distinct. |
 | `hurkens_from_em.sig` | Hurkens' paradox relative to strong excluded middle in `*`: `((Q:*) -> Q or (Q -> Void)) -> Void` checks. |
 
@@ -60,6 +61,7 @@ cargo run -- check examples/prelude.sig  # 0
 cargo run -- check examples/nat.sig       # 0
 cargo run -- check examples/afsnat.sig    # 0
 cargo run -- check examples/afsw.sig      # 0
+cargo run -- check examples/afsm.sig      # 0
 cargo run -- check examples/fail_either.sig  # 1
 cargo run -- check examples/fail_levels.sig  # 1
 ```
