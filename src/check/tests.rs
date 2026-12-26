@@ -968,9 +968,9 @@ fn funext_sig_checks_end_to_end() {
 #[test]
 fn afsnat_sig_checks_end_to_end() {
     // AFS refinement Nat (subtype `Σ(ν:NatStar) Lim(ν)` + Lim′
-    // certificates, `rec` as `pr₁`-application, definitional β, and the
-    // `etaMid` pointwise-η engine): the uip-free AFS agenda, one file so
-    // it cannot drift from the core.
+    // certificates, `rec` as `pr₁`-application, definitional β, `etaMid`,
+    // and PMCT-UIP-closed eq. (4.7), full `eta`, `nat_ind`, and `decEq`):
+    // one file so it cannot drift from the core.
     let src = include_str!("../../examples/afsnat.sig");
     let checker = check_program(src).expect("afsnat.sig must parse");
     assert!(

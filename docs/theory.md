@@ -200,7 +200,14 @@ induction not derivable there). A third, richer derivation is the AFS
 subtyping refinement (`examples/afsnat.sig`,
 `Nat := Σ(ν:NatStar) Lim(ν)` with `Lim′` certificates): formation, intro
 (`zero`/`succ` as certificate pairs), `rec` as `pr₁`-application,
-definitional β, and the `etaMid` pointwise-η engine — no `uip` needed.
+definitional β, `etaMid`, and—via PMCT-derived UIP + quotient `fext`—eq.
+(4.7) (`rec_id`), full `eta`, dependent `nat_ind`, and decidable equality
+(`decEq`). Its W-level
+generalization (`examples/afsw.sig`, Bronsveld `arXiv:2505.13495v1` ch. 8)
+derives impredicative W-types (`WImp A B := Σ(w:WStar A B) LimW A B w`,
+`supW`, `recW`, definitional `betaW`, `RecWId`, `etaW`, and dependent
+`indW` for small parameters/motives in `*`) without using primitive
+`W`/`sup`/`w_rect`.
 
 Leibniz `path T a b ≡ (P:(T -> *) -> P a -> P b)` lives in `*` and
 eliminates by application (`path_subst`). Funext
