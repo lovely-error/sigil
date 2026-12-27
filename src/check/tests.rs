@@ -4340,3 +4340,110 @@ fn unify_none_type_requires_compatible_head_types() {
             (id_path Bool (h g1 x) : path Bool (h g1 x) (h g2 btrue));
     "#);
 }
+
+#[test]
+fn rewrite_gate3a_checks_quot_sound_scrutinee_and_pmct_critical_pairs() {
+    let base = format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot2_id : (b:Bool) -> path Bool (bnot2 b) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot2 x) x)
+                (\_. id_path Bool btrue) (\_. id_path Bool bfalse) b;
+        "#
+    );
+
+    // 1. `quot_sound` transport used as an `either_rect` scrutinee: collapses to `btrue`
+    //    via PMCT-eta when `a := b`, reducing the LHS to `bnot2 c` (!≡ `c`). Must fail Gate 3A.
+    let c_scrut = check_program(&format!(
+        r#"{base}
+        def r_qs_iota :
+          (A : *) -> (R : A -> A -> *) -> (a : A) -> (b : A) -> (h : R a b) -> (c : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. Bool -> Bool) (\_. bnot2) (\_. bnot2)
+              (quot_sound A R a b h (\_. Bool) btrue) c)
+            c =
+          \A R a b h c.
+            either_rect Unit Unit
+              (\z. path Bool (either_rect Unit Unit (\_. Bool -> Bool) (\_. bnot2) (\_. bnot2) z c) c)
+              (\_. bnot2_id c)
+              (\_. bnot2_id c)
+              (quot_sound A R a b h (\_. Bool) btrue);
+        rewrite r_qs_iota;
+        "#
+    ))
+    .expect("must parse");
+    assert!(c_scrut.decls.iter().all(|d| d.ok));
+    assert!(
+        matches!(
+            c_scrut.rewrites[0].outcome,
+            Err(RewriteReject::NonJoinableIotaCp { .. })
+        ),
+        "expected NonJoinableIotaCp for quot_sound scrutinee, got {:?}",
+        c_scrut.rewrites[0].outcome
+    );
+
+    // 2. Non-scrutinee `quot_sound` transport in LHS: when `a := b`, `quot_sound A R a a h (\_. Bool) x`
+    //    collapses to `x` via PMCT-eta so the rule stops matching `either_rect ... (bnot2 c) x`,
+    //    failing to join with `either_rect ... c x`. Must fail Gate 3A.
+    let c_arg = check_program(&format!(
+        r#"{base}
+        def r_qs_arg :
+          (f : Unit -> Bool -> Bool) -> (g : Unit -> Bool -> Bool) ->
+          (A : *) -> (R : A -> A -> *) -> (a : A) -> (b : A) -> (h : R a b) ->
+          (x : Bool) -> (c : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. Bool -> Bool) f g (bnot2 c)
+              (quot_sound A R a b h (\_. Bool) x))
+            (either_rect Unit Unit (\_. Bool -> Bool) f g c
+              (quot_sound A R a b h (\_. Bool) x)) =
+          \f g A R a b h x c.
+            either_rect Unit Unit
+              (\z. path Bool
+                (either_rect Unit Unit (\_. Bool -> Bool) f g (bnot2 z)
+                  (quot_sound A R a b h (\_. Bool) x))
+                (either_rect Unit Unit (\_. Bool -> Bool) f g z
+                  (quot_sound A R a b h (\_. Bool) x)))
+              (\_. id_path Bool (f () (quot_sound A R a b h (\_. Bool) x)))
+              (\_. id_path Bool (g () (quot_sound A R a b h (\_. Bool) x)))
+              c;
+        rewrite r_qs_arg;
+        "#
+    ))
+    .expect("must parse");
+    assert!(c_arg.decls.iter().all(|d| d.ok));
+    assert!(
+        matches!(
+            c_arg.rewrites[0].outcome,
+            Err(RewriteReject::NonJoinableIotaCp { .. })
+        ),
+        "expected NonJoinableIotaCp for non-joinable quot_sound PMCT CP, got {:?}",
+        c_arg.rewrites[0].outcome
+    );
+
+    // 3. Positive control: `quot_sound` with provably-apart endpoints (`btrue` vs `bfalse`)
+    //    can never trigger PMCT-eta, so a rule matching it in a non-scrutinee arg is admitted.
+    let c_apart = ok(&format!(
+        r#"{base}
+        def r_qs_apart :
+          (f : Unit -> Bool -> Bool) -> (g : Unit -> Bool -> Bool) ->
+          (x : Bool) -> (c : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. Bool -> Bool) f g (bnot2 c)
+              (quot_sound Bool (\_ _. Unit) btrue bfalse () (\_. Bool) x))
+            (either_rect Unit Unit (\_. Bool -> Bool) f g c
+              (quot_sound Bool (\_ _. Unit) btrue bfalse () (\_. Bool) x)) =
+          \f g x c.
+            either_rect Unit Unit
+              (\z. path Bool
+                (either_rect Unit Unit (\_. Bool -> Bool) f g (bnot2 z)
+                  (quot_sound Bool (\_ _. Unit) btrue bfalse () (\_. Bool) x))
+                (either_rect Unit Unit (\_. Bool -> Bool) f g z
+                  (quot_sound Bool (\_ _. Unit) btrue bfalse () (\_. Bool) x)))
+              (\_. id_path Bool (f () (quot_sound Bool (\_ _. Unit) btrue bfalse () (\_. Bool) x)))
+              (\_. id_path Bool (g () (quot_sound Bool (\_ _. Unit) btrue bfalse () (\_. Bool) x)))
+              c;
+        rewrite r_qs_apart;
+        "#
+    ));
+    assert_eq!(c_apart.rewrite_rules().len(), 1);
+}

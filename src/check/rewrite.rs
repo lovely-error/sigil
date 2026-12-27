@@ -25,7 +25,7 @@ use crate::core::{
     apply_pat_subst, apply_pat_subst_shifted, classify_lhs_head, core_to_pat, eval, eval_prim_type,
     has_free_local, is_unary_miller_var, level_vars_constraint, level_vars_core,
     level_vars_pat_non_wild, no_metas, prim_conv_type, quote_typed_m, subst_level_core,
-    subst_vars_value, unify_pats_nested, validate_direction_pat, Closure, ConvCtx, Core,
+    subst_vars_value, unify_pats, unify_pats_nested, validate_direction_pat, Closure, ConvCtx, Core,
     DirectionReject, Env, EtaBind, EvalCtx, GlobalVals, Pat, PatUnify, Prim, RewriteReject,
     RewriteRule, Sort, SortFamilyGuard, Value, WildEqGuard, EVAL_DEPTH_LIMIT, FUEL_LIMIT,
 };
@@ -1840,7 +1840,7 @@ fn collect_iota_sites(pat: &Pat, out: &mut Vec<IotaSite>) -> Result<(), RewriteR
                 ctor: "<wild scrutinee>",
             }),
             Pat::App(_, _) => {
-                let (base, _) = scrut.flatten_app();
+                let (base, args) = scrut.flatten_app();
                 match base {
                     Pat::Var(v) => {
                         return Err(RewriteReject::NonJoinableIotaCp {
@@ -1852,6 +1852,18 @@ fn collect_iota_sites(pat: &Pat, out: &mut Vec<IotaSite>) -> Result<(), RewriteR
                         return Err(RewriteReject::NonJoinableIotaCp {
                             scrutinee_var: 0,
                             ctor: "<applied wild scrutinee>",
+                        });
+                    }
+                    Pat::Fst(_) | Pat::Snd(_) => {
+                        return Err(RewriteReject::NonJoinableIotaCp {
+                            scrutinee_var: 0,
+                            ctor: "<applied projection scrutinee>",
+                        });
+                    }
+                    Pat::Prim(Prim::QuotSound) if args.len() >= 7 => {
+                        return Err(RewriteReject::NonJoinableIotaCp {
+                            scrutinee_var: 0,
+                            ctor: "<quot_sound scrutinee>",
                         });
                     }
                     _ => {}
@@ -1909,7 +1921,7 @@ fn check_iota_critical_pairs(
     let mut sites = Vec::new();
     collect_iota_sites(&rule.lhs, &mut sites)?;
     if sites.is_empty() {
-        return Ok(());
+        return check_quot_sound_pmct_critical_pairs(rule, pre_globals, spec_globals);
     }
 
     let lhs_core = rule.lhs.to_core(rule.arity, 0);
@@ -2089,6 +2101,205 @@ fn check_iota_critical_pairs(
             }
         }
         let _ = &mut prefix_env;
+    }
+
+    check_quot_sound_pmct_critical_pairs(rule, pre_globals, spec_globals)?;
+    Ok(())
+}
+
+struct QuotSoundSite<'a> {
+    a_pat: &'a Pat,
+    b_pat: &'a Pat,
+    qs_path: Vec<PathStep>,
+    replacement: Pat,
+}
+
+fn collect_quot_sound_sites<'a>(
+    pat: &'a Pat,
+    path: &mut Vec<PathStep>,
+    out: &mut Vec<QuotSoundSite<'a>>,
+) {
+    match pat {
+        Pat::App(_, _) => {
+            let (base, args) = pat.flatten_app();
+            let n = args.len();
+            if matches!(base, Pat::Prim(Prim::QuotSound)) && n >= 5 {
+                let mut qs_path = path.clone();
+                let replacement = if n == 5 {
+                    Pat::Lam(Box::new(Pat::Lam(Box::new(Pat::Local(0)))))
+                } else if n == 6 {
+                    Pat::Lam(Box::new(Pat::Local(0)))
+                } else {
+                    for _ in 0..(n - 7) {
+                        qs_path.push(PathStep::AppF);
+                    }
+                    args[6].clone()
+                };
+                out.push(QuotSoundSite {
+                    a_pat: args[2],
+                    b_pat: args[3],
+                    qs_path,
+                    replacement,
+                });
+            }
+            let base_depth = path.len();
+            for _ in 0..n {
+                path.push(PathStep::AppF);
+            }
+            collect_quot_sound_sites(base, path, out);
+            for a in args {
+                path.pop();
+                path.push(PathStep::AppA);
+                collect_quot_sound_sites(a, path, out);
+                path.pop();
+            }
+            debug_assert_eq!(path.len(), base_depth);
+        }
+        Pat::Pi { dom, cod } => {
+            path.push(PathStep::PiDom);
+            collect_quot_sound_sites(dom, path, out);
+            path.pop();
+            path.push(PathStep::PiCod);
+            collect_quot_sound_sites(cod, path, out);
+            path.pop();
+        }
+        Pat::Sigma { dom, cod } => {
+            path.push(PathStep::SigmaDom);
+            collect_quot_sound_sites(dom, path, out);
+            path.pop();
+            path.push(PathStep::SigmaCod);
+            collect_quot_sound_sites(cod, path, out);
+            path.pop();
+        }
+        Pat::Pair(a, b) => {
+            path.push(PathStep::PairL);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+            path.push(PathStep::PairR);
+            collect_quot_sound_sites(b, path, out);
+            path.pop();
+        }
+        Pat::Fst(a) => {
+            path.push(PathStep::Fst);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+        }
+        Pat::Snd(a) => {
+            path.push(PathStep::Snd);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+        }
+        Pat::Either(a, b) => {
+            path.push(PathStep::EitherL);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+            path.push(PathStep::EitherR);
+            collect_quot_sound_sites(b, path, out);
+            path.pop();
+        }
+        Pat::Inl(a) => {
+            path.push(PathStep::Inl);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+        }
+        Pat::Inr(a) => {
+            path.push(PathStep::Inr);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+        }
+        Pat::Quotient(a, r) => {
+            path.push(PathStep::QuotDom);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+            path.push(PathStep::QuotRel);
+            collect_quot_sound_sites(r, path, out);
+            path.pop();
+        }
+        Pat::QuotMk(a) => {
+            path.push(PathStep::QuotMk);
+            collect_quot_sound_sites(a, path, out);
+            path.pop();
+        }
+        Pat::Lam(b) => {
+            path.push(PathStep::Lam);
+            collect_quot_sound_sites(b, path, out);
+            path.pop();
+        }
+        Pat::Var(_) | Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+    }
+}
+
+/// Gate 3A PMCT-η critical-pair check for `quot_sound A R a b h ...` subterms:
+/// whenever `a` and `b` can become convertible at runtime, `quot_sound` collapses
+/// via `pmct_eta_step` (`\P x. x` / `\x. x` / `x`), which must join with `rule.rhs`.
+fn check_quot_sound_pmct_critical_pairs(
+    rule: &RewriteRule,
+    pre_globals: &GlobalVals,
+    spec_globals: &GlobalVals,
+) -> Result<(), RewriteReject> {
+    let mut path = Vec::new();
+    let mut qs_sites = Vec::new();
+    collect_quot_sound_sites(&rule.lhs, &mut path, &mut qs_sites);
+
+    for site in qs_sites {
+        match (site.a_pat, site.b_pat) {
+            (Pat::Var(va), Pat::Var(vb)) if va != vb => {
+                let (lo, hi) = ((*va).min(*vb), (*va).max(*vb));
+                let mut env = Env::new();
+                let mut cp_var_types: Vec<Option<Value>> =
+                    Vec::with_capacity(rule.arity.saturating_sub(1));
+                for k in 0..rule.arity {
+                    if k == hi {
+                        env.push(Value::Var(lo));
+                    } else {
+                        let next_lvl = cp_var_types.len();
+                        let tk = eval(&rule.var_types[k], &env.truncate_to(k), pre_globals)
+                            .map_err(RewriteReject::EvalError)?;
+                        cp_var_types.push(Some(tk));
+                        env.push(Value::Var(next_lvl));
+                    }
+                }
+                let cp_level = cp_var_types.len();
+                let eq_ty_inst =
+                    eval(&rule.eq_ty, &env, pre_globals).map_err(RewriteReject::EvalError)?;
+                let branch1 =
+                    eval(&rule.rhs, &env, spec_globals).map_err(RewriteReject::EvalError)?;
+                let reduced_lhs_pat =
+                    replace_pat_at(&rule.lhs, &site.qs_path, &site.replacement);
+                let reduced_lhs_core = reduced_lhs_pat.to_core(rule.arity, 0);
+                let branch2 =
+                    eval(&reduced_lhs_core, &env, pre_globals).map_err(RewriteReject::EvalError)?;
+
+                let mut fuel = FUEL_LIMIT;
+                let mut local_ucs = Vec::new();
+                let mut conv =
+                    ConvCtx::new(spec_globals, &no_metas, &mut fuel, &mut local_ucs, true);
+                let joined = conv
+                    .conv_at(
+                        cp_level,
+                        &branch1,
+                        &branch2,
+                        &eq_ty_inst,
+                        &mut cp_var_types,
+                        0,
+                    )
+                    .map_err(RewriteReject::EvalError)?;
+                if !joined || !local_ucs.is_empty() {
+                    return Err(RewriteReject::NonJoinableIotaCp {
+                        scrutinee_var: hi,
+                        ctor: "quot_sound pmct",
+                    });
+                }
+            }
+            (a_pat, b_pat) => {
+                if !matches!(unify_pats(a_pat, b_pat, rule.arity), PatUnify::NoOverlap) {
+                    return Err(RewriteReject::NonJoinableIotaCp {
+                        scrutinee_var: 0,
+                        ctor: "<quot_sound pmct>",
+                    });
+                }
+            }
+        }
     }
 
     Ok(())
@@ -3490,4 +3701,85 @@ fn find_coarsenable_ancestor(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod iota_gate_tests {
+    use super::*;
+
+    fn mk_app(head: Pat, args: Vec<Pat>) -> Pat {
+        args.into_iter()
+            .fold(head, |f, a| Pat::App(Box::new(f), Box::new(a)))
+    }
+
+    #[test]
+    fn collect_iota_sites_rejects_applied_projection_and_quot_sound_scrutinees() {
+        // `either_rect Unit Unit P f g (fst p x)` — applied `Fst` scrutinee rejected.
+        let fst_app = mk_app(
+            Pat::Prim(Prim::EitherRect),
+            vec![
+                Pat::Prim(Prim::Unit),
+                Pat::Prim(Prim::Unit),
+                Pat::Var(0),
+                Pat::Var(1),
+                Pat::Var(2),
+                Pat::App(
+                    Box::new(Pat::Fst(Box::new(Pat::Var(3)))),
+                    Box::new(Pat::Var(4)),
+                ),
+            ],
+        );
+        assert!(matches!(
+            collect_iota_sites(&fst_app, &mut Vec::new()),
+            Err(RewriteReject::NonJoinableIotaCp {
+                ctor: "<applied projection scrutinee>",
+                ..
+            })
+        ));
+
+        // `fst (snd p x)` — applied `Snd` scrutinee rejected.
+        let snd_app = Pat::Fst(Box::new(Pat::App(
+            Box::new(Pat::Snd(Box::new(Pat::Var(0)))),
+            Box::new(Pat::Var(1)),
+        )));
+        assert!(matches!(
+            collect_iota_sites(&snd_app, &mut Vec::new()),
+            Err(RewriteReject::NonJoinableIotaCp {
+                ctor: "<applied projection scrutinee>",
+                ..
+            })
+        ));
+
+        // `either_rect Unit Unit P f g (quot_sound A R a b h Q x)` — `quot_sound` scrutinee rejected.
+        let qs_scrut = mk_app(
+            Pat::Prim(Prim::QuotSound),
+            vec![
+                Pat::Var(3),
+                Pat::Var(4),
+                Pat::Var(5),
+                Pat::Var(6),
+                Pat::Var(7),
+                Pat::Var(8),
+                Pat::Var(9),
+            ],
+        );
+        let qs_elim = mk_app(
+            Pat::Prim(Prim::EitherRect),
+            vec![
+                Pat::Prim(Prim::Unit),
+                Pat::Prim(Prim::Unit),
+                Pat::Var(0),
+                Pat::Var(1),
+                Pat::Var(2),
+                qs_scrut,
+            ],
+        );
+        assert!(matches!(
+            collect_iota_sites(&qs_elim, &mut Vec::new()),
+            Err(RewriteReject::NonJoinableIotaCp {
+                ctor: "<quot_sound scrutinee>",
+                ..
+            })
+        ));
+    }
 }
