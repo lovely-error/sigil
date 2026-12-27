@@ -1120,6 +1120,58 @@ fn pat_only_uses_allowed_locals(p: &Pat, bdepth: usize, inner: usize, allowed: &
     }
 }
 
+fn pat_contains_wild(p: &Pat) -> bool {
+    match p {
+        Pat::Wild { .. } => true,
+        Pat::Var(_) | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => false,
+        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
+            pat_contains_wild(dom) || pat_contains_wild(cod)
+        }
+        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) | Pat::App(a, b) => {
+            pat_contains_wild(a) || pat_contains_wild(b)
+        }
+        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) | Pat::Lam(a) => {
+            pat_contains_wild(a)
+        }
+    }
+}
+
+fn unify_miller_with_body(
+    v: usize,
+    body: &Pat,
+    subst: &mut [Option<Pat>],
+    depth: usize,
+    bdepth: usize,
+) -> UnifyStep {
+    if pat_contains_wild(body) || has_free_local(body, 1) {
+        return UnifyStep::Ambiguous;
+    }
+    let lam = Pat::Lam(Box::new(body.clone()));
+    if let Pat::Var(rv) = resolve_pat_var(&Pat::Var(v), subst) {
+        if occurs_pat_var(rv, &lam, subst) {
+            return UnifyStep::Ambiguous;
+        }
+    }
+    unify_pat_in(&Pat::Var(v), &lam, subst, depth + 1, bdepth)
+}
+
+fn unify_binder_body(
+    b1: &Pat,
+    b2: &Pat,
+    subst: &mut [Option<Pat>],
+    depth: usize,
+    bdepth: usize,
+) -> UnifyStep {
+    match (is_unary_miller_var(b1), is_unary_miller_var(b2)) {
+        (Some(v1), Some(v2)) => {
+            unify_pat_in(&Pat::Var(v1), &Pat::Var(v2), subst, depth + 1, bdepth)
+        }
+        (Some(v1), None) => unify_miller_with_body(v1, b2, subst, depth, bdepth),
+        (None, Some(v2)) => unify_miller_with_body(v2, b1, subst, depth, bdepth),
+        (None, None) => unify_pat_in(b1, b2, subst, depth + 1, bdepth + 1),
+    }
+}
+
 fn unify_pat_in(
     p1: &Pat,
     p2: &Pat,
@@ -1130,6 +1182,11 @@ fn unify_pat_in(
     let a = resolve_pat_var(p1, subst);
     let b = resolve_pat_var(p2, subst);
     match (&a, &b) {
+        // Conservative fail-closed guard for any remaining unary Miller pattern
+        // `App(Var(v), Local(0))` against ANY pattern (including `Pat::Var` and
+        // `Pat::Wild`, which would otherwise fail on `has_free_local` or
+        // `pat_only_uses_allowed_locals` and falsely report `NoOverlap`).
+        (m, _) | (_, m) if depth > 0 && is_unary_miller_var(m).is_some() => UnifyStep::Ambiguous,
         (
             Pat::Wild {
                 allowed_locals: a1,
@@ -1170,14 +1227,6 @@ fn unify_pat_in(
                 return UnifyStep::Fail;
             }
             unify_pat_in(other, orig, subst, depth, bdepth)
-        }
-        // Conservative fail-closed guard for unary Miller codomain patterns `App(Var(v), Local(0))`.
-        (m, other) | (other, m)
-            if depth > 0
-                && is_unary_miller_var(m).is_some()
-                && !matches!(other, Pat::Var(_) | Pat::Wild { .. }) =>
-        {
-            UnifyStep::Ambiguous
         }
         (Pat::Var(v1), Pat::Var(v2)) if v1 == v2 => UnifyStep::Ok,
         (Pat::Var(v), other) => {
@@ -1225,7 +1274,7 @@ fn unify_pat_in(
         (Pat::Pi { dom: d1, cod: c1 }, Pat::Pi { dom: d2, cod: c2 })
         | (Pat::Sigma { dom: d1, cod: c1 }, Pat::Sigma { dom: d2, cod: c2 }) => {
             match unify_pat_in(d1, d2, subst, depth + 1, bdepth) {
-                UnifyStep::Ok => unify_pat_in(c1, c2, subst, depth + 1, bdepth + 1),
+                UnifyStep::Ok => unify_binder_body(c1, c2, subst, depth, bdepth),
                 other => other,
             }
         }
@@ -1243,7 +1292,7 @@ fn unify_pat_in(
         | (Pat::Inl(x), Pat::Inl(y))
         | (Pat::Inr(x), Pat::Inr(y))
         | (Pat::QuotMk(x), Pat::QuotMk(y)) => unify_pat_in(x, y, subst, depth + 1, bdepth),
-        (Pat::Lam(x), Pat::Lam(y)) => unify_pat_in(x, y, subst, depth + 1, bdepth + 1),
+        (Pat::Lam(x), Pat::Lam(y)) => unify_binder_body(x, y, subst, depth, bdepth),
         // Conservative fail-closed guard for η-overlap between a lambda and a callable neutral
         // inside already-matched compound heads (`depth > 0`); at root `depth == 0`, a rule LHS
         // is never a `Lam` so a `Lam` subterm cannot match a rule root.

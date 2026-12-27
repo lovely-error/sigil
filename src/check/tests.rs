@@ -3657,3 +3657,137 @@ fn rewrite_rejects_partial_eliminator_lhs_head() {
         })
     ));
 }
+
+#[test]
+fn rewrite_gate3b_catches_unary_miller_vs_var_overlap() {
+    // Regression for Issue #1: `r1` matches `\_. x` (`Pat::Lam(Pat::Var(x))`) and
+    // `r2` matches `\u. f u` (`Pat::Lam(App(Var(f), Local(0)))`) on the same
+    // `either_rect` head with non-joinable RHSs (`bnot2` vs `b`). Gate 3B must
+    // detect the overlap (`f := \_. x`) and reject `r2` with `NonJoinableRuleCp`.
+    let base = format!(
+        r#"{RW_PRELUDE}
+        def UB : * = Unit or Bool;
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot4 : Bool -> Bool = \b. bnot2 (bnot2 b);
+
+        def r1 : (x : UB) -> (g : Unit -> UB) -> (b : Bool) ->
+          path UB
+            (either_rect Unit Unit (\_. UB) (\_. x) g (bnot4 b))
+            (either_rect Unit Unit (\_. UB) (\_. x) g (bnot2 b)) =
+          \x g b. either_rect Unit Unit
+            (\c. path UB
+              (either_rect Unit Unit (\_. UB) (\_. x) g (bnot4 c))
+              (either_rect Unit Unit (\_. UB) (\_. x) g (bnot2 c)))
+            (\_. id_path UB x)
+            (\_. id_path UB (g ()))
+            b;
+
+        def r2 : (f : Unit -> UB) -> (g : Unit -> UB) -> (b : Bool) ->
+          path UB
+            (either_rect Unit Unit (\_. UB) (\u. f u) g (bnot4 b))
+            (either_rect Unit Unit (\_. UB) (\u. f u) g b) =
+          \f g b. either_rect Unit Unit
+            (\c. path UB
+              (either_rect Unit Unit (\_. UB) (\u. f u) g (bnot4 c))
+              (either_rect Unit Unit (\_. UB) (\u. f u) g c))
+            (\_. id_path UB (f ()))
+            (\_. id_path UB (g ()))
+            b;
+        "#
+    );
+
+    // Order `r1` then `r2`: `r2` must be rejected by Gate 3B (`f := \_. x`).
+    let c12 = check_program(&format!("{base}\nrewrite r1;\nrewrite r2;")).expect("must parse");
+    assert!(c12.decls.iter().all(|d| d.ok));
+    assert!(c12.rewrites[0].outcome.is_ok());
+    assert!(matches!(
+        c12.rewrites[1].outcome,
+        Err(RewriteReject::NonJoinableRuleCp { .. })
+    ));
+
+    // Symmetric non-instance overlap: `s1` has `(\_. x)` left / `(\u. g u)` right,
+    // `s2` has `(\u. f u)` left / `(\_. y)` right. Neither rewrites the other's LHS
+    // during normalization, yet they overlap at `f := \_. x, g := \_. y` in BOTH orders.
+    let sym = format!(
+        r#"{RW_PRELUDE}
+        def UB : * = Unit or Bool;
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot4 : Bool -> Bool = \b. bnot2 (bnot2 b);
+
+        def s1 : (x : UB) -> (g : Unit -> UB) -> (b : Bool) ->
+          path UB
+            (either_rect Unit Unit (\_. UB) (\_. x) (\u. g u) (bnot4 b))
+            (either_rect Unit Unit (\_. UB) (\_. x) (\u. g u) (bnot2 b)) =
+          \x g b. either_rect Unit Unit
+            (\c. path UB
+              (either_rect Unit Unit (\_. UB) (\_. x) (\u. g u) (bnot4 c))
+              (either_rect Unit Unit (\_. UB) (\_. x) (\u. g u) (bnot2 c)))
+            (\_. id_path UB x)
+            (\_. id_path UB (g ()))
+            b;
+
+        def s2 : (f : Unit -> UB) -> (y : UB) -> (b : Bool) ->
+          path UB
+            (either_rect Unit Unit (\_. UB) (\u. f u) (\_. y) (bnot4 b))
+            (either_rect Unit Unit (\_. UB) (\u. f u) (\_. y) b) =
+          \f y b. either_rect Unit Unit
+            (\c. path UB
+              (either_rect Unit Unit (\_. UB) (\u. f u) (\_. y) (bnot4 c))
+              (either_rect Unit Unit (\_. UB) (\u. f u) (\_. y) c))
+            (\_. id_path UB (f ()))
+            (\_. id_path UB y)
+            b;
+        "#
+    );
+    for order in ["rewrite s1;\nrewrite s2;", "rewrite s2;\nrewrite s1;"] {
+        let cs = check_program(&format!("{sym}\n{order}")).expect("must parse");
+        assert!(cs.decls.iter().all(|d| d.ok));
+        assert!(cs.rewrites[0].outcome.is_ok());
+        assert!(
+            matches!(
+                cs.rewrites[1].outcome,
+                Err(RewriteReject::NonJoinableRuleCp { .. })
+            ),
+            "expected NonJoinableRuleCp for order {order}, got {:?}",
+            cs.rewrites[1].outcome
+        );
+    }
+
+    // Control: when `r1` reduces `bnot2 ~> b` and `r2` reduces `bnot4 ~> b`,
+    // the overlap (`f := \_. x`) IS joinable (both reach `... b`), so both pass!
+    let c_join = ok(&format!(
+        r#"{RW_PRELUDE}
+        def UB : * = Unit or Bool;
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot4 : Bool -> Bool = \b. bnot2 (bnot2 b);
+
+        def r_small : (x : UB) -> (g : Unit -> UB) -> (b : Bool) ->
+          path UB
+            (either_rect Unit Unit (\_. UB) (\_. x) g (bnot2 b))
+            (either_rect Unit Unit (\_. UB) (\_. x) g b) =
+          \x g b. either_rect Unit Unit
+            (\c. path UB
+              (either_rect Unit Unit (\_. UB) (\_. x) g (bnot2 c))
+              (either_rect Unit Unit (\_. UB) (\_. x) g c))
+            (\_. id_path UB x)
+            (\_. id_path UB (g ()))
+            b;
+
+        def r_big : (f : Unit -> UB) -> (g : Unit -> UB) -> (b : Bool) ->
+          path UB
+            (either_rect Unit Unit (\_. UB) (\u. f u) g (bnot4 b))
+            (either_rect Unit Unit (\_. UB) (\u. f u) g b) =
+          \f g b. either_rect Unit Unit
+            (\c. path UB
+              (either_rect Unit Unit (\_. UB) (\u. f u) g (bnot4 c))
+              (either_rect Unit Unit (\_. UB) (\u. f u) g c))
+            (\_. id_path UB (f ()))
+            (\_. id_path UB (g ()))
+            b;
+
+        rewrite r_small;
+        rewrite r_big;
+        "#
+    ));
+    assert_eq!(c_join.rewrite_rules().len(), 2);
+}
