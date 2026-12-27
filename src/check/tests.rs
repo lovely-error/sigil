@@ -4218,3 +4218,125 @@ fn rewrite_preserves_congruence_under_unit_sigma_void_and_pmct_eta() {
     assert_eq!(c_unit_compound.rewrite_rules().len(), 1);
     assert!(!c_unit_compound.rewrite_rules()[0].is_unconditional());
 }
+
+#[test]
+fn unify_none_type_requires_compatible_head_types() {
+    // Regression: `unify_inner_body`'s `ty = None` arm previously synthesized only
+    // `wa`'s type and passed it to `conv_at`, letting PMCT eta (or Unit/Void
+    // irrelevance) equate rigid heads of incompatible types and derive `Void`.
+    fails(
+        r#"
+        def path : (T:*) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:*) -> (v:T) -> path T v v = \T v P h. h;
+
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+        def bfalse : Bool = inr ();
+
+        def exploit :
+          (g1 : (b : Bool) -> (P : Bool -> *) -> P b -> P b) ->
+          (g2 : (b : Bool) -> (P : Bool -> *) -> Bool -> Bool) ->
+          path Bool (g1 btrue (\_. Bool) btrue) (g2 btrue (\_. Bool) btrue) =
+          \g1 g2.
+            let x : Bool = _ in
+            (id_path Bool (g1 x (\_. Bool) btrue)
+              : path Bool (g1 x (\_. Bool) btrue) (g2 btrue (\_. Bool) btrue));
+
+        def btrue_eq_bfalse : path Bool btrue bfalse =
+          exploit (\b P x. x) (\b P x. bfalse);
+
+        def boom : Void =
+          btrue_eq_bfalse (\b. either_rect Unit Unit (\_. *) (\_. Unit) (\_. Void) b) ();
+        "#,
+    );
+
+    // Symmetric order (non-PMCT `g2` on LHS, PMCT `g1` on RHS) must also fail.
+    fails(
+        r#"
+        def path : (T:*) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:*) -> (v:T) -> path T v v = \T v P h. h;
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+
+        def exploit_rev :
+          (g1 : (b : Bool) -> (P : Bool -> *) -> P b -> P b) ->
+          (g2 : (b : Bool) -> (P : Bool -> *) -> Bool -> Bool) ->
+          path Bool (g2 btrue (\_. Bool) btrue) (g1 btrue (\_. Bool) btrue) =
+          \g1 g2.
+            let x : Bool = _ in
+            (id_path Bool (g2 btrue (\_. Bool) btrue)
+              : path Bool (g2 btrue (\_. Bool) btrue) (g1 x (\_. Bool) btrue));
+        "#,
+    );
+
+    // Same untyped `None` path through `Snd` projection of mismatched Sigma types.
+    fails(
+        r#"
+        def path : (T:*) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:*) -> (v:T) -> path T v v = \T v P h. h;
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+
+        def exploit_snd :
+          (p1 : Unit and ((b : Bool) -> (P : Bool -> *) -> P b -> P b)) ->
+          (p2 : Unit and ((b : Bool) -> (P : Bool -> *) -> Bool -> Bool)) ->
+          path Bool (snd p1 btrue (\_. Bool) btrue) (snd p2 btrue (\_. Bool) btrue) =
+          \p1 p2.
+            let x : Bool = _ in
+            (id_path Bool (snd p1 x (\_. Bool) btrue)
+              : path Bool (snd p1 x (\_. Bool) btrue) (snd p2 btrue (\_. Bool) btrue));
+        "#,
+    );
+
+    // Direct `unify_inner(..., None)` check: `u : Unit` and `b : Bool` (or `f1 : Bool -> Unit`
+    // and `f2 : Bool -> Bool`) must never unify via Unit-eta without matching types.
+    let mut c = Checker::new();
+    let mut ctx = Ctx::default();
+    let bool_ty = Value::Either(
+        std::sync::Arc::new(Value::Prim(Prim::Unit)),
+        std::sync::Arc::new(Value::Prim(Prim::Unit)),
+    );
+    let f1_ty = Value::Pi {
+        name: "_".to_string(),
+        dom: std::sync::Arc::new(bool_ty.clone()),
+        cod: Closure::new(crate::core::Env::new(), Core::Prim(Prim::Unit)),
+    };
+    let f2_ty = Value::Pi {
+        name: "_".to_string(),
+        dom: std::sync::Arc::new(bool_ty.clone()),
+        cod: Closure::new(
+            crate::core::Env::new(),
+            Core::Either(
+                Box::new(Core::Prim(Prim::Unit)),
+                Box::new(Core::Prim(Prim::Unit)),
+            ),
+        ),
+    };
+    ctx.push_named("f1", f1_ty, Value::Var(0));
+    ctx.push_named("f2", f2_ty, Value::Var(1));
+    assert_eq!(
+        c.unify_inner(&Value::Var(0), &Value::Var(1), None, &ctx, 2)
+            .unwrap(),
+        UOut::Mismatch
+    );
+
+    // Positive control: two distinct neutrals that genuinely share the same PMCT type
+    // still unify cleanly through `unify_inner(..., None)` when a hole appears in a
+    // trailing argument position.
+    ok(r#"
+        def path : (T:*) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:*) -> (v:T) -> path T v v = \T v P h. h;
+        def Bool : * = Unit or Unit;
+        def btrue : Bool = inl ();
+        def IdT : * = (P : Bool -> *) -> P btrue -> P btrue;
+
+        def same_pmct_ok :
+          (h : IdT -> Bool -> Bool) ->
+          (g1 : IdT) ->
+          (g2 : IdT) ->
+          path Bool (h g1 btrue) (h g2 btrue) =
+          \h g1 g2.
+            let x : Bool = _ in
+            (id_path Bool (h g1 x) : path Bool (h g1 x) (h g2 btrue));
+    "#);
+}

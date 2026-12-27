@@ -314,24 +314,29 @@ impl Checker {
                 {
                     return Ok(UOut::Eq);
                 }
-                let syn = match self.synth_value_type(&wa, ctx, level)? {
-                    Some(t) => Some(t),
-                    None => self.synth_value_type(&wb, ctx, level)?,
-                };
-                match syn {
-                    Some(t) => {
-                        let zt = self.zonk_value(&t)?;
-                        if contains_meta(&zt) {
-                            self.postpone(ctx, wa, wb, Some(zt));
+                let ta = self.synth_value_type(&wa, ctx, level)?;
+                let tb = self.synth_value_type(&wb, ctx, level)?;
+                match (ta, tb) {
+                    (Some(t1), Some(t2)) => {
+                        let zt1 = self.zonk_value(&t1)?;
+                        let zt2 = self.zonk_value(&t2)?;
+                        if contains_meta(&zt1) || contains_meta(&zt2) {
+                            self.postpone(ctx, wa, wb, None);
                             return Ok(UOut::Defer);
                         }
-                        match self.conv_at(level, &wa, &wb, &zt, &mut var_types, &mut fuel2) {
+                        if !self
+                            .conv_type(level, &zt1, &zt2, &mut var_types, &mut fuel2)
+                            .map_err(CheckError::from)?
+                        {
+                            return Ok(UOut::Mismatch);
+                        }
+                        match self.conv_at(level, &wa, &wb, &zt1, &mut var_types, &mut fuel2) {
                             Ok(true) => Ok(UOut::Eq),
                             Ok(false) => Ok(UOut::Mismatch),
                             Err(e) => Err(CheckError::from(e)),
                         }
                     }
-                    None => match self.conv_neutral(level, &wa, &wb, &mut var_types, &mut fuel2) {
+                    _ => match self.conv_neutral(level, &wa, &wb, &mut var_types, &mut fuel2) {
                         Ok(Some(_)) => Ok(UOut::Eq),
                         Ok(None) => Ok(UOut::Mismatch),
                         Err(e) => Err(CheckError::from(e)),
