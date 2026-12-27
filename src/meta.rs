@@ -14,7 +14,7 @@
 //! core binders / the pending value-binder carry no absolute level. All
 //! traversals are total and structural; depth is bounded by the value.
 
-use crate::core::ir::{Closure, Core, MetaLookup, Value, DEPTH_LIMIT};
+use crate::core::ir::{Closure, Core, Env, MetaLookup, Value, DEPTH_LIMIT};
 
 /// Whether a value mentions any metavariable (used to route conversion
 /// around `conv`, which only decides closed problems).
@@ -51,12 +51,10 @@ pub fn contains_meta_core(t: &Core) -> bool {
         | Core::App(a, b)
         | Core::Quotient(a, b)
         | Core::Ann(a, b) => contains_meta_core(a) || contains_meta_core(b),
-        Core::Inl(a)
-        | Core::Inr(a)
-        | Core::Fst(a)
-        | Core::Snd(a)
-        | Core::QuotMk(a)
-        | Core::Lam { body: a, .. } => contains_meta_core(a),
+        Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
+            contains_meta_core(a)
+        }
+        Core::Lam { body: a, .. } => contains_meta_core(a),
         Core::Let { ann, val, body, .. } => {
             ann.as_ref().is_some_and(|a| contains_meta_core(a))
                 || contains_meta_core(val)
@@ -107,12 +105,10 @@ fn occurs_meta_core(id: u32, t: &Core) -> bool {
         | Core::App(a, b)
         | Core::Quotient(a, b)
         | Core::Ann(a, b) => occurs_meta_core(id, a) || occurs_meta_core(id, b),
-        Core::Inl(a)
-        | Core::Inr(a)
-        | Core::Fst(a)
-        | Core::Snd(a)
-        | Core::QuotMk(a)
-        | Core::Lam { body: a, .. } => occurs_meta_core(id, a),
+        Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
+            occurs_meta_core(id, a)
+        }
+        Core::Lam { body: a, .. } => occurs_meta_core(id, a),
         Core::Let { ann, val, body, .. } => {
             ann.as_ref().is_some_and(|a| occurs_meta_core(id, a))
                 || occurs_meta_core(id, val)
@@ -160,7 +156,7 @@ fn free_levels_closure(c: &Closure, out: &mut Vec<usize>) {
     free_levels_core(&c.term, &c.env, 0, out);
 }
 
-fn free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
+fn free_levels_core(t: &Core, env: &Env, c: usize, out: &mut Vec<usize>) {
     match t {
         Core::Bound(ix) => {
             // Core binders and the pending slot carry no absolute level.
@@ -169,10 +165,9 @@ fn free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
             }
             // Stack offset into the environment (0 = innermost entry).
             let e = ix - c - 1;
-            if e >= env.len() {
+            let Some(entry) = env.get_rev(e) else {
                 return;
-            }
-            let entry = &env[env.len() - 1 - e];
+            };
             match entry {
                 // The entry IS the variable: record its absolute level.
                 Value::Var(l) => out.push(*l),
@@ -243,17 +238,16 @@ pub fn used_free_levels_value(v: &Value, out: &mut Vec<usize>) {
     }
 }
 
-fn used_free_levels_core(t: &Core, env: &[Value], c: usize, out: &mut Vec<usize>) {
+fn used_free_levels_core(t: &Core, env: &Env, c: usize, out: &mut Vec<usize>) {
     match t {
         Core::Bound(ix) => {
             if *ix < c + 1 {
                 return;
             }
             let e = ix - c - 1;
-            if e >= env.len() {
+            let Some(entry) = env.get_rev(e) else {
                 return;
-            }
-            let entry = &env[env.len() - 1 - e];
+            };
             match entry {
                 Value::Var(l) => out.push(*l),
                 _ => used_free_levels_value(entry, out),
@@ -402,7 +396,7 @@ mod tests {
         // `Inl`/`Inr`/`Fst`/`Snd`/`QuotMk` bind nothing: a variable under
         // them resolves through the environment like anywhere else (the
         // level must be collected for hole solutions to stay in scope).
-        let env = vec![lvl(3)];
+        let env = Env::from(vec![lvl(3)]);
         let mut out = Vec::new();
         free_levels_core(&Core::Inl(Box::new(Core::Bound(1))), &env, 0, &mut out);
         assert_eq!(out, vec![3]);
@@ -412,17 +406,17 @@ mod tests {
         // ...while a genuine core binder still shadows its index ...
         let lam = Core::Lam {
             name: "x".into(),
-            body: Box::new(Core::Inl(Box::new(Core::Bound(1)))),
+            body: std::sync::Arc::new(Core::Inl(Box::new(Core::Bound(1)))),
         };
         let mut out3 = Vec::new();
         free_levels_core(&lam, &env, 0, &mut out3);
         assert!(out3.is_empty());
         // ... and resolution continues correctly beneath binders (the old
         // grouping skipped this: `Bound(2)` denotes the outer entry).
-        let env2 = vec![lvl(7), lvl(8)];
+        let env2 = Env::from(vec![lvl(7), lvl(8)]);
         let lam2 = Core::Lam {
             name: "x".into(),
-            body: Box::new(Core::Inl(Box::new(Core::Bound(2)))),
+            body: std::sync::Arc::new(Core::Inl(Box::new(Core::Bound(2)))),
         };
         let mut out4 = Vec::new();
         free_levels_core(&lam2, &env2, 0, &mut out4);
@@ -448,8 +442,8 @@ mod tests {
             &Value::Lam {
                 name: "x".into(),
                 body: Closure {
-                    env: vec![meta(3, vec![])],
-                    term: Box::new(Core::Bound(1)),
+                    env: Env::from(vec![meta(3, vec![])]),
+                    term: std::sync::Arc::new(Core::Bound(1)),
                 },
             }
         ));
@@ -460,7 +454,7 @@ mod tests {
     fn free_levels_resolves_env() {
         // `Bound(2)` with env `[Var(7), Var(2), Var(8)]` resolves (stack
         // order, past the pending slot) to `Var(2)` — level 2 is free.
-        let env = vec![lvl(7), lvl(2), lvl(8)];
+        let env = Env::from(vec![lvl(7), lvl(2), lvl(8)]);
         let mut out = Vec::new();
         free_levels_core(&Core::Bound(2), &env, 0, &mut out);
         assert_eq!(out, vec![2]);
@@ -470,13 +464,16 @@ mod tests {
         assert!(out2.is_empty());
         let lam = Core::Lam {
             name: "x".into(),
-            body: Box::new(Core::Bound(0)),
+            body: std::sync::Arc::new(Core::Bound(0)),
         };
         let mut out3 = Vec::new();
         free_levels_core(&lam, &env, 0, &mut out3);
         assert!(out3.is_empty());
         // Non-variable entries contribute the levels inside them.
-        let env2 = vec![Value::App(Box::new(lvl(5)), Box::new(lvl(6)))];
+        let env2 = Env::from(vec![Value::App(
+            std::sync::Arc::new(lvl(5)),
+            std::sync::Arc::new(lvl(6)),
+        )]);
         let mut out4 = Vec::new();
         free_levels_core(&Core::Bound(1), &env2, 0, &mut out4);
         assert_eq!(out4, vec![5, 6]);

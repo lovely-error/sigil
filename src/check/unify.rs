@@ -459,13 +459,13 @@ impl Checker {
                         let za1 = self.zonk_value(a1)?;
                         let rel_ty = Value::Pi {
                             name: "_".to_string(),
-                            dom: Box::new(za1.clone()),
+                            dom: std::sync::Arc::new(za1.clone()),
                             cod: Closure::new(
-                                vec![za1],
+                                crate::core::Env::from(vec![za1]),
                                 Core::Pi {
                                     name: "_".to_string(),
                                     dom: Box::new(Core::Bound(1)),
-                                    cod: Box::new(Core::Sort(Sort::Type(Level::Const(0)))),
+                                    cod: std::sync::Arc::new(Core::Sort(Sort::Type(Level::Const(0)))),
                                 },
                             ),
                         };

@@ -6,6 +6,7 @@ use crate::levels::{Level, LevelSupply, Sort};
 use crate::lexer::Span;
 use crate::parser::SExpr;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Scoping
@@ -149,7 +150,7 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
             Ok(Core::Pi {
                 name: display_name(&internal),
                 dom: Box::new(dom_c),
-                cod: Box::new(cod_c?),
+                cod: Arc::new(cod_c?),
             })
         }
         SExpr::Arrow { dom, cod, .. } => {
@@ -162,7 +163,7 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
             Ok(Core::Pi {
                 name: "_".to_string(),
                 dom: Box::new(dom_c),
-                cod: Box::new(cod_c?),
+                cod: Arc::new(cod_c?),
             })
         }
         SExpr::Sigma {
@@ -184,7 +185,7 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
             Ok(Core::Sigma {
                 name: display_name(&internal),
                 dom: Box::new(dom_c),
-                cod: Box::new(cod_c?),
+                cod: Arc::new(cod_c?),
             })
         }
         SExpr::And { dom, cod, .. } => {
@@ -197,7 +198,7 @@ pub(super) fn scope_expr(s: &mut Scope<'_>, e: &SExpr) -> Result<Core, CheckErro
             Ok(Core::Sigma {
                 name: "_".to_string(),
                 dom: Box::new(dom_c),
-                cod: Box::new(cod_c?),
+                cod: Arc::new(cod_c?),
             })
         }
         SExpr::Tuple { first, second, .. } => {
@@ -298,7 +299,7 @@ fn scope_lam_params(
     for internal in internals.into_iter().rev() {
         cur = Core::Lam {
             name: display_name(&internal),
-            body: Box::new(cur),
+            body: Arc::new(cur),
         };
     }
     Ok(cur)

@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use super::eval::EvalCtx;
-use super::ir::{Core, EvalError, Prim, Value};
+use super::ir::{Core, Env, EvalError, Prim, Value};
 use super::subst::{level_vars_core, subst_level_core};
 use crate::levels::{Level, Sort};
 use crate::meta::free_levels_value;
@@ -214,12 +215,12 @@ impl Pat {
             Pat::Pi { dom, cod } => Core::Pi {
                 name: "_".to_string(),
                 dom: Box::new(dom.to_core(arity, bdepth)),
-                cod: Box::new(cod.to_core(arity, bdepth + 1)),
+                cod: Arc::new(cod.to_core(arity, bdepth + 1)),
             },
             Pat::Sigma { dom, cod } => Core::Sigma {
                 name: "_".to_string(),
                 dom: Box::new(dom.to_core(arity, bdepth)),
-                cod: Box::new(cod.to_core(arity, bdepth + 1)),
+                cod: Arc::new(cod.to_core(arity, bdepth + 1)),
             },
             Pat::Pair(a, b) => Core::Pair(
                 Box::new(a.to_core(arity, bdepth)),
@@ -240,7 +241,7 @@ impl Pat {
             Pat::QuotMk(a) => Core::QuotMk(Box::new(a.to_core(arity, bdepth))),
             Pat::Lam(body) => Core::Lam {
                 name: "_".to_string(),
-                body: Box::new(body.to_core(arity, bdepth + 1)),
+                body: Arc::new(body.to_core(arity, bdepth + 1)),
             },
             Pat::App(f, a) => Core::App(
                 Box::new(f.to_core(arity, bdepth)),
@@ -1288,7 +1289,7 @@ fn mentions_sentinel_value(v: &Value, sentinel_base: usize) -> bool {
     mentions_forbidden_sentinel_value(v, sentinel_base, &[], &[])
 }
 
-fn mentions_sentinel_core(t: &Core, env: &[Value], c: usize, sentinel_base: usize) -> bool {
+fn mentions_sentinel_core(t: &Core, env: &Env, c: usize, sentinel_base: usize) -> bool {
     mentions_forbidden_sentinel_core(t, env, c, sentinel_base, &[], &[])
 }
 
@@ -1352,7 +1353,7 @@ fn mentions_forbidden_sentinel_value(
 
 fn mentions_forbidden_sentinel_core(
     t: &Core,
-    env: &[Value],
+    env: &Env,
     c: usize,
     sentinel_base: usize,
     local_sentinels: &[usize],
@@ -1364,11 +1365,11 @@ fn mentions_forbidden_sentinel_core(
                 return false;
             }
             let e = ix - c - 1;
-            if e >= env.len() {
+            let Some(entry) = env.get_rev(e) else {
                 return false;
-            }
+            };
             mentions_forbidden_sentinel_value(
-                &env[env.len() - 1 - e],
+                entry,
                 sentinel_base,
                 local_sentinels,
                 allowed_locals,
@@ -1515,7 +1516,7 @@ pub(super) fn try_match_rule(
         return Ok(None);
     }
 
-    let mut env = Vec::with_capacity(rule.arity);
+    let mut env = Env::new();
     for slot in bindings {
         let Some(v) = slot else {
             return Ok(None);

@@ -1,6 +1,7 @@
 use super::*;
 use crate::levels::Level;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 fn conv_type_closed(
     level: usize,
@@ -45,10 +46,10 @@ fn beta_reduces() {
     let globals = GlobalVals::new();
     let lam = Core::Lam {
         name: "x".into(),
-        body: Box::new(Core::Bound(0)),
+        body: Arc::new(Core::Bound(0)),
     };
     let app = Core::app(lam, Core::Sort(Sort::Star));
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let v = eval(&app, &empty, &globals).unwrap();
     let mut fuel = FUEL_LIMIT;
     let w = whnf(&v, &globals, &mut fuel).unwrap();
@@ -64,10 +65,10 @@ fn beta() {
 fn eta_conv_holds() {
     // \x. f x === f  (eta, type-directed at `Void -> Void`)
     let globals = GlobalVals::new();
-    let f: Env = vec![Value::Var(0)];
+    let f = Env::from(vec![Value::Var(0)]);
     let lam_core = Core::Lam {
         name: "x".into(),
-        body: Box::new(Core::App(
+        body: Arc::new(Core::App(
             Box::new(Core::Bound(1)),
             Box::new(Core::Bound(0)),
         )),
@@ -76,8 +77,8 @@ fn eta_conv_holds() {
     let f_v = Value::Var(0);
     let fn_ty = Value::Pi {
         name: "_".into(),
-        dom: Box::new(Value::Prim(Prim::Void)),
-        cod: Closure::new(vec![], Core::Prim(Prim::Void)),
+        dom: Arc::new(Value::Prim(Prim::Void)),
+        cod: Closure::new(Env::new(), Core::Prim(Prim::Void)),
     };
     let mut var_types = vec![Some(fn_ty.clone())];
     assert!(conv_at_closed(
@@ -98,9 +99,9 @@ fn level_subst_renames_vars() {
     m.insert(3u32, Level::Var(7));
     let v = Value::Pi {
         name: "A".to_string(),
-        dom: Box::new(Value::Sort(Sort::Type(Level::Var(3)))),
+        dom: Arc::new(Value::Sort(Sort::Type(Level::Var(3)))),
         cod: Closure::new(
-            vec![Value::Sort(Sort::Star)],
+            Env::from(vec![Value::Sort(Sort::Star)]),
             Core::Sort(Sort::Type(Level::Var(3))),
         ),
     };
@@ -110,7 +111,7 @@ fn level_subst_renames_vars() {
             assert!(matches!(*dom, Value::Sort(Sort::Type(Level::Var(7)))));
             assert!(matches!(*cod.term, Core::Sort(Sort::Type(Level::Var(7)))));
             // Closure env walked as well (`*` untouched).
-            assert!(matches!(cod.env[0], Value::Sort(Sort::Star)));
+            assert!(matches!(cod.env.get(0), Some(Value::Sort(Sort::Star))));
         }
         _ => panic!("expected Pi"),
     }
@@ -128,8 +129,8 @@ fn level_vars_collected_once() {
     // Collector finds variables in types, closure envs, and instances —
     // deduplicated, in first-seen order.
     let v = Value::App(
-        Box::new(Value::Global(0, vec![Level::Var(9)])),
-        Box::new(Value::Sort(Sort::Type(Level::Var(4)))),
+        Arc::new(Value::Global(0, vec![Level::Var(9)])),
+        Arc::new(Value::Sort(Sort::Type(Level::Var(4)))),
     );
     let mut out = Vec::new();
     level_vars_value(&v, &mut out);
@@ -154,16 +155,16 @@ fn unit_eta_conv() {
     assert!(t(&Value::Var(0), &pt));
     assert!(t(
         &pt,
-        &Value::App(Box::new(Value::Var(0)), Box::new(Value::Var(1)))
+        &Value::App(Arc::new(Value::Var(0)), Arc::new(Value::Var(1)))
     ));
     assert!(t(&pt, &Value::Global(3, vec![])));
     // Canonical others: unequal.
-    assert!(!t(&pt, &Value::Inl(Box::new(Value::Var(0)))));
+    assert!(!t(&pt, &Value::Inl(Arc::new(Value::Var(0)))));
     assert!(!t(
         &pt,
         &Value::Pair(
-            Box::new(Value::Prim(Prim::Pt)),
-            Box::new(Value::Prim(Prim::Pt))
+            Arc::new(Value::Prim(Prim::Pt)),
+            Arc::new(Value::Prim(Prim::Pt))
         )
     ));
     assert!(!t(&pt, &Value::Sort(Sort::Star)));
@@ -173,16 +174,16 @@ fn unit_eta_conv() {
     let lam_pt = eval(
         &Core::Lam {
             name: "_".into(),
-            body: Box::new(Core::Prim(Prim::Pt)),
+            body: Arc::new(Core::Prim(Prim::Pt)),
         },
-        &Vec::new(),
+        &Env::new(),
         &globals,
     )
     .unwrap();
     let pi_unit = Value::Pi {
         name: "_".into(),
-        dom: Box::new(Value::Prim(Prim::Unit)),
-        cod: Closure::new(vec![], Core::Prim(Prim::Unit)),
+        dom: Arc::new(Value::Prim(Prim::Unit)),
+        cod: Closure::new(Env::new(), Core::Prim(Prim::Unit)),
     };
     assert!(!t(&lam_pt, &Value::Prim(Prim::Void)));
     assert!(!t(&lam_pt, &Value::Prim(Prim::Pt)));
@@ -258,25 +259,25 @@ fn w_rect_env_redex_fires_and_discriminates() {
     // (here `s` returns its first arg, so the result is `a`); partial
     // chains, neutral scrutinees, and non-W heads stay stuck (None).
     let globals = GlobalVals::new();
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let mut fuel = FUEL_LIMIT;
     let a_ty = Core::Prim(Prim::Void);
     let b_fam = Core::Lam {
         name: "_".to_string(),
-        body: Box::new(Core::Prim(Prim::Void)),
+        body: Arc::new(Core::Prim(Prim::Void)),
     };
     let p_mot = Core::Lam {
         name: "_".to_string(),
-        body: Box::new(Core::Prim(Prim::Void)),
+        body: Arc::new(Core::Prim(Prim::Void)),
     };
     // s := \a f ih. a
     let s_lam = Core::Lam {
         name: "a".to_string(),
-        body: Box::new(Core::Lam {
+        body: Arc::new(Core::Lam {
             name: "f".to_string(),
-            body: Box::new(Core::Lam {
+            body: Arc::new(Core::Lam {
                 name: "ih".to_string(),
-                body: Box::new(Core::Bound(2)),
+                body: Arc::new(Core::Bound(2)),
             }),
         }),
     };
@@ -334,16 +335,16 @@ fn w_rect_rebuild_keeps_free_vars() {
     let void = Core::Prim(Prim::Void);
     let closed_fam = Core::Lam {
         name: "_".to_string(),
-        body: Box::new(Core::Prim(Prim::Void)),
+        body: Arc::new(Core::Prim(Prim::Void)),
     };
     // s := \a f ih. ih Pt (forces the rebuilt IH, exposing its target).
     let s_lam = Core::Lam {
         name: "a".to_string(),
-        body: Box::new(Core::Lam {
+        body: Arc::new(Core::Lam {
             name: "f".to_string(),
-            body: Box::new(Core::Lam {
+            body: Arc::new(Core::Lam {
                 name: "ih".to_string(),
-                body: Box::new(Core::App(
+                body: Arc::new(Core::App(
                     Box::new(Core::Bound(0)),
                     Box::new(Core::Prim(Prim::Pt)),
                 )),
@@ -353,7 +354,7 @@ fn w_rect_rebuild_keeps_free_vars() {
     // f := \_. Bound(1): ignores its argument, returns the outer free var.
     let f_lam = Core::Lam {
         name: "_".to_string(),
-        body: Box::new(Core::Bound(1)),
+        body: Arc::new(Core::Bound(1)),
     };
     let chain = |f: Core, a: Core| Core::app(f, a);
     let wre = chain(
@@ -377,7 +378,7 @@ fn w_rect_rebuild_keeps_free_vars() {
         f_lam.clone(),
     );
     // Outer free variable at level 0; evaluation env mirrors nothing.
-    let outer: Env = vec![Value::Var(0)];
+    let outer = Env::from(vec![Value::Var(0)]);
     let funv = eval(&wre, &outer, &globals).unwrap();
     let argv = eval(&sup, &outer, &globals).unwrap();
     let r = elim_redex_closed(&funv, &argv, &globals, &mut fuel)
@@ -388,8 +389,8 @@ fn w_rect_rebuild_keeps_free_vars() {
     let mut head = r;
     let mut args = Vec::new();
     while let Value::App(f, a) = head {
-        args.push(*a);
-        head = *f;
+        args.push(Arc::unwrap_or_clone(a));
+        head = Arc::unwrap_or_clone(f);
     }
     assert!(matches!(head, Value::Prim(Prim::WRect)));
     assert_eq!(args.len(), 5);
@@ -405,7 +406,7 @@ fn unit_iota() {
     // `unit_rect P b ()` reduces to `b` (iota); partial applications
     // stay stuck-neutral.
     let globals = GlobalVals::new();
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let redex = Core::app(
         Core::app(
             Core::app(Core::Prim(Prim::UnitRect), Core::Prim(Prim::Absurd)),
@@ -427,8 +428,8 @@ fn absurd_is_stuck_neutral() {
     let globals = GlobalVals::new();
     let mut fuel = FUEL_LIMIT;
     let app = Value::App(
-        Box::new(Value::Prim(Prim::Absurd)),
-        Box::new(Value::Prim(Prim::Void)),
+        Arc::new(Value::Prim(Prim::Absurd)),
+        Arc::new(Value::Prim(Prim::Void)),
     );
     let w = whnf(&app, &globals, &mut fuel).unwrap();
     assert!(matches!(w, Value::App(_, _)));
@@ -455,7 +456,7 @@ fn absurd_is_stuck_neutral() {
 fn pair_iota() {
     // `fst (a, b)` and `snd (a, b)` reduce; stuck scrutinees stay stuck.
     let globals = GlobalVals::new();
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let pair = Core::Pair(
         Box::new(Core::Sort(Sort::Star)),
         Box::new(Core::Prim(Prim::Void)),
@@ -468,7 +469,7 @@ fn pair_iota() {
     assert!(matches!(v, Value::Prim(Prim::Void)));
     // Neutral scrutinee: stuck.
     let stuck = Core::Fst(Box::new(Core::Bound(0)));
-    let env: Env = vec![Value::Var(0)];
+    let env = Env::from(vec![Value::Var(0)]);
     let v = eval(&stuck, &env, &globals).unwrap();
     assert!(matches!(v, Value::Fst(_)));
 }
@@ -477,11 +478,11 @@ fn pair_iota() {
 fn sigma_pair_duality() {
     // `(a, b)` is values only: `A and B` does NOT convert with it.
     let globals = GlobalVals::new();
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let sigma = Core::Sigma {
         name: "_".to_string(),
         dom: Box::new(Core::Sort(Sort::Star)),
-        cod: Box::new(Core::Sort(Sort::Star)),
+        cod: Arc::new(Core::Sort(Sort::Star)),
     };
     let pair = Core::Pair(
         Box::new(Core::Sort(Sort::Star)),
@@ -502,10 +503,10 @@ fn void_irrelevance_conv() {
     };
     let v0 = Value::Var(0);
     let v1 = Value::Var(1);
-    let app = Value::App(Box::new(v0.clone()), Box::new(v1.clone()));
+    let app = Value::App(Arc::new(v0.clone()), Arc::new(v1.clone()));
     let glob = Value::Global(3, vec![]);
-    let fst = Value::Fst(Box::new(v0.clone()));
-    let snd = Value::Snd(Box::new(v1.clone()));
+    let fst = Value::Fst(Arc::new(v0.clone()));
+    let snd = Value::Snd(Arc::new(v1.clone()));
     // Neutrals: equal at type `Void`.
     assert!(t(&v0, &v1));
     assert!(t(&v0, &app));
@@ -515,18 +516,18 @@ fn void_irrelevance_conv() {
     let lam_pt = eval(
         &Core::Lam {
             name: "_".into(),
-            body: Box::new(Core::Prim(Prim::Pt)),
+            body: Arc::new(Core::Prim(Prim::Pt)),
         },
-        &Vec::new(),
+        &Env::new(),
         &globals,
     )
     .unwrap();
     let non_neutrals = [
         Value::Prim(Prim::Pt),
-        Value::Inl(Box::new(v0.clone())),
+        Value::Inl(Arc::new(v0.clone())),
         Value::Pair(
-            Box::new(Value::Prim(Prim::Pt)),
-            Box::new(Value::Prim(Prim::Pt)),
+            Arc::new(Value::Prim(Prim::Pt)),
+            Arc::new(Value::Prim(Prim::Pt)),
         ),
         lam_pt,
         Value::Sort(Sort::Star),
@@ -541,13 +542,13 @@ fn void_irrelevance_conv() {
     // Interaction with Sigma-eta: two distinct neutrals convert at `Void and Void`.
     let void_pair_ty = Value::Sigma {
         name: "_".into(),
-        dom: Box::new(Value::Prim(Prim::Void)),
-        cod: Closure::new(vec![], Core::Prim(Prim::Void)),
+        dom: Arc::new(Value::Prim(Prim::Void)),
+        cod: Closure::new(Env::new(), Core::Prim(Prim::Void)),
     };
     let mut vts = vec![Some(void_pair_ty.clone()), Some(void_pair_ty.clone())];
     let q_eta = Value::Pair(
-        Box::new(Value::Fst(Box::new(v1.clone()))),
-        Box::new(Value::Snd(Box::new(v1.clone()))),
+        Arc::new(Value::Fst(Arc::new(v1.clone()))),
+        Arc::new(Value::Snd(Arc::new(v1.clone()))),
     );
     assert!(conv_at_closed(
         2,
@@ -564,14 +565,14 @@ fn sigma_eta() {
     // `p ≡ (fst p, snd p)`: type-directed at `(Unit or Unit) and (Unit or Unit)`.
     let globals = GlobalVals::new();
     let bool_ty = Value::Either(
-        Box::new(Value::Prim(Prim::Unit)),
-        Box::new(Value::Prim(Prim::Unit)),
+        Arc::new(Value::Prim(Prim::Unit)),
+        Arc::new(Value::Prim(Prim::Unit)),
     );
     let sig_ty = Value::Sigma {
         name: "_".into(),
-        dom: Box::new(bool_ty),
+        dom: Arc::new(bool_ty),
         cod: Closure::new(
-            vec![],
+            Env::new(),
             Core::Either(
                 Box::new(Core::Prim(Prim::Unit)),
                 Box::new(Core::Prim(Prim::Unit)),
@@ -581,18 +582,18 @@ fn sigma_eta() {
     let mut vts = vec![Some(sig_ty.clone()), Some(sig_ty.clone())];
     let p = Value::Var(0);
     let eta = Value::Pair(
-        Box::new(Value::Fst(Box::new(Value::Var(0)))),
-        Box::new(Value::Snd(Box::new(Value::Var(0)))),
+        Arc::new(Value::Fst(Arc::new(Value::Var(0)))),
+        Arc::new(Value::Snd(Arc::new(Value::Var(0)))),
     );
     assert!(conv_at_closed(2, &p, &eta, &sig_ty, &mut vts, &globals));
     // Control: different neutrals stay unequal through eta.
     let q = Value::Pair(
-        Box::new(Value::Fst(Box::new(Value::Var(1)))),
-        Box::new(Value::Snd(Box::new(Value::Var(1)))),
+        Arc::new(Value::Fst(Arc::new(Value::Var(1)))),
+        Arc::new(Value::Snd(Arc::new(Value::Var(1)))),
     );
     assert!(!conv_at_closed(2, &p, &q, &sig_ty, &mut vts, &globals));
     // Canonicals of other types never expand.
-    let inl = Value::Inl(Box::new(Value::Var(0)));
+    let inl = Value::Inl(Arc::new(Value::Var(0)));
     assert!(!conv_at_closed(2, &eta, &inl, &sig_ty, &mut vts, &globals));
 }
 
@@ -641,7 +642,7 @@ fn rewrite_pattern_validation_and_redex_rejection() {
     let beta_lhs = Core::Fst(Box::new(Core::app(
         Core::Lam {
             name: "y".into(),
-            body: Box::new(Core::Bound(0)),
+            body: Arc::new(Core::Bound(0)),
         },
         Core::Bound(0),
     )));
@@ -842,14 +843,14 @@ fn rewrite_wild_scope_guard_and_miller_codomain() {
 
     // Allowed: `\h. Var(0)` does not mention `h`.
     let ok_t = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::Prim(Prim::Absurd)),
-            Box::new(Value::Lam {
+        Arc::new(Value::App(
+            Arc::new(Value::Prim(Prim::Absurd)),
+            Arc::new(Value::Lam {
                 name: "h".into(),
-                body: Closure::new(vec![Value::Var(0)], Core::Bound(1)),
+                body: Closure::new(Env::from(vec![Value::Var(0)]), Core::Bound(1)),
             }),
         )),
-        Box::new(Value::Var(1)),
+        Arc::new(Value::Var(1)),
     );
     let mut fuel = FUEL_LIMIT;
     assert!(matches!(
@@ -859,14 +860,14 @@ fn rewrite_wild_scope_guard_and_miller_codomain() {
 
     // Forbidden: `\h. h` references local binder `h` outside `allowed_locals = []`.
     let bad_t = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::Prim(Prim::Absurd)),
-            Box::new(Value::Lam {
+        Arc::new(Value::App(
+            Arc::new(Value::Prim(Prim::Absurd)),
+            Arc::new(Value::Lam {
                 name: "h".into(),
-                body: Closure::new(vec![], Core::Bound(0)),
+                body: Closure::new(Env::new(), Core::Bound(0)),
             }),
         )),
-        Box::new(Value::Var(1)),
+        Arc::new(Value::Var(1)),
     );
     let mut fuel2 = FUEL_LIMIT;
     assert!(matches!(
@@ -904,15 +905,15 @@ fn rewrite_wild_scope_guard_and_miller_codomain() {
 
     // Non-dependent codomain `Unit -> Bool` (i.e. `B = \_. Bool`) matches and reduces to `Bool`.
     let nondep_target = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::Prim(Prim::Absurd)),
-            Box::new(Value::Pi {
+        Arc::new(Value::App(
+            Arc::new(Value::Prim(Prim::Absurd)),
+            Arc::new(Value::Pi {
                 name: "_".into(),
-                dom: Box::new(Value::Prim(Prim::Unit)),
-                cod: Closure::new(vec![], Core::Prim(Prim::Void)),
+                dom: Arc::new(Value::Prim(Prim::Unit)),
+                cod: Closure::new(Env::new(), Core::Prim(Prim::Void)),
             }),
         )),
-        Box::new(Value::Prim(Prim::Pt)),
+        Arc::new(Value::Prim(Prim::Pt)),
     );
     let mut fuel3 = FUEL_LIMIT;
     assert!(matches!(
@@ -922,15 +923,15 @@ fn rewrite_wild_scope_guard_and_miller_codomain() {
 
     // Dependent codomain `(x:Unit) -> x` applied to `()` reduces to `()`.
     let dep_target = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::Prim(Prim::Absurd)),
-            Box::new(Value::Pi {
+        Arc::new(Value::App(
+            Arc::new(Value::Prim(Prim::Absurd)),
+            Arc::new(Value::Pi {
                 name: "x".into(),
-                dom: Box::new(Value::Prim(Prim::Unit)),
-                cod: Closure::new(vec![], Core::Bound(0)),
+                dom: Arc::new(Value::Prim(Prim::Unit)),
+                cod: Closure::new(Env::new(), Core::Bound(0)),
             }),
         )),
-        Box::new(Value::Prim(Prim::Pt)),
+        Arc::new(Value::Prim(Prim::Pt)),
     );
     let mut fuel4 = FUEL_LIMIT;
     assert!(matches!(
@@ -971,14 +972,14 @@ fn rewrite_whnf_binder_scope_escape_and_meta_stuck() {
 
     // 1. Target `absurd (\_. Var(0)) Var(1)` matches and rewrites to `Var(0)`.
     let ok_target = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::Prim(Prim::Absurd)),
-            Box::new(Value::Lam {
+        Arc::new(Value::App(
+            Arc::new(Value::Prim(Prim::Absurd)),
+            Arc::new(Value::Lam {
                 name: "_".into(),
-                body: Closure::new(vec![Value::Var(0)], Core::Bound(1)),
+                body: Closure::new(Env::from(vec![Value::Var(0)]), Core::Bound(1)),
             }),
         )),
-        Box::new(Value::Var(1)),
+        Arc::new(Value::Var(1)),
     );
     let mut fuel = FUEL_LIMIT;
     let res = whnf(&ok_target, &globals, &mut fuel).unwrap();
@@ -986,14 +987,14 @@ fn rewrite_whnf_binder_scope_escape_and_meta_stuck() {
 
     // 2. Scope escape: `absurd (\z. z) Var(1)` must NOT match because `z` is the lambda's bound var.
     let escape_target = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::Prim(Prim::Absurd)),
-            Box::new(Value::Lam {
+        Arc::new(Value::App(
+            Arc::new(Value::Prim(Prim::Absurd)),
+            Arc::new(Value::Lam {
                 name: "z".into(),
-                body: Closure::new(vec![], Core::Bound(0)),
+                body: Closure::new(Env::new(), Core::Bound(0)),
             }),
         )),
-        Box::new(Value::Var(1)),
+        Arc::new(Value::Var(1)),
     );
     let mut fuel2 = FUEL_LIMIT;
     let res2 = whnf(&escape_target, &globals, &mut fuel2).unwrap();
@@ -1004,15 +1005,15 @@ fn rewrite_whnf_binder_scope_escape_and_meta_stuck() {
 
     // 3. Unsolved Meta in structural position (`Lam`) stays stuck.
     let meta_target = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::Prim(Prim::Absurd)),
-            Box::new(Value::Meta {
+        Arc::new(Value::App(
+            Arc::new(Value::Prim(Prim::Absurd)),
+            Arc::new(Value::Meta {
                 id: 0,
                 span: Span::empty(0),
                 spine: vec![],
             }),
         )),
-        Box::new(Value::Var(1)),
+        Arc::new(Value::Var(1)),
     );
     let mut fuel3 = FUEL_LIMIT;
     let res3 = whnf(&meta_target, &globals, &mut fuel3).unwrap();
@@ -1023,23 +1024,23 @@ fn rewrite_whnf_binder_scope_escape_and_meta_stuck() {
 
     // 4. Over-applied spine: `(absurd (\_. (\z. z)) Var(1)) ()` rewrites and beta-reduces to `()`.
     let over_target = Value::App(
-        Box::new(Value::App(
-            Box::new(Value::App(
-                Box::new(Value::Prim(Prim::Absurd)),
-                Box::new(Value::Lam {
+        Arc::new(Value::App(
+            Arc::new(Value::App(
+                Arc::new(Value::Prim(Prim::Absurd)),
+                Arc::new(Value::Lam {
                     name: "_".into(),
                     body: Closure::new(
-                        vec![],
+                        Env::new(),
                         Core::Lam {
                             name: "z".into(),
-                            body: Box::new(Core::Bound(0)),
+                            body: Arc::new(Core::Bound(0)),
                         },
                     ),
                 }),
             )),
-            Box::new(Value::Var(1)),
+            Arc::new(Value::Var(1)),
         )),
-        Box::new(Value::Prim(Prim::Pt)),
+        Arc::new(Value::Prim(Prim::Pt)),
     );
     let mut fuel4 = FUEL_LIMIT;
     let res4 = whnf(&over_target, &globals, &mut fuel4).unwrap();

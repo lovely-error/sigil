@@ -2,13 +2,14 @@
 
 use super::{whnfed, CheckError, Checker, Ctx, MetaEntry, MetaSolution, UOut};
 use crate::core::{
-    eval_prim_type, subst_level_value, subst_vars_value, Closure, Core, Prim, Sort, Value,
+    eval_prim_type, subst_level_value, subst_vars_value, Closure, Core, Env, Prim, Sort, Value,
     FUEL_LIMIT,
 };
 use crate::levels::{Constraint, Level, Rel};
 use crate::lexer::Span;
 use crate::meta::{contains_meta, contains_meta_core, used_free_levels_value};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 impl Checker {
     // -- sorts --------------------------------------------------------------
@@ -181,7 +182,7 @@ impl Checker {
                 };
                 let mut fuel = FUEL_LIMIT;
                 match self.norm_head(&pty, ctx, &mut fuel)? {
-                    Value::Sigma { dom, .. } => Ok(Some(*dom)),
+                    Value::Sigma { dom, .. } => Ok(Some(Arc::unwrap_or_clone(dom))),
                     _ => Ok(None),
                 }
             }
@@ -251,7 +252,7 @@ impl Checker {
         ctx2.push(a_val.clone(), fresh_v.clone());
         let b_app = match b_val {
             Value::Lam { body, .. } => self.apply_closure(body, fresh_v)?,
-            neutral => Value::App(Box::new(neutral.clone()), Box::new(fresh_v)),
+            neutral => Value::App(Arc::new(neutral.clone()), Arc::new(fresh_v)),
         };
         let sort_b = self.infer_sort_value(&b_app, &ctx2)?;
         Ok(self.predicative_max(&sort_a, &sort_b))
@@ -404,13 +405,13 @@ impl Checker {
         let sort = self.fresh_sort();
         Value::Pi {
             name: "_".to_string(),
-            dom: Box::new(a_v.clone()),
+            dom: Arc::new(a_v.clone()),
             cod: Closure::new(
-                vec![a_v.clone()],
+                Env::from(vec![a_v.clone()]),
                 Core::Pi {
                     name: "_".to_string(),
                     dom: Box::new(Core::Bound(1)),
-                    cod: Box::new(sort),
+                    cod: Arc::new(sort),
                 },
             ),
         }
@@ -462,7 +463,7 @@ impl Checker {
         let x2 = Value::Var(ctx2.len());
         ctx2.push(a_v.clone(), x2.clone());
         let app = Core::app(Core::app(Core::Bound(2), Core::Bound(1)), Core::Bound(0));
-        let rxy = self.eval(&app, &vec![r_v.clone(), x1, x2])?;
+        let rxy = self.eval(&app, &Env::from(vec![r_v.clone(), x1, x2]))?;
         self.infer_sort_value(&rxy, &ctx2)
     }
 
@@ -903,7 +904,7 @@ impl Checker {
             Value::App(head, a) => {
                 let mut hf = FUEL_LIMIT;
                 match self.whnf(&head, &mut hf)? {
-                    Value::Prim(Prim::W) => *a,
+                    Value::Prim(Prim::W) => Arc::unwrap_or_clone(a),
                     _ => return Ok(None),
                 }
             }
@@ -913,7 +914,7 @@ impl Checker {
         let lb = self.fresh_level();
         let pi_b = Value::Pi {
             name: "_".to_string(),
-            dom: Box::new(a_val.clone()),
+            dom: Arc::new(a_val.clone()),
             cod: Closure::new(ctx.values.clone(), Core::Sort(Sort::Type(lb))),
         };
         self.check(b_core, &pi_b, ctx)?;
@@ -926,7 +927,7 @@ impl Checker {
         ctx2.push(a_val, fresh.clone());
         let b_app = match b_val {
             Value::Lam { body, .. } => self.apply_closure(&body, fresh)?,
-            neutral => Value::App(Box::new(neutral), Box::new(fresh)),
+            neutral => Value::App(Arc::new(neutral), Arc::new(fresh)),
         };
         let sort_b = self.infer_sort_value(&b_app, &ctx2)?;
         Ok(Some(Value::Sort(self.predicative_max(&sort_a, &sort_b))))

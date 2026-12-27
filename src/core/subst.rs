@@ -4,6 +4,7 @@
 use super::ir::{Closure, Core, GlobalVals, Value};
 use crate::levels::{Constraint, Level, Sort};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 impl GlobalVals {
     pub fn type_of(&self, ix: usize, inst: &[Level]) -> Option<Value> {
@@ -43,47 +44,47 @@ pub fn subst_vars_value(v: &Value, m: &HashMap<usize, Value>) -> Value {
         Value::Prim(p) => Value::Prim(*p),
         Value::Pi { name, dom, cod } => Value::Pi {
             name: name.clone(),
-            dom: Box::new(subst_vars_value(dom, m)),
+            dom: Arc::new(subst_vars_value(dom, m)),
             cod: Closure {
-                env: cod.env.iter().map(|e| subst_vars_value(e, m)).collect(),
+                env: cod.env.map(|e| subst_vars_value(e, m)),
                 term: cod.term.clone(),
             },
         },
         Value::Sigma { name, dom, cod } => Value::Sigma {
             name: name.clone(),
-            dom: Box::new(subst_vars_value(dom, m)),
+            dom: Arc::new(subst_vars_value(dom, m)),
             cod: Closure {
-                env: cod.env.iter().map(|e| subst_vars_value(e, m)).collect(),
+                env: cod.env.map(|e| subst_vars_value(e, m)),
                 term: cod.term.clone(),
             },
         },
         Value::Lam { name, body } => Value::Lam {
             name: name.clone(),
             body: Closure {
-                env: body.env.iter().map(|e| subst_vars_value(e, m)).collect(),
+                env: body.env.map(|e| subst_vars_value(e, m)),
                 term: body.term.clone(),
             },
         },
         Value::Pair(a, b) => Value::Pair(
-            Box::new(subst_vars_value(a, m)),
-            Box::new(subst_vars_value(b, m)),
+            Arc::new(subst_vars_value(a, m)),
+            Arc::new(subst_vars_value(b, m)),
         ),
-        Value::Fst(p) => Value::Fst(Box::new(subst_vars_value(p, m))),
-        Value::Snd(p) => Value::Snd(Box::new(subst_vars_value(p, m))),
+        Value::Fst(p) => Value::Fst(Arc::new(subst_vars_value(p, m))),
+        Value::Snd(p) => Value::Snd(Arc::new(subst_vars_value(p, m))),
         Value::Either(a, b) => Value::Either(
-            Box::new(subst_vars_value(a, m)),
-            Box::new(subst_vars_value(b, m)),
+            Arc::new(subst_vars_value(a, m)),
+            Arc::new(subst_vars_value(b, m)),
         ),
-        Value::Inl(a) => Value::Inl(Box::new(subst_vars_value(a, m))),
-        Value::Inr(b) => Value::Inr(Box::new(subst_vars_value(b, m))),
+        Value::Inl(a) => Value::Inl(Arc::new(subst_vars_value(a, m))),
+        Value::Inr(b) => Value::Inr(Arc::new(subst_vars_value(b, m))),
         Value::Quotient(a, r) => Value::Quotient(
-            Box::new(subst_vars_value(a, m)),
-            Box::new(subst_vars_value(r, m)),
+            Arc::new(subst_vars_value(a, m)),
+            Arc::new(subst_vars_value(r, m)),
         ),
-        Value::QuotMk(a) => Value::QuotMk(Box::new(subst_vars_value(a, m))),
+        Value::QuotMk(a) => Value::QuotMk(Arc::new(subst_vars_value(a, m))),
         Value::App(f, a) => Value::App(
-            Box::new(subst_vars_value(f, m)),
-            Box::new(subst_vars_value(a, m)),
+            Arc::new(subst_vars_value(f, m)),
+            Arc::new(subst_vars_value(a, m)),
         ),
         Value::Meta { id, span, spine } => Value::Meta {
             id: *id,
@@ -116,8 +117,8 @@ fn subst_level_inst(inst: &[Level], m: &HashMap<u32, Level>) -> Vec<Level> {
 
 fn subst_level_closure(c: &Closure, m: &HashMap<u32, Level>) -> Closure {
     Closure {
-        env: c.env.iter().map(|v| subst_level_value(v, m)).collect(),
-        term: Box::new(subst_level_core(&c.term, m)),
+        env: c.env.map(|v| subst_level_value(v, m)),
+        term: Arc::new(subst_level_core(&c.term, m)),
     }
 }
 
@@ -132,12 +133,12 @@ pub fn subst_level_core(c: &Core, m: &HashMap<u32, Level>) -> Core {
         Core::Pi { name, dom, cod } => Core::Pi {
             name: name.clone(),
             dom: Box::new(subst_level_core(dom, m)),
-            cod: Box::new(subst_level_core(cod, m)),
+            cod: Arc::new(subst_level_core(cod, m)),
         },
         Core::Sigma { name, dom, cod } => Core::Sigma {
             name: name.clone(),
             dom: Box::new(subst_level_core(dom, m)),
-            cod: Box::new(subst_level_core(cod, m)),
+            cod: Arc::new(subst_level_core(cod, m)),
         },
         Core::Pair(a, b) => Core::Pair(
             Box::new(subst_level_core(a, m)),
@@ -158,7 +159,7 @@ pub fn subst_level_core(c: &Core, m: &HashMap<u32, Level>) -> Core {
         Core::QuotMk(a) => Core::QuotMk(Box::new(subst_level_core(a, m))),
         Core::Lam { name, body } => Core::Lam {
             name: name.clone(),
-            body: Box::new(subst_level_core(body, m)),
+            body: Arc::new(subst_level_core(body, m)),
         },
         Core::App(f, a) => Core::App(
             Box::new(subst_level_core(f, m)),
@@ -200,38 +201,38 @@ pub fn subst_level_value(v: &Value, m: &HashMap<u32, Level>) -> Value {
         Value::Prim(p) => Value::Prim(*p),
         Value::Pi { name, dom, cod } => Value::Pi {
             name: name.clone(),
-            dom: Box::new(subst_level_value(dom, m)),
+            dom: Arc::new(subst_level_value(dom, m)),
             cod: subst_level_closure(cod, m),
         },
         Value::Sigma { name, dom, cod } => Value::Sigma {
             name: name.clone(),
-            dom: Box::new(subst_level_value(dom, m)),
+            dom: Arc::new(subst_level_value(dom, m)),
             cod: subst_level_closure(cod, m),
         },
         Value::Pair(a, b) => Value::Pair(
-            Box::new(subst_level_value(a, m)),
-            Box::new(subst_level_value(b, m)),
+            Arc::new(subst_level_value(a, m)),
+            Arc::new(subst_level_value(b, m)),
         ),
-        Value::Fst(p) => Value::Fst(Box::new(subst_level_value(p, m))),
-        Value::Snd(p) => Value::Snd(Box::new(subst_level_value(p, m))),
+        Value::Fst(p) => Value::Fst(Arc::new(subst_level_value(p, m))),
+        Value::Snd(p) => Value::Snd(Arc::new(subst_level_value(p, m))),
         Value::Either(a, b) => Value::Either(
-            Box::new(subst_level_value(a, m)),
-            Box::new(subst_level_value(b, m)),
+            Arc::new(subst_level_value(a, m)),
+            Arc::new(subst_level_value(b, m)),
         ),
-        Value::Inl(a) => Value::Inl(Box::new(subst_level_value(a, m))),
-        Value::Inr(b) => Value::Inr(Box::new(subst_level_value(b, m))),
+        Value::Inl(a) => Value::Inl(Arc::new(subst_level_value(a, m))),
+        Value::Inr(b) => Value::Inr(Arc::new(subst_level_value(b, m))),
         Value::Quotient(a, r) => Value::Quotient(
-            Box::new(subst_level_value(a, m)),
-            Box::new(subst_level_value(r, m)),
+            Arc::new(subst_level_value(a, m)),
+            Arc::new(subst_level_value(r, m)),
         ),
-        Value::QuotMk(a) => Value::QuotMk(Box::new(subst_level_value(a, m))),
+        Value::QuotMk(a) => Value::QuotMk(Arc::new(subst_level_value(a, m))),
         Value::Lam { name, body } => Value::Lam {
             name: name.clone(),
             body: subst_level_closure(body, m),
         },
         Value::App(f, a) => Value::App(
-            Box::new(subst_level_value(f, m)),
-            Box::new(subst_level_value(a, m)),
+            Arc::new(subst_level_value(f, m)),
+            Arc::new(subst_level_value(a, m)),
         ),
         // The node is level-free; spine entries may mention level variables.
         Value::Meta { id, span, spine } => Value::Meta {
@@ -392,12 +393,10 @@ fn level_vars_core_effective(c: &Core, globals: &GlobalVals, out: &mut Vec<u32>)
             level_vars_core_effective(b, globals, out);
         }
         Core::Ann(e, _) => level_vars_core_effective(e, globals, out),
-        Core::Inl(a)
-        | Core::Inr(a)
-        | Core::Fst(a)
-        | Core::Snd(a)
-        | Core::QuotMk(a)
-        | Core::Lam { body: a, .. } => level_vars_core_effective(a, globals, out),
+        Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
+            level_vars_core_effective(a, globals, out)
+        }
+        Core::Lam { body: a, .. } => level_vars_core_effective(a, globals, out),
         Core::Quotient(a, r) => {
             level_vars_core_effective(a, globals, out);
             level_vars_core_effective(r, globals, out);
@@ -436,12 +435,10 @@ pub fn level_vars_core(c: &Core, out: &mut Vec<u32>) {
             level_vars_core(a, out);
             level_vars_core(b, out);
         }
-        Core::Inl(a)
-        | Core::Inr(a)
-        | Core::Fst(a)
-        | Core::Snd(a)
-        | Core::QuotMk(a)
-        | Core::Lam { body: a, .. } => level_vars_core(a, out),
+        Core::Inl(a) | Core::Inr(a) | Core::Fst(a) | Core::Snd(a) | Core::QuotMk(a) => {
+            level_vars_core(a, out)
+        }
+        Core::Lam { body: a, .. } => level_vars_core(a, out),
         Core::Quotient(a, r) => {
             level_vars_core(a, out);
             level_vars_core(r, out);

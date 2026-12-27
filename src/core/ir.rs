@@ -5,6 +5,7 @@ use crate::levels::{Level, Sort};
 use crate::lexer::Span;
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::sync::Arc;
 
 /// Evaluation fuel: bounds beta/delta steps so diverging terms (e.g.
 /// `(\x. x x) (\x. x x)`) become errors instead of hangs. Calibrated at
@@ -131,14 +132,14 @@ pub enum Core {
     Pi {
         name: String,
         dom: Box<Core>,
-        cod: Box<Core>,
+        cod: Arc<Core>,
     },
     /// Dependent pair type `(x : A) and B` (cod under binder). Non-dependent
     /// `A and B` uses `"_"`. Formation is PREDICATIVE.
     Sigma {
         name: String,
         dom: Box<Core>,
-        cod: Box<Core>,
+        cod: Arc<Core>,
     },
     /// Pair value `(a, b)` (checked against Sigma types only; unlike
     /// `and`, it never forms a type).
@@ -159,7 +160,7 @@ pub enum Core {
     QuotMk(Box<Core>),
     Lam {
         name: String,
-        body: Box<Core>,
+        body: Arc<Core>,
     },
     App(Box<Core>, Box<Core>),
     Let {
@@ -189,16 +190,190 @@ impl Core {
 }
 
 // ---------------------------------------------------------------------------
-// Values (de Bruijn levels) + closures
+// Values (de Bruijn levels) + closures + persistent Arc environments
 // ---------------------------------------------------------------------------
 
-/// Environment: value for each level (index == level).
-pub type Env = Vec<Value>;
+#[derive(Debug)]
+struct EnvNode {
+    parent: Option<Arc<EnvNode>>,
+    val: Value,
+    len: usize,
+}
+
+/// Persistent evaluation environment: O(1) clone, O(1) push/extend, O(1)
+/// pointer equality, and O(ix) de Bruijn index lookup (ix = 0 is innermost).
+#[derive(Debug, Clone, Default)]
+pub struct Env {
+    head: Option<Arc<EnvNode>>,
+}
+
+impl Env {
+    pub fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.head.as_ref().map_or(0, |n| n.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    pub fn push(&mut self, val: Value) {
+        let len = self.len() + 1;
+        let parent = self.head.take();
+        self.head = Some(Arc::new(EnvNode { parent, val, len }));
+    }
+
+    pub fn extend_one(&self, val: Value) -> Self {
+        let len = self.len() + 1;
+        Self {
+            head: Some(Arc::new(EnvNode {
+                parent: self.head.clone(),
+                val,
+                len,
+            })),
+        }
+    }
+
+    /// Look up by de Bruijn index (`ix = 0` is the most recently pushed value).
+    pub fn get_rev(&self, ix: usize) -> Option<&Value> {
+        let mut cur = self.head.as_ref()?;
+        if ix >= cur.len {
+            return None;
+        }
+        for _ in 0..ix {
+            cur = cur.parent.as_ref()?;
+        }
+        Some(&cur.val)
+    }
+
+    /// Look up by de Bruijn level (`level = 0` is the outermost value).
+    pub fn get(&self, level: usize) -> Option<&Value> {
+        let len = self.len();
+        if level >= len {
+            return None;
+        }
+        self.get_rev(len - 1 - level)
+    }
+
+    /// Return a prefix environment of length `new_len <= self.len()` in O(diff).
+    pub fn truncate_to(&self, new_len: usize) -> Self {
+        let len = self.len();
+        if new_len >= len {
+            return self.clone();
+        }
+        if new_len == 0 {
+            return Self::new();
+        }
+        let mut cur = self.head.as_ref();
+        for _ in 0..(len - new_len) {
+            cur = cur.and_then(|n| n.parent.as_ref());
+        }
+        Self { head: cur.cloned() }
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.head, &other.head) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Iterate over all bound values (innermost to outermost — order-agnostic
+    /// scans like `contains_meta`/`level_vars` avoid any allocation).
+    pub fn iter(&self) -> EnvIter<'_> {
+        EnvIter {
+            cur: self.head.as_deref(),
+        }
+    }
+
+    /// Collect values in level order (`0..len`, outermost to innermost).
+    pub fn to_vec(&self) -> Vec<Value> {
+        let mut out = Vec::with_capacity(self.len());
+        let mut cur = self.head.as_deref();
+        while let Some(node) = cur {
+            out.push(node.val.clone());
+            cur = node.parent.as_deref();
+        }
+        out.reverse();
+        out
+    }
+
+    /// Map every entry in level order, preserving `Env` structure.
+    pub fn map(&self, mut f: impl FnMut(&Value) -> Value) -> Self {
+        let mut vals = Vec::with_capacity(self.len());
+        let mut cur = self.head.as_deref();
+        while let Some(node) = cur {
+            vals.push(&node.val);
+            cur = node.parent.as_deref();
+        }
+        let mut out = Self::new();
+        for v in vals.into_iter().rev() {
+            out.push(f(v));
+        }
+        out
+    }
+
+    /// Fallibly map every entry in level order, preserving `Env` structure.
+    pub fn try_map<E>(&self, mut f: impl FnMut(&Value) -> Result<Value, E>) -> Result<Self, E> {
+        let mut vals = Vec::with_capacity(self.len());
+        let mut cur = self.head.as_deref();
+        while let Some(node) = cur {
+            vals.push(&node.val);
+            cur = node.parent.as_deref();
+        }
+        let mut out = Self::new();
+        for v in vals.into_iter().rev() {
+            out.push(f(v)?);
+        }
+        Ok(out)
+    }
+}
+
+pub struct EnvIter<'a> {
+    cur: Option<&'a EnvNode>,
+}
+
+impl<'a> Iterator for EnvIter<'a> {
+    type Item = &'a Value;
+    fn next(&mut self) -> Option<Self::Item> {
+        let node = self.cur?;
+        self.cur = node.parent.as_deref();
+        Some(&node.val)
+    }
+}
+
+impl<'a> IntoIterator for &'a Env {
+    type Item = &'a Value;
+    type IntoIter = EnvIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl From<Vec<Value>> for Env {
+    fn from(vals: Vec<Value>) -> Self {
+        vals.into_iter().collect()
+    }
+}
+
+impl FromIterator<Value> for Env {
+    fn from_iter<T: IntoIterator<Item = Value>>(iter: T) -> Self {
+        let mut env = Env::new();
+        for v in iter {
+            env.push(v);
+        }
+        env
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Closure {
     pub env: Env,
-    pub term: Box<Core>,
+    pub term: Arc<Core>,
 }
 
 /// Callback for resolving assigned metavariables on the fly during
@@ -213,8 +388,16 @@ impl Closure {
     pub fn new(env: Env, term: Core) -> Self {
         Self {
             env,
-            term: Box::new(term),
+            term: Arc::new(term),
         }
+    }
+
+    pub fn from_arc(env: Env, term: Arc<Core>) -> Self {
+        Self { env, term }
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.term, &other.term) && self.env.ptr_eq(&other.env)
     }
 }
 
@@ -229,33 +412,33 @@ pub enum Value {
     Prim(Prim),
     Pi {
         name: String,
-        dom: Box<Value>,
+        dom: Arc<Value>,
         cod: Closure,
     },
     Sigma {
         name: String,
-        dom: Box<Value>,
+        dom: Arc<Value>,
         cod: Closure,
     },
-    Pair(Box<Value>, Box<Value>),
+    Pair(Arc<Value>, Arc<Value>),
     /// Stuck projections (iota fires in `eval`/`whnf` when the scrutinee is
     /// a `Pair`; otherwise neutral).
-    Fst(Box<Value>),
-    Snd(Box<Value>),
+    Fst(Arc<Value>),
+    Snd(Arc<Value>),
     /// Sum type (predicative; both sides ordinary values).
-    Either(Box<Value>, Box<Value>),
+    Either(Arc<Value>, Arc<Value>),
     /// Canonical injections (no reduction: introduction forms).
-    Inl(Box<Value>),
-    Inr(Box<Value>),
+    Inl(Arc<Value>),
+    Inr(Arc<Value>),
     /// Quotient type (predicative; parts ordinary values).
-    Quotient(Box<Value>, Box<Value>),
+    Quotient(Arc<Value>, Arc<Value>),
     /// Canonical quotient introduction (no reduction: introduction form).
-    QuotMk(Box<Value>),
+    QuotMk(Arc<Value>),
     Lam {
         name: String,
         body: Closure,
     },
-    App(Box<Value>, Box<Value>),
+    App(Arc<Value>, Arc<Value>),
     /// An unsolved elaboration hole: `id` matches the [`Core::Hole`] it was
     /// elaborated from, `span` locates the surface `_` for error messages,
     /// and `spine` snapshots the environment at elaboration (levels are

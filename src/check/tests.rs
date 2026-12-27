@@ -258,7 +258,7 @@ fn w_types_match_surface_spellings() {
             .expect("scope W type");
         let ctx = Ctx::default();
         checker.infer_sort(&core, &ctx).expect("W type well-formed");
-        let empty: Env = Vec::new();
+        let empty = Env::new();
         let surface_val = eval(&core, &empty, &checker.gvals).expect("eval W type");
         let prim_val = checker.infer(prim, &ctx).expect("infer W primitive");
         let eq = conv_type_closed(&surface_val, &prim_val, &checker.gvals).expect("conv W type");
@@ -423,14 +423,14 @@ fn rigid_pi_domain_mismatch_not_masked_by_meta() {
     .unwrap();
     let pi1 = Value::Pi {
         name: "_".to_string(),
-        dom: Box::new(Value::Prim(Prim::Unit)),
-        cod: Closure::new(vec![], Core::Sort(Sort::Star)),
+        dom: std::sync::Arc::new(Value::Prim(Prim::Unit)),
+        cod: Closure::new(Env::new(), Core::Sort(Sort::Star)),
     };
     let pi2 = Value::Pi {
         name: "_".to_string(),
-        dom: Box::new(Value::Prim(Prim::Void)),
+        dom: std::sync::Arc::new(Value::Prim(Prim::Void)),
         cod: Closure::new(
-            vec![],
+            Env::new(),
             Core::Hole {
                 id: 0,
                 span: Span::empty(0),
@@ -457,7 +457,10 @@ fn hole_occurs_rejected() {
         span: Span::empty(0),
         spine: vec![],
     };
-    let rhs = Value::App(Box::new(m.clone()), Box::new(Value::Prim(Prim::Pt)));
+    let rhs = Value::App(
+        std::sync::Arc::new(m.clone()),
+        std::sync::Arc::new(Value::Prim(Prim::Pt)),
+    );
     assert_eq!(
         c.unify_inner(&m, &rhs, None, &ctx, 0).unwrap(),
         UOut::Mismatch
@@ -1045,7 +1048,7 @@ fn unit_rect_type_matches_surface_spelling() {
     checker
         .infer_sort(&core, &ctx)
         .expect("unit_rect type well-formed");
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval unit_rect type");
     let prim_val = checker
         .infer(&Core::Prim(Prim::UnitRect), &ctx)
@@ -1106,7 +1109,7 @@ fn either_rect_type_matches_surface_spelling() {
     checker
         .infer_sort(&core, &ctx)
         .expect("either_rect type well-formed");
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval either_rect type");
     let prim_val = checker
         .infer(&Core::Prim(Prim::EitherRect), &ctx)
@@ -1171,7 +1174,7 @@ fn quot_lift_type_matches_surface_spelling() {
     checker
         .infer_sort(&core, &ctx)
         .expect("quot_lift type well-formed");
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_lift type");
     let prim_val = checker
         .infer(&Core::Prim(Prim::QuotLift), &ctx)
@@ -1197,7 +1200,7 @@ fn quot_sound_type_matches_surface_spelling() {
     checker
         .infer_sort(&core, &ctx)
         .expect("quot_sound type well-formed");
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_sound type");
     let prim_val = checker
         .infer(&Core::Prim(Prim::QuotSound), &ctx)
@@ -1274,7 +1277,7 @@ fn quot_ind_type_matches_surface_spelling() {
     checker
         .infer_sort(&core, &ctx)
         .expect("quot_ind type well-formed");
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval quot_ind type");
     let prim_val = checker
         .infer(&Core::Prim(Prim::QuotInd), &ctx)
@@ -1314,7 +1317,7 @@ fn sig_rect_type_matches_surface_spelling() {
     checker
         .infer_sort(&core, &ctx)
         .expect("sig_rect type well-formed");
-    let empty: Env = Vec::new();
+    let empty = Env::new();
     let surface_val = eval(&core, &empty, &checker.gvals).expect("eval sig_rect type");
     let prim_val = checker
         .infer(&Core::Prim(Prim::SigRect), &ctx)
@@ -1821,13 +1824,13 @@ fn unify_rigid_pi_defers_cleanly_until_domain_solves() {
     // NOT Mismatch!).
     let pi1 = Value::Pi {
         name: "x".to_string(),
-        dom: Box::new(flex_dom),
-        cod: Closure::new(vec![], Core::Bound(0)),
+        dom: std::sync::Arc::new(flex_dom),
+        cod: Closure::new(Env::new(), Core::Bound(0)),
     };
     let pi2 = Value::Pi {
         name: "x".to_string(),
-        dom: Box::new(Value::Prim(Prim::Unit)),
-        cod: Closure::new(vec![], Core::Prim(Prim::Pt)),
+        dom: std::sync::Arc::new(Value::Prim(Prim::Unit)),
+        cod: Closure::new(Env::new(), Core::Prim(Prim::Pt)),
     };
     let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
     assert_eq!(
@@ -1864,7 +1867,7 @@ fn bare_type_mints_distinct_level_vars_on_scope() {
     let e = crate::parser::parse_expr("Type -> Type").expect("parse");
     let c = checker.scope_in(&mut locals, &gmap, &e).expect("scope");
     match c {
-        Core::Pi { dom, cod, .. } => match (*dom, *cod) {
+        Core::Pi { dom, cod, .. } => match (*dom, cod.as_ref().clone()) {
             (Core::Sort(Sort::Type(Level::Var(a))), Core::Sort(Sort::Type(Level::Var(b)))) => {
                 assert_ne!(
                     a, b,

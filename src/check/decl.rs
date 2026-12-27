@@ -10,6 +10,7 @@ use crate::core::{
 use crate::lexer::Span;
 use crate::meta::contains_meta;
 use crate::parser::{SDecl, SExpr, SItem};
+use std::sync::Arc;
 
 struct DeclCommit {
     name: String,
@@ -374,7 +375,7 @@ impl Checker {
             self.unresolved_postponed().map_err(|e| format!("{e}"))?;
             self.ucheck()
                 .map_err(|e| format!("universe inconsistency: {e}"))?;
-            let empty: Env = Vec::new();
+            let empty = Env::new();
             let ty_v = match pre_ty_v {
                 Some(v) => v,
                 None => self
@@ -711,14 +712,14 @@ impl Checker {
             ty_core = Core::Pi {
                 name: display_name(&internal),
                 dom: Box::new(dom_c),
-                cod: Box::new(ty_core),
+                cod: Arc::new(ty_core),
             };
             lam_core = Core::Lam {
                 name: display_name(&internal),
-                body: Box::new(lam_core),
+                body: Arc::new(lam_core),
             };
         }
-        let empty: Env = Vec::new();
+        let empty = Env::new();
         let ty_v = match self.eval(&ty_core, &empty) {
             Ok(v) => v,
             Err(e) => {

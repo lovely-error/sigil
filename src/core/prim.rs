@@ -2,8 +2,9 @@
 //! type-directed conversion and type inference).
 
 use super::eval::eval;
-use super::ir::{Core, EvalError, GlobalVals, Prim, Value};
+use super::ir::{Core, Env, EvalError, GlobalVals, Prim, Value};
 use crate::levels::{Level, Sort};
+use std::sync::Arc;
 
 /// Build the closed `Core` type of a primitive constant, calling `mk_sort` for
 /// each level-polymorphic sort position (`Type0` in conversion, fresh level
@@ -16,12 +17,12 @@ pub fn prim_type_core(p: Prim, mk_sort: &mut dyn FnMut() -> Core) -> Option<Core
     let pi = |name: &str, dom: Core, cod: Core| Core::Pi {
         name: name.to_string(),
         dom: Box::new(dom),
-        cod: Box::new(cod),
+        cod: Arc::new(cod),
     };
     let sigma = |name: &str, dom: Core, cod: Core| Core::Sigma {
         name: name.to_string(),
         dom: Box::new(dom),
-        cod: Box::new(cod),
+        cod: Arc::new(cod),
     };
     let either = |a: Core, c: Core| Core::Either(Box::new(a), Box::new(c));
     let inl = |a: Core| Core::Inl(Box::new(a));
@@ -296,7 +297,7 @@ pub fn eval_prim_type(
     p: Prim,
     mk_sort: &mut dyn FnMut() -> Core,
 ) -> Option<Result<Value, EvalError>> {
-    prim_type_core(p, mk_sort).map(|core| eval(&core, &Vec::new(), &GlobalVals::new()))
+    prim_type_core(p, mk_sort).map(|core| eval(&core, &Env::new(), &GlobalVals::new()))
 }
 
 /// Conversion-level type of a primitive constant, using `Type0` for

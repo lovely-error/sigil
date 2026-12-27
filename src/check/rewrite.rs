@@ -280,7 +280,7 @@ impl Checker {
 
         // Build telescope typing context once for speculative inference.
         let mut base_ctx = Ctx::default();
-        let mut env: Env = Vec::with_capacity(arity);
+        let mut env = Env::new();
         for (k, vt_core) in var_types_norm.iter().enumerate().take(arity) {
             let Ok(vt_v) = eval(vt_core, &env, &self.gvals) else {
                 return Err(DirectionReject::NonLinearVar(first_nonlin));
@@ -353,7 +353,7 @@ impl Checker {
                     let sol_meta = Value::Meta {
                         id: h.id,
                         span: entry.span,
-                        spine: octx.values.clone(),
+                        spine: octx.values.to_vec(),
                     };
                     let Ok(sol_val) = self.zonk_value(&sol_meta) else {
                         all_verified = false;
@@ -479,7 +479,7 @@ impl Checker {
             }
             match cur {
                 Value::Pi { dom, cod, .. } => {
-                    var_types.push(*dom);
+                    var_types.push(std::sync::Arc::unwrap_or_clone(dom));
                     let next = ectx
                         .apply_closure(&cod, Value::Var(level), EVAL_DEPTH_LIMIT)
                         .map_err(RewriteReject::EvalError)?;
@@ -570,7 +570,11 @@ fn try_match_leibniz(
         }
     }
 
-    Ok(Some((*t_dom, *lhs, *rhs)))
+    Ok(Some((
+        std::sync::Arc::unwrap_or_clone(t_dom),
+        std::sync::Arc::unwrap_or_clone(lhs),
+        std::sync::Arc::unwrap_or_clone(rhs),
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +682,7 @@ fn check_iota_critical_pairs(
         let mut prefix_env: Env = (0..v).map(Value::Var).collect();
         let mut prefix_types: Vec<Option<Value>> = Vec::with_capacity(v);
         for k in 0..v {
-            let tk = eval(&rule.var_types[k], &prefix_env[..k].to_vec(), pre_globals)
+            let tk = eval(&rule.var_types[k], &prefix_env.truncate_to(k), pre_globals)
                 .map_err(RewriteReject::EvalError)?;
             prefix_types.push(Some(tk));
         }
@@ -699,8 +703,16 @@ fn check_iota_critical_pairs(
                     });
                 };
                 vec![
-                    ("inl", vec![*a_ty], Value::Inl(Box::new(Value::Var(v)))),
-                    ("inr", vec![*b_ty], Value::Inr(Box::new(Value::Var(v)))),
+                    (
+                        "inl",
+                        vec![std::sync::Arc::unwrap_or_clone(a_ty)],
+                        Value::Inl(std::sync::Arc::new(Value::Var(v))),
+                    ),
+                    (
+                        "inr",
+                        vec![std::sync::Arc::unwrap_or_clone(b_ty)],
+                        Value::Inr(std::sync::Arc::new(Value::Var(v))),
+                    ),
                 ]
             }
             IotaKind::Unit => {
@@ -723,8 +735,11 @@ fn check_iota_critical_pairs(
                     .map_err(RewriteReject::EvalError)?;
                 vec![(
                     "(a, b)",
-                    vec![*a_ty, b_ty],
-                    Value::Pair(Box::new(Value::Var(v)), Box::new(Value::Var(v + 1))),
+                    vec![std::sync::Arc::unwrap_or_clone(a_ty), b_ty],
+                    Value::Pair(
+                        std::sync::Arc::new(Value::Var(v)),
+                        std::sync::Arc::new(Value::Var(v + 1)),
+                    ),
                 )]
             }
             IotaKind::Quot => {
@@ -736,8 +751,8 @@ fn check_iota_critical_pairs(
                 };
                 vec![(
                     "quot_mk",
-                    vec![*a_ty],
-                    Value::QuotMk(Box::new(Value::Var(v))),
+                    vec![std::sync::Arc::unwrap_or_clone(a_ty)],
+                    Value::QuotMk(std::sync::Arc::new(Value::Var(v))),
                 )]
             }
             IotaKind::W => {
@@ -748,7 +763,7 @@ fn check_iota_critical_pairs(
                         ctor: "sup",
                     });
                 };
-                let Value::App(wh, a_ty) = *wf else {
+                let Value::App(wh, a_ty) = wf.as_ref().clone() else {
                     return Err(RewriteReject::NonJoinableIotaCp {
                         scrutinee_var: v,
                         ctor: "sup",
@@ -767,20 +782,27 @@ fn check_iota_critical_pairs(
                 // `f : B a -> W A B` (constant codomain `ty_v` at index 1 once arg is pushed).
                 let f_ty = Value::Pi {
                     name: "_".to_string(),
-                    dom: Box::new(ba_ty),
-                    cod: Closure::new(vec![ty_v.clone()], Core::Bound(1)),
+                    dom: std::sync::Arc::new(ba_ty),
+                    cod: Closure::new(Env::from(vec![ty_v.clone()]), Core::Bound(1)),
                 };
                 let sup_val = Value::App(
-                    Box::new(Value::App(
-                        Box::new(Value::App(
-                            Box::new(Value::App(Box::new(Value::Prim(Prim::Sup)), a_ty)),
+                    std::sync::Arc::new(Value::App(
+                        std::sync::Arc::new(Value::App(
+                            std::sync::Arc::new(Value::App(
+                                std::sync::Arc::new(Value::Prim(Prim::Sup)),
+                                a_ty,
+                            )),
                             b_ty,
                         )),
-                        Box::new(Value::Var(v)),
+                        std::sync::Arc::new(Value::Var(v)),
                     )),
-                    Box::new(Value::Var(v + 1)),
+                    std::sync::Arc::new(Value::Var(v + 1)),
                 );
-                vec![("sup", vec![*a_ty_from_sup(&sup_val), f_ty], sup_val)]
+                vec![(
+                    "sup",
+                    vec![std::sync::Arc::unwrap_or_clone(a_ty_from_sup(&sup_val)), f_ty],
+                    sup_val,
+                )]
             }
         };
 
@@ -794,7 +816,7 @@ fn check_iota_critical_pairs(
             // Populate trailing telescope variables `v+1 .. arity` with updated levels.
             for k in (v + 1)..rule.arity {
                 let next_lvl = cp_var_types.len();
-                let tk = eval(&rule.var_types[k], &env[..k].to_vec(), pre_globals)
+                let tk = eval(&rule.var_types[k], &env.truncate_to(k), pre_globals)
                     .map_err(RewriteReject::EvalError)?;
                 cp_var_types.push(Some(tk));
                 env.push(Value::Var(next_lvl));
@@ -835,7 +857,7 @@ fn check_iota_critical_pairs(
 }
 
 /// Extract `A` from `sup A B a f` (`App(App(App(App(Prim(Sup), A), B), a), f)`).
-fn a_ty_from_sup(sup_val: &Value) -> Box<Value> {
+fn a_ty_from_sup(sup_val: &Value) -> std::sync::Arc<Value> {
     if let Value::App(f3, _) = sup_val {
         if let Value::App(f2, _) = f3.as_ref() {
             if let Value::App(f1, _) = f2.as_ref() {
@@ -1122,13 +1144,17 @@ fn check_pair_overlaps(
                 let mut cp_var_types: Vec<Option<Value>> = Vec::with_capacity(cp_level);
                 for &v in &free_vars {
                     let ty_v = if v < a1 {
-                        eval(&inner.var_types[v], &var_vals[..v].to_vec(), spec_globals)
-                            .map_err(RewriteReject::EvalError)?
+                        eval(
+                            &inner.var_types[v],
+                            &Env::from(var_vals[..v].to_vec()),
+                            spec_globals,
+                        )
+                        .map_err(RewriteReject::EvalError)?
                     } else {
                         let k = v - a1;
                         eval(
                             &outer.var_types[k],
-                            &var_vals[a1..(a1 + k)].to_vec(),
+                            &Env::from(var_vals[a1..(a1 + k)].to_vec()),
                             spec_globals,
                         )
                         .map_err(RewriteReject::EvalError)?
@@ -1136,7 +1162,7 @@ fn check_pair_overlaps(
                     cp_var_types.push(Some(ty_v));
                 }
 
-                let outer_env: Env = var_vals[a1..total_vars].to_vec();
+                let outer_env: Env = Env::from(var_vals[a1..total_vars].to_vec());
                 let eq_ty_inst = eval(&outer.eq_ty, &outer_env, spec_globals)
                     .map_err(RewriteReject::EvalError)?;
 
@@ -1597,7 +1623,7 @@ fn pat_to_holed_core(
             Core::Pi {
                 name: "_".to_string(),
                 dom: Box::new(d),
-                cod: Box::new(c),
+                cod: std::sync::Arc::new(c),
             }
         }
         Pat::Sigma { dom, cod } => {
@@ -1610,7 +1636,7 @@ fn pat_to_holed_core(
             Core::Sigma {
                 name: "_".to_string(),
                 dom: Box::new(d),
-                cod: Box::new(c),
+                cod: std::sync::Arc::new(c),
             }
         }
         Pat::Pair(a, b) => {
@@ -1676,7 +1702,7 @@ fn pat_to_holed_core(
             path.pop();
             Core::Lam {
                 name: "_".to_string(),
-                body: Box::new(cb),
+                body: std::sync::Arc::new(cb),
             }
         }
         Pat::App(f, a) => {
@@ -1724,12 +1750,12 @@ fn remap_orig_in(
         Pat::Pi { dom, cod } => Core::Pi {
             name: "_".to_string(),
             dom: Box::new(remap_orig_in(dom, arity, bdepth, inner, allowed_locals)),
-            cod: Box::new(remap_orig_in(cod, arity, bdepth, inner + 1, allowed_locals)),
+            cod: std::sync::Arc::new(remap_orig_in(cod, arity, bdepth, inner + 1, allowed_locals)),
         },
         Pat::Sigma { dom, cod } => Core::Sigma {
             name: "_".to_string(),
             dom: Box::new(remap_orig_in(dom, arity, bdepth, inner, allowed_locals)),
-            cod: Box::new(remap_orig_in(cod, arity, bdepth, inner + 1, allowed_locals)),
+            cod: std::sync::Arc::new(remap_orig_in(cod, arity, bdepth, inner + 1, allowed_locals)),
         },
         Pat::Pair(a, b) => Core::Pair(
             Box::new(remap_orig_in(a, arity, bdepth, inner, allowed_locals)),
@@ -1780,7 +1806,7 @@ fn remap_orig_in(
         ))),
         Pat::Lam(b) => Core::Lam {
             name: "_".to_string(),
-            body: Box::new(remap_orig_in(b, arity, bdepth, inner + 1, allowed_locals)),
+            body: std::sync::Arc::new(remap_orig_in(b, arity, bdepth, inner + 1, allowed_locals)),
         },
         Pat::App(f, a) => Core::App(
             Box::new(remap_orig_in(f, arity, bdepth, inner, allowed_locals)),

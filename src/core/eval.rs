@@ -10,6 +10,7 @@ use super::subst::subst_level_value;
 use crate::levels::Level;
 use crate::meta::{free_levels_value, has_unsolved_meta};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Shared evaluation environment (globals, metavariable resolver, fuel budget).
 pub struct EvalCtx<'a> {
@@ -51,8 +52,7 @@ impl<'a> EvalCtx<'a> {
                         .to_string(),
             });
         }
-        let mut env = closure.env.clone();
-        env.push(arg);
+        let env = closure.env.extend_one(arg);
         self.eval_in(&closure.term, &env, depth - 1)
     }
 
@@ -80,50 +80,50 @@ impl<'a> EvalCtx<'a> {
             Core::Sort(s) => Ok(Value::Sort(*s)),
             Core::Prim(p) => Ok(Value::Prim(*p)),
             Core::Either(a, b) => Ok(Value::Either(
-                Box::new(self.eval_in(a, env, depth - 1)?),
-                Box::new(self.eval_in(b, env, depth - 1)?),
+                Arc::new(self.eval_in(a, env, depth - 1)?),
+                Arc::new(self.eval_in(b, env, depth - 1)?),
             )),
-            Core::Inl(a) => Ok(Value::Inl(Box::new(self.eval_in(a, env, depth - 1)?))),
-            Core::Inr(b) => Ok(Value::Inr(Box::new(self.eval_in(b, env, depth - 1)?))),
+            Core::Inl(a) => Ok(Value::Inl(Arc::new(self.eval_in(a, env, depth - 1)?))),
+            Core::Inr(b) => Ok(Value::Inr(Arc::new(self.eval_in(b, env, depth - 1)?))),
             Core::Quotient(a, r) => Ok(Value::Quotient(
-                Box::new(self.eval_in(a, env, depth - 1)?),
-                Box::new(self.eval_in(r, env, depth - 1)?),
+                Arc::new(self.eval_in(a, env, depth - 1)?),
+                Arc::new(self.eval_in(r, env, depth - 1)?),
             )),
-            Core::QuotMk(a) => Ok(Value::QuotMk(Box::new(self.eval_in(a, env, depth - 1)?))),
+            Core::QuotMk(a) => Ok(Value::QuotMk(Arc::new(self.eval_in(a, env, depth - 1)?))),
             Core::Pi { name, dom, cod } => {
                 let dom_v = self.eval_in(dom, env, depth - 1)?;
                 Ok(Value::Pi {
                     name: name.clone(),
-                    dom: Box::new(dom_v),
-                    cod: Closure::new(env.clone(), (**cod).clone()),
+                    dom: Arc::new(dom_v),
+                    cod: Closure::from_arc(env.clone(), Arc::clone(cod)),
                 })
             }
             Core::Sigma { name, dom, cod } => {
                 let dom_v = self.eval_in(dom, env, depth - 1)?;
                 Ok(Value::Sigma {
                     name: name.clone(),
-                    dom: Box::new(dom_v),
-                    cod: Closure::new(env.clone(), (**cod).clone()),
+                    dom: Arc::new(dom_v),
+                    cod: Closure::from_arc(env.clone(), Arc::clone(cod)),
                 })
             }
             Core::Pair(a, b) => Ok(Value::Pair(
-                Box::new(self.eval_in(a, env, depth - 1)?),
-                Box::new(self.eval_in(b, env, depth - 1)?),
+                Arc::new(self.eval_in(a, env, depth - 1)?),
+                Arc::new(self.eval_in(b, env, depth - 1)?),
             )),
             Core::Fst(p) => {
                 // Iota eagerly: project now when canonical, else stuck-neutral.
                 match self.eval_in(p, env, depth - 1)? {
-                    Value::Pair(a, _) => Ok(*a),
-                    v => Ok(Value::Fst(Box::new(v))),
+                    Value::Pair(a, _) => Ok(Arc::unwrap_or_clone(a)),
+                    v => Ok(Value::Fst(Arc::new(v))),
                 }
             }
             Core::Snd(p) => match self.eval_in(p, env, depth - 1)? {
-                Value::Pair(_, b) => Ok(*b),
-                v => Ok(Value::Snd(Box::new(v))),
+                Value::Pair(_, b) => Ok(Arc::unwrap_or_clone(b)),
+                v => Ok(Value::Snd(Arc::new(v))),
             },
             Core::Lam { name, body } => Ok(Value::Lam {
                 name: name.clone(),
-                body: Closure::new(env.clone(), (**body).clone()),
+                body: Closure::from_arc(env.clone(), Arc::clone(body)),
             }),
             Core::App(f, a) => {
                 let fv = self.eval_in(f, env, depth - 1)?;
@@ -132,8 +132,7 @@ impl<'a> EvalCtx<'a> {
             }
             Core::Let { val, body, .. } => {
                 let vv = self.eval_in(val, env, depth - 1)?;
-                let mut env2 = env.clone();
-                env2.push(vv);
+                let env2 = env.extend_one(vv);
                 self.eval_in(body, &env2, depth - 1)
             }
             Core::Ann(e, _) => self.eval_in(e, env, depth - 1),
@@ -148,7 +147,7 @@ impl<'a> EvalCtx<'a> {
                         }
                         out
                     }
-                    None => env.clone(),
+                    None => env.to_vec(),
                 };
                 if let Some(resolved) = (self.metas)(*id, &sp_v) {
                     Ok(resolved)
@@ -199,7 +198,7 @@ impl<'a> EvalCtx<'a> {
         if let Some(v) = self.try_do_apply(&fun, &arg, depth)? {
             Ok(v)
         } else {
-            Ok(Value::App(Box::new(fun), Box::new(arg)))
+            Ok(Value::App(Arc::new(fun), Arc::new(arg)))
         }
     }
 
@@ -232,7 +231,7 @@ impl<'a> EvalCtx<'a> {
                 return Ok(v);
             }
         }
-        Ok(Value::App(Box::new(fun), Box::new(arg)))
+        Ok(Value::App(Arc::new(fun), Arc::new(arg)))
     }
 
     /// Detect an eliminator iota redex: `fun` must unfold (fuel-bounded, so a
@@ -263,8 +262,8 @@ impl<'a> EvalCtx<'a> {
         let mut head = self.whnf_in(fun, depth)?;
         let mut args: Vec<Value> = Vec::new();
         while let Value::App(f, a) = head {
-            args.push(*a);
-            head = *f;
+            args.push(Arc::unwrap_or_clone(a));
+            head = Arc::unwrap_or_clone(f);
         }
         // Collected innermost-first; reverse to outside-in argument order.
         args.reverse();
@@ -277,8 +276,8 @@ impl<'a> EvalCtx<'a> {
                 match self.whnf_in(arg, depth)? {
                     Value::Pair(a, b) => {
                         self.spend()?;
-                        let fa = self.do_apply(f, *a, depth - 1)?;
-                        Ok(Some(self.do_apply(fa, *b, depth - 1)?))
+                        let fa = self.do_apply(f, Arc::unwrap_or_clone(a), depth - 1)?;
+                        Ok(Some(self.do_apply(fa, Arc::unwrap_or_clone(b), depth - 1)?))
                     }
                     _ => Ok(None),
                 }
@@ -292,11 +291,11 @@ impl<'a> EvalCtx<'a> {
                 match self.whnf_in(arg, depth)? {
                     Value::Inl(a) => {
                         self.spend()?;
-                        Ok(Some(self.do_apply(f, *a, depth - 1)?))
+                        Ok(Some(self.do_apply(f, Arc::unwrap_or_clone(a), depth - 1)?))
                     }
                     Value::Inr(b) => {
                         self.spend()?;
-                        Ok(Some(self.do_apply(g, *b, depth - 1)?))
+                        Ok(Some(self.do_apply(g, Arc::unwrap_or_clone(b), depth - 1)?))
                     }
                     _ => Ok(None),
                 }
@@ -323,7 +322,7 @@ impl<'a> EvalCtx<'a> {
                 match self.whnf_in(arg, depth)? {
                     Value::QuotMk(a) => {
                         self.spend()?;
-                        Ok(Some(self.do_apply(f, *a, depth - 1)?))
+                        Ok(Some(self.do_apply(f, Arc::unwrap_or_clone(a), depth - 1)?))
                     }
                     _ => Ok(None),
                 }
@@ -337,7 +336,7 @@ impl<'a> EvalCtx<'a> {
                 match self.whnf_in(arg, depth)? {
                     Value::QuotMk(a) => {
                         self.spend()?;
-                        Ok(Some(self.do_apply(f, *a, depth - 1)?))
+                        Ok(Some(self.do_apply(f, Arc::unwrap_or_clone(a), depth - 1)?))
                     }
                     _ => Ok(None),
                 }
@@ -374,8 +373,8 @@ impl<'a> EvalCtx<'a> {
         let mut shead = self.whnf_in(arg, depth)?;
         let mut sargs: Vec<Value> = Vec::new();
         while let Value::App(f, a) = shead {
-            sargs.push(*a);
-            shead = *f;
+            sargs.push(Arc::unwrap_or_clone(a));
+            shead = Arc::unwrap_or_clone(f);
         }
         sargs.reverse();
         if !matches!(shead, Value::Prim(Prim::Sup)) || sargs.len() != 4 {
@@ -411,7 +410,7 @@ impl<'a> EvalCtx<'a> {
         let q_f = quote_in(level + 1, &f, self, 0)?;
         let ih_core = Core::Lam {
             name: "b".to_string(),
-            body: Box::new(Core::app(
+            body: Arc::new(Core::app(
                 Core::app(
                     Core::app(Core::app(Core::app(Core::Prim(Prim::WRect), q_a), q_b), q_p),
                     q_s,
@@ -459,14 +458,14 @@ impl<'a> EvalCtx<'a> {
                                 if matches!(&gv, Value::Global(g2, inst2) if *g2 == g && *inst2 == inst)
                                 {
                                     return Ok(Value::App(
-                                        Box::new(Value::Global(g, inst.clone())),
+                                        Arc::new(Value::Global(g, inst.clone())),
                                         a,
                                     ));
                                 }
                                 cur = self.do_apply(gv, (*a).clone(), depth - 1)?;
                             }
                             None => {
-                                return Ok(Value::App(Box::new(Value::Global(g, inst.clone())), a));
+                                return Ok(Value::App(Arc::new(Value::Global(g, inst.clone())), a));
                             }
                         },
                         other => {
@@ -477,7 +476,7 @@ impl<'a> EvalCtx<'a> {
                             {
                                 cur = rewritten;
                             } else {
-                                return Ok(Value::App(Box::new(other), a));
+                                return Ok(Value::App(Arc::new(other), a));
                             }
                         }
                     }
@@ -492,9 +491,9 @@ impl<'a> EvalCtx<'a> {
                     _ => return Ok(Value::Global(g, inst)),
                 },
                 Value::Fst(p) => match self.whnf_in(&p, depth - 1)? {
-                    Value::Pair(a, _) => cur = *a,
+                    Value::Pair(a, _) => cur = Arc::unwrap_or_clone(a),
                     pw => {
-                        let node = Value::Fst(Box::new(pw));
+                        let node = Value::Fst(Arc::new(pw));
                         if let Some(rewritten) =
                             self.try_rewrite_proj(RewriteHead::Fst, &node, depth - 1)?
                         {
@@ -505,9 +504,9 @@ impl<'a> EvalCtx<'a> {
                     }
                 },
                 Value::Snd(p) => match self.whnf_in(&p, depth - 1)? {
-                    Value::Pair(_, b) => cur = *b,
+                    Value::Pair(_, b) => cur = Arc::unwrap_or_clone(b),
                     pw => {
-                        let node = Value::Snd(Box::new(pw));
+                        let node = Value::Snd(Arc::new(pw));
                         if let Some(rewritten) =
                             self.try_rewrite_proj(RewriteHead::Snd, &node, depth - 1)?
                         {
@@ -558,16 +557,16 @@ impl<'a> EvalCtx<'a> {
                         Value::Lam { body, .. } => {
                             cur = self.apply_closure(&body, (*a).clone(), depth - 1)?;
                         }
-                        other => return Ok(Value::App(Box::new(other), a)),
+                        other => return Ok(Value::App(Arc::new(other), a)),
                     }
                 }
                 Value::Fst(p) => match self.whnf_no_delta(&p, depth - 1)? {
-                    Value::Pair(a, _) => cur = *a,
-                    pw => return Ok(Value::Fst(Box::new(pw))),
+                    Value::Pair(a, _) => cur = Arc::unwrap_or_clone(a),
+                    pw => return Ok(Value::Fst(Arc::new(pw))),
                 },
                 Value::Snd(p) => match self.whnf_no_delta(&p, depth - 1)? {
-                    Value::Pair(_, b) => cur = *b,
-                    pw => return Ok(Value::Snd(Box::new(pw))),
+                    Value::Pair(_, b) => cur = Arc::unwrap_or_clone(b),
+                    pw => return Ok(Value::Snd(Arc::new(pw))),
                 },
                 _ => return Ok(cur),
             }
@@ -650,7 +649,7 @@ impl<'a> EvalCtx<'a> {
                     }
                     let mut prefix = base.clone();
                     for a in &args[..rule.spine_arity] {
-                        prefix = Value::App(Box::new(prefix), Box::new((*a).clone()));
+                        prefix = Value::App(Arc::new(prefix), Arc::new((*a).clone()));
                     }
                     if let Some(mut reduced) = try_match_rule(rule, &prefix, self, depth)? {
                         for extra in &args[rule.spine_arity..] {
@@ -682,7 +681,7 @@ impl<'a> EvalCtx<'a> {
                     }
                     let mut prefix = base.clone();
                     for a in &args[..rule.spine_arity] {
-                        prefix = Value::App(Box::new(prefix), Box::new((*a).clone()));
+                        prefix = Value::App(Arc::new(prefix), Arc::new((*a).clone()));
                     }
                     if let Some(mut reduced) = try_match_rule(rule, &prefix, self, depth)? {
                         for extra in &args[rule.spine_arity..] {
@@ -776,12 +775,9 @@ fn syntactic_app_head(v: &Value) -> (&Value, usize) {
 }
 
 fn lookup(env: &Env, ix: usize) -> Result<Value, EvalError> {
-    if ix >= env.len() {
-        return Err(EvalError {
-            msg: format!("stuck de Bruijn index {ix} (env size {})", env.len()),
-        });
-    }
-    Ok(env[env.len() - 1 - ix].clone())
+    env.get_rev(ix).cloned().ok_or_else(|| EvalError {
+        msg: format!("stuck de Bruijn index {ix} (env size {})", env.len()),
+    })
 }
 
 pub fn eval(term: &Core, env: &Env, globals: &GlobalVals) -> Result<Value, EvalError> {

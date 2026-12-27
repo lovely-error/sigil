@@ -4,15 +4,73 @@ use super::eval::{eval, EvalCtx};
 #[cfg(test)]
 use super::ir::no_metas;
 use super::ir::{
-    Core, EvalError, GlobalVals, MetaLookup, Prim, Value, DEPTH_LIMIT, EVAL_DEPTH_LIMIT,
+    Core, Env, EvalError, GlobalVals, MetaLookup, Prim, Value, DEPTH_LIMIT, EVAL_DEPTH_LIMIT,
 };
 use super::prim::prim_conv_type;
 use crate::levels::{Constraint, Level, Rel, Sort};
 use crate::meta::{contains_meta, free_levels_value};
+use std::sync::Arc;
 
 /// Maximum nesting depth for recursive endpoint checks inside `is_pmct_eta_type`.
 /// Sequential PMCT transport chains do not decrement this budget.
 pub const PMCT_NESTING_LIMIT: u8 = 8;
+
+/// O(1) structural/pointer equality on `Arc`-shared `Value`s.
+/// Returns `false` for `Meta` so unsolved holes always route through unification.
+fn val_shallow_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Var(x), Value::Var(y)) => x == y,
+        (Value::Sort(x), Value::Sort(y)) => x == y,
+        (Value::Prim(x), Value::Prim(y)) => x == y,
+        (Value::Global(g1, i1), Value::Global(g2, i2)) => g1 == g2 && i1 == i2,
+        (Value::App(f1, a1), Value::App(f2, a2))
+        | (Value::Pair(f1, a1), Value::Pair(f2, a2))
+        | (Value::Either(f1, a1), Value::Either(f2, a2))
+        | (Value::Quotient(f1, a1), Value::Quotient(f2, a2)) => {
+            Arc::ptr_eq(f1, f2) && Arc::ptr_eq(a1, a2)
+        }
+        (Value::Inl(a1), Value::Inl(a2))
+        | (Value::Inr(a1), Value::Inr(a2))
+        | (Value::Fst(a1), Value::Fst(a2))
+        | (Value::Snd(a1), Value::Snd(a2))
+        | (Value::QuotMk(a1), Value::QuotMk(a2)) => Arc::ptr_eq(a1, a2),
+        (
+            Value::Pi {
+                dom: d1, cod: c1, ..
+            },
+            Value::Pi {
+                dom: d2, cod: c2, ..
+            },
+        )
+        | (
+            Value::Sigma {
+                dom: d1, cod: c1, ..
+            },
+            Value::Sigma {
+                dom: d2, cod: c2, ..
+            },
+        ) => Arc::ptr_eq(d1, d2) && c1.ptr_eq(c2),
+        (Value::Lam { body: b1, .. }, Value::Lam { body: b2, .. }) => b1.ptr_eq(b2),
+        _ => false,
+    }
+}
+
+fn is_type_head_shape(v: &Value) -> bool {
+    match v {
+        Value::Sort(_)
+        | Value::Pi { .. }
+        | Value::Sigma { .. }
+        | Value::Either(_, _)
+        | Value::Quotient(_, _)
+        | Value::Var(_)
+        | Value::Global(_, _)
+        | Value::App(_, _)
+        | Value::Fst(_)
+        | Value::Snd(_) => true,
+        Value::Prim(p) => p.is_type_head(),
+        _ => false,
+    }
+}
 
 /// Outcome of the delta-lazy global-head conversion pre-pass.
 enum DeltaEq {
@@ -321,7 +379,7 @@ impl<'a> ConvCtx<'a> {
                 let pt = self.norm_for_conv(&pt, level, var_types, depth + 1)?;
                 match pt {
                     Value::Sigma { cod, .. } => {
-                        let fst = Value::Fst(Box::new(p.as_ref().clone()));
+                        let fst = Value::Fst(Arc::new(p.as_ref().clone()));
                         Ok(Some(self.eval_ctx().apply_closure(
                             &cod,
                             fst,
@@ -398,8 +456,8 @@ impl<'a> ConvCtx<'a> {
                 if let Some(p2) = self.pmct_eta_step(&pw0, level, var_types, depth + 1)? {
                     let pw = self.eval_ctx().whnf(&p2)?;
                     let mut cur = match pw {
-                        Value::Pair(a, _) => *a,
-                        other => Value::Fst(Box::new(other)),
+                        Value::Pair(a, _) => Arc::unwrap_or_clone(a),
+                        other => Value::Fst(Arc::new(other)),
                     };
                     for extra in &args {
                         cur = self
@@ -414,8 +472,8 @@ impl<'a> ConvCtx<'a> {
                 if let Some(p2) = self.pmct_eta_step(&pw0, level, var_types, depth + 1)? {
                     let pw = self.eval_ctx().whnf(&p2)?;
                     let mut cur = match pw {
-                        Value::Pair(_, b) => *b,
-                        other => Value::Snd(Box::new(other)),
+                        Value::Pair(_, b) => Arc::unwrap_or_clone(b),
+                        other => Value::Snd(Arc::new(other)),
                     };
                     for extra in &args {
                         cur = self
@@ -439,7 +497,7 @@ impl<'a> ConvCtx<'a> {
                     {
                         let mut cur = Value::Prim(*p);
                         for a in &args[..scrut_idx] {
-                            cur = Value::App(Box::new(cur), Box::new((*a).clone()));
+                            cur = Value::App(Arc::new(cur), Arc::new((*a).clone()));
                         }
                         cur = self.eval_ctx().do_apply(cur, new_scrut, EVAL_DEPTH_LIMIT)?;
                         for extra in &args[scrut_idx + 1..] {
@@ -574,10 +632,14 @@ impl<'a> ConvCtx<'a> {
             return Ok(DeltaEq::Unchanged);
         }
         // Zero-clone fast paths on borrowed `&Value`s.
-        if let (Value::Var(x), Value::Var(y)) = (a, b) {
-            if x == y {
-                return Ok(DeltaEq::Equal);
-            }
+        if matches!(
+            a,
+            Value::Var(_) | Value::Global(_, _) | Value::App(_, _) | Value::Fst(_) | Value::Snd(_)
+        ) && val_shallow_eq(a, b)
+        {
+            return Ok(DeltaEq::Equal);
+        }
+        if matches!(a, Value::Var(_)) && matches!(b, Value::Var(_)) {
             return Ok(DeltaEq::Unchanged);
         }
         match (a, b) {
@@ -753,6 +815,9 @@ impl<'a> ConvCtx<'a> {
             });
         }
         let ucs_ckpt = self.ucs.len();
+        if is_type_head_shape(a) && val_shallow_eq(a, b) {
+            return Ok(true);
+        }
         let mut scratch = Vec::new();
         let var_types = ensure_var_types(level, var_types, &mut scratch);
         let (wa, wb) = match self.try_delta_lazy_eq(level, a, b, var_types, depth)? {
@@ -922,6 +987,7 @@ impl<'a> ConvCtx<'a> {
                 if !is_callable_value(&wa) || !is_callable_value(&wb) {
                     false
                 } else if is_pmct_pi
+                    || val_shallow_eq(&wa, &wb)
                     || (!matches!(wa, Value::Lam { .. })
                         && !matches!(wb, Value::Lam { .. })
                         && self
@@ -949,21 +1015,22 @@ impl<'a> ConvCtx<'a> {
                 let b_ok = matches!(wb, Value::Pair(_, _)) || is_neutral_value(&wb);
                 if !a_ok || !b_ok {
                     false
-                } else if is_neutral_value(&wa)
-                    && is_neutral_value(&wb)
-                    && self
-                        .conv_neutral(level, &wa, &wb, var_types, depth + 1)?
-                        .is_some()
+                } else if val_shallow_eq(&wa, &wb)
+                    || (is_neutral_value(&wa)
+                        && is_neutral_value(&wb)
+                        && self
+                            .conv_neutral(level, &wa, &wb, var_types, depth + 1)?
+                            .is_some())
                 {
                     true
                 } else {
                     let fa = match &wa {
                         Value::Pair(x, _) => (**x).clone(),
-                        _ => Value::Fst(Box::new(wa.clone())),
+                        _ => Value::Fst(Arc::new(wa.clone())),
                     };
                     let fb = match &wb {
                         Value::Pair(x, _) => (**x).clone(),
-                        _ => Value::Fst(Box::new(wb.clone())),
+                        _ => Value::Fst(Arc::new(wb.clone())),
                     };
                     if !self.conv_at(level, &fa, &fb, dom, var_types, depth + 1)? {
                         false
@@ -971,11 +1038,11 @@ impl<'a> ConvCtx<'a> {
                         let cod_v = self.eval_ctx().apply_closure(cod, fa, EVAL_DEPTH_LIMIT)?;
                         let sa = match &wa {
                             Value::Pair(_, y) => (**y).clone(),
-                            _ => Value::Snd(Box::new(wa.clone())),
+                            _ => Value::Snd(Arc::new(wa.clone())),
                         };
                         let sb = match &wb {
                             Value::Pair(_, y) => (**y).clone(),
-                            _ => Value::Snd(Box::new(wb.clone())),
+                            _ => Value::Snd(Arc::new(wb.clone())),
                         };
                         self.conv_at(level, &sa, &sb, &cod_v, var_types, depth + 1)?
                     }
@@ -983,29 +1050,38 @@ impl<'a> ConvCtx<'a> {
             }
             Value::Either(l, r) => match (&wa, &wb) {
                 (Value::Inl(a1), Value::Inl(a2)) => {
-                    self.conv_at(level, a1, a2, l, var_types, depth + 1)?
+                    Arc::ptr_eq(a1, a2) || self.conv_at(level, a1, a2, l, var_types, depth + 1)?
                 }
                 (Value::Inr(b1), Value::Inr(b2)) => {
-                    self.conv_at(level, b1, b2, r, var_types, depth + 1)?
+                    Arc::ptr_eq(b1, b2) || self.conv_at(level, b1, b2, r, var_types, depth + 1)?
                 }
-                (x, y) if is_neutral_value(x) && is_neutral_value(y) => self
-                    .conv_neutral(level, x, y, var_types, depth + 1)?
-                    .is_some(),
+                (x, y) if is_neutral_value(x) && is_neutral_value(y) => {
+                    val_shallow_eq(x, y)
+                        || self
+                            .conv_neutral(level, x, y, var_types, depth + 1)?
+                            .is_some()
+                }
                 _ => false,
             },
             Value::Quotient(dom, _) => match (&wa, &wb) {
                 (Value::QuotMk(a1), Value::QuotMk(a2)) => {
-                    self.conv_at(level, a1, a2, dom, var_types, depth + 1)?
+                    Arc::ptr_eq(a1, a2)
+                        || self.conv_at(level, a1, a2, dom, var_types, depth + 1)?
                 }
-                (x, y) if is_neutral_value(x) && is_neutral_value(y) => self
-                    .conv_neutral(level, x, y, var_types, depth + 1)?
-                    .is_some(),
+                (x, y) if is_neutral_value(x) && is_neutral_value(y) => {
+                    val_shallow_eq(x, y)
+                        || self
+                            .conv_neutral(level, x, y, var_types, depth + 1)?
+                            .is_some()
+                }
                 _ => false,
             },
             _ => {
                 if is_neutral_value(&wa) && is_neutral_value(&wb) {
-                    self.conv_neutral(level, &wa, &wb, var_types, depth + 1)?
-                        .is_some()
+                    val_shallow_eq(&wa, &wb)
+                        || self
+                            .conv_neutral(level, &wa, &wb, var_types, depth + 1)?
+                            .is_some()
                 } else {
                     false
                 }
@@ -1088,7 +1164,7 @@ impl<'a> ConvCtx<'a> {
             (Value::Fst(p1), Value::Fst(p2)) => {
                 match self.conv_neutral(level, p1, p2, var_types, depth + 1)? {
                     Some(pty) => match self.norm_for_conv(&pty, level, var_types, depth + 1)? {
-                        Value::Sigma { dom, .. } => Some(*dom),
+                        Value::Sigma { dom, .. } => Some(Arc::unwrap_or_clone(dom)),
                         _ => None,
                     },
                     None => None,
@@ -1192,7 +1268,7 @@ pub fn value_type(
             let pt = ctx.whnf(&pt)?;
             match pt {
                 Value::Sigma { cod, .. } => {
-                    let fst = Value::Fst(Box::new(p.as_ref().clone()));
+                    let fst = Value::Fst(Arc::new(p.as_ref().clone()));
                     Ok(Some(ctx.apply_closure(&cod, fst, EVAL_DEPTH_LIMIT)?))
                 }
                 _ => Ok(None),
@@ -1207,10 +1283,10 @@ fn identity_value(arity: usize) -> Value {
     for _ in 0..arity {
         term = Core::Lam {
             name: "_".to_string(),
-            body: Box::new(term),
+            body: Arc::new(term),
         };
     }
-    eval(&term, &Vec::new(), &GlobalVals::new()).expect("closed identity evaluates")
+    eval(&term, &Env::new(), &GlobalVals::new()).expect("closed identity evaluates")
 }
 
 fn elim_scrutinee_index(p: Prim) -> Option<usize> {

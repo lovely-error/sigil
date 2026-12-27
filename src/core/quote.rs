@@ -4,6 +4,7 @@ use super::eval::EvalCtx;
 use super::ir::{
     no_metas, Core, EvalError, GlobalVals, MetaLookup, Value, DEPTH_LIMIT, EVAL_DEPTH_LIMIT,
 };
+use std::sync::Arc;
 
 pub fn quote(
     level: usize,
@@ -65,7 +66,7 @@ pub(super) fn quote_in(
             Ok(Core::Pi {
                 name,
                 dom: Box::new(dom_c),
-                cod: Box::new(cod_c),
+                cod: Arc::new(cod_c),
             })
         }
         Value::Sigma { name, dom, cod } => {
@@ -76,7 +77,7 @@ pub(super) fn quote_in(
             Ok(Core::Sigma {
                 name,
                 dom: Box::new(dom_c),
-                cod: Box::new(cod_c),
+                cod: Arc::new(cod_c),
             })
         }
         Value::Pair(a, b) => {
@@ -120,7 +121,7 @@ pub(super) fn quote_in(
             let bc = quote_in(level + 1, &b, ctx, depth + 1)?;
             Ok(Core::Lam {
                 name,
-                body: Box::new(bc),
+                body: Arc::new(bc),
             })
         }
         Value::App(f, a) => {

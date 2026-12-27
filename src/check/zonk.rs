@@ -7,6 +7,7 @@ use crate::core::{
 };
 use crate::meta::{contains_meta, free_levels_value};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 impl Checker {
     /// Follow assignments (depth-capped like `quote`/`conv`).
@@ -45,12 +46,12 @@ impl Checker {
             }
             Value::Pi { name, dom, cod } => Ok(Value::Pi {
                 name: name.clone(),
-                dom: Box::new(self.zonk_value_in(dom, depth + 1)?),
+                dom: Arc::new(self.zonk_value_in(dom, depth + 1)?),
                 cod: self.zonk_closure(cod, depth + 1)?,
             }),
             Value::Sigma { name, dom, cod } => Ok(Value::Sigma {
                 name: name.clone(),
-                dom: Box::new(self.zonk_value_in(dom, depth + 1)?),
+                dom: Arc::new(self.zonk_value_in(dom, depth + 1)?),
                 cod: self.zonk_closure(cod, depth + 1)?,
             }),
             Value::Lam { name, body } => Ok(Value::Lam {
@@ -58,26 +59,26 @@ impl Checker {
                 body: self.zonk_closure(body, depth + 1)?,
             }),
             Value::App(f, a) => Ok(Value::App(
-                Box::new(self.zonk_value_in(f, depth + 1)?),
-                Box::new(self.zonk_value_in(a, depth + 1)?),
+                Arc::new(self.zonk_value_in(f, depth + 1)?),
+                Arc::new(self.zonk_value_in(a, depth + 1)?),
             )),
             Value::Pair(a, b) => Ok(Value::Pair(
-                Box::new(self.zonk_value_in(a, depth + 1)?),
-                Box::new(self.zonk_value_in(b, depth + 1)?),
+                Arc::new(self.zonk_value_in(a, depth + 1)?),
+                Arc::new(self.zonk_value_in(b, depth + 1)?),
             )),
             Value::Either(a, b) => Ok(Value::Either(
-                Box::new(self.zonk_value_in(a, depth + 1)?),
-                Box::new(self.zonk_value_in(b, depth + 1)?),
+                Arc::new(self.zonk_value_in(a, depth + 1)?),
+                Arc::new(self.zonk_value_in(b, depth + 1)?),
             )),
-            Value::Inl(a) => Ok(Value::Inl(Box::new(self.zonk_value_in(a, depth + 1)?))),
-            Value::Inr(b) => Ok(Value::Inr(Box::new(self.zonk_value_in(b, depth + 1)?))),
-            Value::Fst(p) => Ok(Value::Fst(Box::new(self.zonk_value_in(p, depth + 1)?))),
-            Value::Snd(p) => Ok(Value::Snd(Box::new(self.zonk_value_in(p, depth + 1)?))),
+            Value::Inl(a) => Ok(Value::Inl(Arc::new(self.zonk_value_in(a, depth + 1)?))),
+            Value::Inr(b) => Ok(Value::Inr(Arc::new(self.zonk_value_in(b, depth + 1)?))),
+            Value::Fst(p) => Ok(Value::Fst(Arc::new(self.zonk_value_in(p, depth + 1)?))),
+            Value::Snd(p) => Ok(Value::Snd(Arc::new(self.zonk_value_in(p, depth + 1)?))),
             Value::Quotient(a, r) => Ok(Value::Quotient(
-                Box::new(self.zonk_value_in(a, depth + 1)?),
-                Box::new(self.zonk_value_in(r, depth + 1)?),
+                Arc::new(self.zonk_value_in(a, depth + 1)?),
+                Arc::new(self.zonk_value_in(r, depth + 1)?),
             )),
-            Value::QuotMk(a) => Ok(Value::QuotMk(Box::new(self.zonk_value_in(a, depth + 1)?))),
+            Value::QuotMk(a) => Ok(Value::QuotMk(Arc::new(self.zonk_value_in(a, depth + 1)?))),
             _ => Ok(v.clone()),
         }
     }
@@ -152,16 +153,16 @@ impl Checker {
             Core::Pi { name, dom, cod } => Ok(Core::Pi {
                 name: name.clone(),
                 dom: Box::new(self.zonk_core_in(dom, depth)?),
-                cod: Box::new(self.zonk_core_in(cod, depth + 1)?),
+                cod: Arc::new(self.zonk_core_in(cod, depth + 1)?),
             }),
             Core::Sigma { name, dom, cod } => Ok(Core::Sigma {
                 name: name.clone(),
                 dom: Box::new(self.zonk_core_in(dom, depth)?),
-                cod: Box::new(self.zonk_core_in(cod, depth + 1)?),
+                cod: Arc::new(self.zonk_core_in(cod, depth + 1)?),
             }),
             Core::Lam { name, body } => Ok(Core::Lam {
                 name: name.clone(),
-                body: Box::new(self.zonk_core_in(body, depth + 1)?),
+                body: Arc::new(self.zonk_core_in(body, depth + 1)?),
             }),
             Core::Pair(a, b) => Ok(Core::Pair(
                 Box::new(self.zonk_core_in(a, depth)?),
@@ -211,17 +212,13 @@ impl Checker {
     }
 
     pub(super) fn zonk_closure(&self, c: &Closure, depth: u32) -> Result<Closure, EvalError> {
-        let env: Vec<Value> = c
-            .env
-            .iter()
-            .map(|e| self.zonk_value_in(e, depth))
-            .collect::<Result<Vec<_>, _>>()?;
+        let env = c.env.try_map(|e| self.zonk_value_in(e, depth))?;
         // A closure's term lives under `env.len() + 1` binders (its captured
         // environment plus its own pending argument slot).
         let term = self.zonk_core_in(&c.term, env.len() + 1)?;
         Ok(Closure {
             env,
-            term: Box::new(term),
+            term: Arc::new(term),
         })
     }
 }
