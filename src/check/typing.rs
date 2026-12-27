@@ -735,9 +735,9 @@ impl Checker {
                             .unwrap_or(e.origin_len);
                         if o_len <= ctx.values.len() {
                             let mut map = HashMap::new();
-                            for (j, v) in ctx.values.iter().take(o_len).enumerate() {
-                                if !matches!(v, Value::Var(k) if *k == j) {
-                                    map.insert(j, v.clone());
+                            for (j, v) in ctx.values.truncate_to(o_len).to_vec().into_iter().enumerate() {
+                                if !matches!(v, Value::Var(k) if k == j) {
+                                    map.insert(j, v);
                                 }
                             }
                             Ok(subst_vars_value(&ty, &map))
