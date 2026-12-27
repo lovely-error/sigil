@@ -1460,6 +1460,142 @@ fn bind_pat_var(
     }
 }
 
+fn pat_is_irrefutable_pair(p: &Pat) -> bool {
+    match p {
+        Pat::Pair(a, b) => pat_is_irrefutable_pair(a) && pat_is_irrefutable_pair(b),
+        Pat::Var(_) | Pat::Wild { .. } | Pat::Prim(Prim::Pt) => true,
+        _ => false,
+    }
+}
+
+/// Test whether a nested `Pat::Lam` subterm can match a stuck neutral `neutral`
+/// via Π-η in `match_pat_node` (peeling `k >= 1` leading lambdas and testing
+/// `App(...App(shift(neutral, k), Local(k-1))..., Local(0))` against the body).
+/// Irrefutable unary Miller patterns `\x. v x` bind `v := neutral` directly and
+/// remain joinable (`Fail` / `NoOverlap`), as do rigid non-`App` bodies (such as
+/// `\_. C -> D` or `\_. inr ()`) that cannot match stuck `App(neutral, s0)`.
+fn nested_lam_eta_overlap(
+    lam_pat: &Pat,
+    neutral: &Pat,
+    subst: &[Option<Pat>],
+    bdepth: usize,
+    inner_arity: usize,
+    outer_bdepth: usize,
+) -> UnifyStep {
+    let mut k = 0usize;
+    let mut body = lam_pat;
+    while let Pat::Lam(inner) = body {
+        k += 1;
+        body = inner.as_ref();
+    }
+    if (k == 1 && is_unary_miller_var(body).is_some())
+        || matches!(body, Pat::Wild { .. } | Pat::Prim(Prim::Pt))
+    {
+        return UnifyStep::Fail;
+    }
+    let mut eta_lhs = shift_pat_locals(neutral, 0, k as isize);
+    for i in 0..k {
+        eta_lhs = Pat::App(Box::new(eta_lhs), Box::new(Pat::Local(k - 1 - i)));
+    }
+    if matches!(body, Pat::Pair(_, _)) {
+        return nested_pair_eta_overlap(body, &eta_lhs, subst, bdepth + k, inner_arity, outer_bdepth);
+    }
+    let mut local_subst = subst.to_vec();
+    let mut local_deferred = Vec::new();
+    let step = unify_pat_in(
+        &eta_lhs,
+        body,
+        &mut local_subst,
+        1,
+        bdepth + k,
+        inner_arity,
+        outer_bdepth,
+        &mut local_deferred,
+    );
+    match step {
+        UnifyStep::Fail => UnifyStep::Fail,
+        UnifyStep::Ambiguous => UnifyStep::Ambiguous,
+        UnifyStep::Ok => {
+            for w in inner_arity..local_subst.len() {
+                if local_subst[w].is_some() {
+                    let resolved = apply_pat_subst_shifted(&Pat::Var(w), &local_subst, 0);
+                    if has_free_local(&resolved, 0) {
+                        return UnifyStep::Fail;
+                    }
+                }
+            }
+            for dw in &local_deferred {
+                let a_inst = apply_pat_subst_shifted(&dw.lhs, &local_subst, dw.bdepth);
+                let b_inst = apply_pat_subst_shifted(&dw.rhs, &local_subst, dw.bdepth);
+                if pats_provably_apart(&a_inst, &b_inst) {
+                    return UnifyStep::Fail;
+                }
+            }
+            UnifyStep::Ambiguous
+        }
+    }
+}
+
+/// Test whether a nested `Pat::Pair` subterm can match a stuck neutral `neutral`
+/// via Σ-η in `match_pat_node` (`(fst neutral, snd neutral)`). Irrefutable pairs
+/// of variables/wildcards/`()` remain joinable (`Fail` / `NoOverlap`).
+fn nested_pair_eta_overlap(
+    pair_pat: &Pat,
+    neutral: &Pat,
+    subst: &[Option<Pat>],
+    bdepth: usize,
+    inner_arity: usize,
+    outer_bdepth: usize,
+) -> UnifyStep {
+    if pat_is_irrefutable_pair(pair_pat) {
+        return UnifyStep::Fail;
+    }
+    let Pat::Pair(pa, pb) = pair_pat else {
+        return UnifyStep::Fail;
+    };
+    let mut local_subst = subst.to_vec();
+    let mut local_deferred = Vec::new();
+    let fst_n = Pat::Fst(Box::new(neutral.clone()));
+    let snd_n = Pat::Snd(Box::new(neutral.clone()));
+    let s1 = unify_pat_in(
+        &fst_n,
+        pa,
+        &mut local_subst,
+        1,
+        bdepth,
+        inner_arity,
+        outer_bdepth,
+        &mut local_deferred,
+    );
+    if matches!(s1, UnifyStep::Fail) {
+        return UnifyStep::Fail;
+    }
+    let s2 = unify_pat_in(
+        &snd_n,
+        pb,
+        &mut local_subst,
+        1,
+        bdepth,
+        inner_arity,
+        outer_bdepth,
+        &mut local_deferred,
+    );
+    if matches!(s2, UnifyStep::Fail) {
+        return UnifyStep::Fail;
+    }
+    if matches!((s1, s2), (UnifyStep::Ok, UnifyStep::Ok)) && outer_bdepth > 0 {
+        for w in inner_arity..local_subst.len() {
+            if local_subst[w].is_some() {
+                let resolved = apply_pat_subst_shifted(&Pat::Var(w), &local_subst, 0);
+                if has_free_local(&resolved, 0) {
+                    return UnifyStep::Fail;
+                }
+            }
+        }
+    }
+    UnifyStep::Ambiguous
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unify_pat_in(
     p1: &Pat,
@@ -1478,7 +1614,7 @@ fn unify_pat_in(
         // `App(Var(v), Local(0))` against ANY pattern (including `Pat::Var` and
         // `Pat::Wild`, which would otherwise fail on `has_free_local` or
         // `Pat::Wild` deferral and falsely report `NoOverlap`).
-        (m, _) | (_, m) if depth > 0 && is_unary_miller_var(m).is_some() => UnifyStep::Ambiguous,
+        (m, _) | (_, m) if is_unary_miller_var(m).is_some() => UnifyStep::Ambiguous,
         // Defer `Pat::Wild` forced dot-patterns until after the non-wild skeleton
         // unifies so definitional `WildEqGuard` overlaps cannot be falsely dropped.
         (Pat::Wild { orig: o1, .. }, Pat::Wild { orig: o2, .. }) => {
@@ -1623,15 +1759,38 @@ fn unify_pat_in(
             deferred,
         ),
         // Conservative fail-closed guards for η-overlaps between canonical constructors
-        // (`Lam`, `Pair`, `()`) and stuck neutrals inside compound heads (`depth > 0`);
-        // at root `depth == 0`, a rule LHS is never a constructor or lambda.
-        (Pat::Lam(_), other) | (other, Pat::Lam(_)) if depth > 0 && is_pat_neutral(other) => {
-            UnifyStep::Ambiguous
+        // (`Lam`, `Pair`, `()`) and stuck neutrals inside compound heads (`depth > 0`).
+        // At `depth == 0` (proper-subterm comparison in `unify_pats_nested`), test
+        // `Lam`/`Pair` directly via Π-η / Σ-η so refutable nested η-overlaps are caught
+        // without falsely rejecting unrelated types or irrefutable slots; `()` at a
+        // proper subterm binds no variables and matches every `Unit` WHNF joinably.
+        (Pat::Lam(_), other) if is_pat_neutral(other) => {
+            if depth > 0 {
+                UnifyStep::Ambiguous
+            } else {
+                nested_lam_eta_overlap(&a, other, subst, bdepth, inner_arity, outer_bdepth)
+            }
         }
-        (Pat::Pair(_, _), other) | (other, Pat::Pair(_, _))
-            if depth > 0 && is_pat_neutral(other) =>
-        {
-            UnifyStep::Ambiguous
+        (other, Pat::Lam(_)) if is_pat_neutral(other) => {
+            if depth > 0 {
+                UnifyStep::Ambiguous
+            } else {
+                nested_lam_eta_overlap(&b, other, subst, bdepth, inner_arity, outer_bdepth)
+            }
+        }
+        (Pat::Pair(_, _), other) if is_pat_neutral(other) => {
+            if depth > 0 {
+                UnifyStep::Ambiguous
+            } else {
+                nested_pair_eta_overlap(&a, other, subst, bdepth, inner_arity, outer_bdepth)
+            }
+        }
+        (other, Pat::Pair(_, _)) if is_pat_neutral(other) => {
+            if depth > 0 {
+                UnifyStep::Ambiguous
+            } else {
+                nested_pair_eta_overlap(&b, other, subst, bdepth, inner_arity, outer_bdepth)
+            }
         }
         (Pat::Prim(Prim::Pt), other) | (other, Pat::Prim(Prim::Pt))
             if depth > 0 && is_pat_neutral(other) =>

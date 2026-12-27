@@ -1133,3 +1133,107 @@ fn rewrite_unify_pats_wild_wild_checks_orig_and_scope() {
         PatUnify::Ambiguous
     ));
 }
+
+#[test]
+fn rewrite_unify_pats_nested_catches_depth0_eta_and_miller_overlaps() {
+    use super::rewrite::{unify_pats_nested, Pat, PatUnify};
+
+    // Inner rule LHS: `unit_rect (Var 0) (Var 1) (Var 2)` (arity = 3, inner vars 0..3).
+    // Outer pattern variables live in `3..`.
+    let inner_lhs = Pat::App(
+        Box::new(Pat::App(
+            Box::new(Pat::App(
+                Box::new(Pat::Prim(Prim::UnitRect)),
+                Box::new(Pat::Var(0)),
+            )),
+            Box::new(Pat::Var(1)),
+        )),
+        Box::new(Pat::Var(2)),
+    );
+
+    // 1. Nested Π-η with Unit-η argument: `\_. f ()` vs stuck neutral `inner_lhs`.
+    let lam_unit_app = Pat::Lam(Box::new(Pat::App(
+        Box::new(Pat::Var(3)),
+        Box::new(Pat::Prim(Prim::Pt)),
+    )));
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &lam_unit_app, 4, 3, 0),
+        PatUnify::Ambiguous
+    ));
+    assert!(matches!(
+        unify_pats_nested(&lam_unit_app, &inner_lhs, 4, 3, 0),
+        PatUnify::Ambiguous
+    ));
+
+    // 2. Nested curried Π-η: `\x y. f x y` vs stuck neutral `inner_lhs`.
+    let lam_curried = Pat::Lam(Box::new(Pat::Lam(Box::new(Pat::App(
+        Box::new(Pat::App(Box::new(Pat::Var(3)), Box::new(Pat::Local(1)))),
+        Box::new(Pat::Local(0)),
+    )))));
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &lam_curried, 4, 3, 0),
+        PatUnify::Ambiguous
+    ));
+
+    // 3. Nested refutable Σ-η: `(fst p, y)` vs stuck neutral `inner_lhs`.
+    let pair_refutable = Pat::Pair(
+        Box::new(Pat::Fst(Box::new(Pat::Var(3)))),
+        Box::new(Pat::Var(4)),
+    );
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &pair_refutable, 5, 3, 0),
+        PatUnify::Ambiguous
+    ));
+    assert!(matches!(
+        unify_pats_nested(&pair_refutable, &inner_lhs, 5, 3, 0),
+        PatUnify::Ambiguous
+    ));
+
+    // 4. Unary Miller pattern `f Local(0)` at `depth == 0` must fail closed as `Ambiguous`.
+    let miller_app = Pat::App(Box::new(Pat::Var(3)), Box::new(Pat::Local(0)));
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &miller_app, 4, 3, 1),
+        PatUnify::Ambiguous
+    ));
+
+    // 5. Precision controls (must remain `NoOverlap`):
+    //    - Irrefutable unary Miller `\x. f x`
+    let lam_miller = Pat::Lam(Box::new(Pat::App(
+        Box::new(Pat::Var(3)),
+        Box::new(Pat::Local(0)),
+    )));
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &lam_miller, 4, 3, 0),
+        PatUnify::NoOverlap
+    ));
+    //    - Rigid type body `\_. C -> D` (e.g. `either_rect_app_poly` motive)
+    let lam_pi = Pat::Lam(Box::new(Pat::Pi {
+        dom: Box::new(Pat::Var(3)),
+        cod: Box::new(Pat::Var(4)),
+    }));
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &lam_pi, 5, 3, 0),
+        PatUnify::NoOverlap
+    ));
+    //    - Constant lambda `\_. y` where `y` is an outer var (`>= inner_arity`)
+    let lam_const = Pat::Lam(Box::new(Pat::Var(3)));
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &lam_const, 4, 3, 0),
+        PatUnify::NoOverlap
+    ));
+    //    - Irrefutable pair `(x, y)`
+    let pair_irref = Pat::Pair(Box::new(Pat::Var(3)), Box::new(Pat::Var(4)));
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &pair_irref, 5, 3, 0),
+        PatUnify::NoOverlap
+    ));
+    //    - Constructor-headed pair `(inl x, y)` (cannot match stuck `fst inner_lhs`)
+    let pair_inl = Pat::Pair(
+        Box::new(Pat::Inl(Box::new(Pat::Var(3)))),
+        Box::new(Pat::Var(4)),
+    );
+    assert!(matches!(
+        unify_pats_nested(&inner_lhs, &pair_inl, 5, 3, 0),
+        PatUnify::NoOverlap
+    ));
+}
