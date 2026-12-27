@@ -210,6 +210,9 @@ pub fn check_satisfiable(cs: &[Constraint]) -> Result<(), String> {
                 last = Some(v);
             }
         }
+        if last.is_none() {
+            break;
+        }
     }
     if let Some(tip) = last {
         // Negative cycle: walk back to extract it for the message. Every

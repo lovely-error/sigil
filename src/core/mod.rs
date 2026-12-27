@@ -45,6 +45,6 @@ pub use rewrite::{
     RewriteRule, RewriteTable,
 };
 pub use subst::{
-    level_vars_constraint, level_vars_core, level_vars_value, subst_level_core, subst_level_sort,
-    subst_level_value, subst_vars_value,
+    level_vars_constraint, level_vars_core, level_vars_value, level_vars_value_effective,
+    subst_level_core, subst_level_sort, subst_level_value, subst_vars_value,
 };

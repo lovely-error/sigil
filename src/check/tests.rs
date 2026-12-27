@@ -1638,6 +1638,29 @@ fn fast_sort_inference_preserves_cumulativity_and_aliased_w() {
 }
 
 #[test]
+fn delta_lazy_conv_preserves_const_fallback_and_value_levels() {
+    // Same-global mismatch on an ignored argument must roll back and unfold.
+    ok(
+        "def path : (T:*) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id_path : (T:*) -> (v:T) -> path T v v = \\T v P h. h; \
+         def Bool : * = Unit or Unit; \
+         def k : (A:*) -> (B:*) -> A -> B -> A = \\A B x y. x; \
+         def ok_const : path Bool (k Bool Bool (inl () : Bool) (inl () : Bool)) \
+                                  (k Bool Bool (inl () : Bool) (inr () : Bool)) \
+           = id_path Bool (inl () : Bool);",
+    );
+    // A global whose value genuinely contains a universe level variable must
+    // still equate those instance positions when matched without unfolding.
+    fails(
+        "def Wrap : Type = Type; \
+         def path2 : (T:Type2) -> (a:T) -> (b:T) -> * = \\T a b. (P:(T -> *)) -> P a -> P b; \
+         def id2 : (T:Type2) -> (v:T) -> path2 T v v = \\T v P h. h; \
+         def bad_wrap : path2 Type2 Type0 Type1 = \
+           let p : path2 Type2 Wrap Wrap = id2 Type2 Wrap in p;",
+    );
+}
+
+#[test]
 fn unit_eta_no_spurious_universe_cycle() {
     // Failed structural conversion before Unit-eta must roll back any
     // universe constraints pushed on the failed branch.

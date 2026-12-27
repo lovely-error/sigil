@@ -11,6 +11,9 @@ impl GlobalVals {
         if def.levels.len() != inst.len() {
             return None;
         }
+        if def.levels.is_empty() {
+            return Some(def.ty.clone());
+        }
         let m: HashMap<u32, Level> = def
             .levels
             .iter()
@@ -298,6 +301,116 @@ pub fn level_vars_value(v: &Value, out: &mut Vec<u32>) {
         Value::Meta { spine, .. } => {
             for e in spine {
                 level_vars_value(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect level-variable ids that semantically affect the evaluated value of `v`:
+/// includes `Sort::Type(Var(_))` directly and, for nested `Global(g, inst)`,
+/// only the `inst` positions in `g`'s own `value_level_ixs` (ignoring transitively
+/// phantom internal scheme variables and erased `Ann`/`Let` type annotations).
+pub fn level_vars_value_effective(v: &Value, globals: &GlobalVals, out: &mut Vec<u32>) {
+    match v {
+        Value::Sort(Sort::Type(Level::Var(a))) => collect_sorted(out, *a),
+        Value::Global(g, inst) => match globals.get(*g).and_then(|o| o.as_ref()) {
+            Some(def) if def.levels.len() == inst.len() => {
+                for &k in &def.value_level_ixs {
+                    if let Level::Var(a) = inst[k] {
+                        collect_sorted(out, a);
+                    }
+                }
+            }
+            _ => {
+                for l in inst {
+                    if let Level::Var(a) = l {
+                        collect_sorted(out, *a);
+                    }
+                }
+            }
+        },
+        Value::Pi { dom, cod, .. } | Value::Sigma { dom, cod, .. } => {
+            level_vars_value_effective(dom, globals, out);
+            for e in &cod.env {
+                level_vars_value_effective(e, globals, out);
+            }
+            level_vars_core_effective(&cod.term, globals, out);
+        }
+        Value::Pair(a, b) | Value::Either(a, b) | Value::App(a, b) => {
+            level_vars_value_effective(a, globals, out);
+            level_vars_value_effective(b, globals, out);
+        }
+        Value::Inl(a) | Value::Inr(a) | Value::Fst(a) | Value::Snd(a) => {
+            level_vars_value_effective(a, globals, out);
+        }
+        Value::Quotient(a, r) => {
+            level_vars_value_effective(a, globals, out);
+            level_vars_value_effective(r, globals, out);
+        }
+        Value::QuotMk(a) => level_vars_value_effective(a, globals, out),
+        Value::Lam { body, .. } => {
+            for e in &body.env {
+                level_vars_value_effective(e, globals, out);
+            }
+            level_vars_core_effective(&body.term, globals, out);
+        }
+        Value::Meta { spine, .. } => {
+            for e in spine {
+                level_vars_value_effective(e, globals, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn level_vars_core_effective(c: &Core, globals: &GlobalVals, out: &mut Vec<u32>) {
+    match c {
+        Core::Sort(Sort::Type(Level::Var(a))) => collect_sorted(out, *a),
+        Core::Global(g, inst) => match globals.get(*g).and_then(|o| o.as_ref()) {
+            Some(def) if def.levels.len() == inst.len() => {
+                for &k in &def.value_level_ixs {
+                    if let Level::Var(a) = inst[k] {
+                        collect_sorted(out, a);
+                    }
+                }
+            }
+            _ => {
+                for l in inst {
+                    if let Level::Var(a) = l {
+                        collect_sorted(out, *a);
+                    }
+                }
+            }
+        },
+        Core::Pi { dom, cod, .. } | Core::Sigma { dom, cod, .. } => {
+            level_vars_core_effective(dom, globals, out);
+            level_vars_core_effective(cod, globals, out);
+        }
+        Core::Pair(a, b) | Core::Either(a, b) | Core::App(a, b) => {
+            level_vars_core_effective(a, globals, out);
+            level_vars_core_effective(b, globals, out);
+        }
+        Core::Ann(e, _) => level_vars_core_effective(e, globals, out),
+        Core::Inl(a)
+        | Core::Inr(a)
+        | Core::Fst(a)
+        | Core::Snd(a)
+        | Core::QuotMk(a)
+        | Core::Lam { body: a, .. } => level_vars_core_effective(a, globals, out),
+        Core::Quotient(a, r) => {
+            level_vars_core_effective(a, globals, out);
+            level_vars_core_effective(r, globals, out);
+        }
+        Core::Let { val, body, .. } => {
+            level_vars_core_effective(val, globals, out);
+            level_vars_core_effective(body, globals, out);
+        }
+        Core::Hole {
+            spine: Some(sp), ..
+        } => {
+            for e in sp {
+                level_vars_core_effective(e, globals, out);
             }
         }
         _ => {}

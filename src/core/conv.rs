@@ -14,6 +14,46 @@ use crate::meta::{contains_meta, free_levels_value};
 /// Sequential PMCT transport chains do not decrement this budget.
 pub const PMCT_NESTING_LIMIT: u8 = 8;
 
+/// Outcome of the delta-lazy global-head conversion pre-pass.
+enum DeltaEq {
+    Equal,
+    /// Neither side took a delta step — caller normalizes the original `&Value`s
+    /// directly without extra cloning.
+    Unchanged,
+    /// At least one delta step fired; caller continues normalizing these values.
+    Reduced(Value, Value),
+}
+
+fn is_delta_lazy_candidate(v: &Value) -> bool {
+    let mut cur = v;
+    let mut applied = false;
+    while let Value::App(f, _) = cur {
+        applied = true;
+        cur = f.as_ref();
+    }
+    match cur {
+        Value::Global(_, _) | Value::Meta { .. } => true,
+        Value::Lam { .. } => applied,
+        _ => false,
+    }
+}
+
+fn split_global_spine(v: &Value) -> Option<(usize, &[Level], Vec<&Value>)> {
+    let mut cur = v;
+    let mut args: Vec<&Value> = Vec::new();
+    while let Value::App(f, a) = cur {
+        args.push(a.as_ref());
+        cur = f.as_ref();
+    }
+    match cur {
+        Value::Global(g, inst) => {
+            args.reverse();
+            Some((*g, inst.as_slice(), args))
+        }
+        _ => None,
+    }
+}
+
 /// Shared context for type-directed NbE conversion (`globals`, metavariable
 /// lookup, fuel budget, collected universe constraints, and PMCT eta budget).
 pub struct ConvCtx<'a> {
@@ -452,6 +492,248 @@ impl<'a> ConvCtx<'a> {
         Ok(cur)
     }
 
+    /// Compare two spines headed by the same global `g` at `g`'s recorded type
+    /// without unfolding `g`. Caller rolls back `self.ucs` on `Ok(false)`.
+    #[allow(clippy::too_many_arguments)]
+    fn match_same_global_spine(
+        &mut self,
+        level: usize,
+        g: usize,
+        inst1: &[Level],
+        args1: &[&Value],
+        inst2: &[Level],
+        args2: &[&Value],
+        var_types: &mut Vec<Option<Value>>,
+        depth: u32,
+    ) -> Result<bool, EvalError> {
+        if depth > DEPTH_LIMIT || inst1.len() != inst2.len() || args1.len() != args2.len() {
+            return Ok(false);
+        }
+        let Some(def) = self.globals.get(g).and_then(|o| o.as_ref()) else {
+            return Ok(false);
+        };
+        if def.levels.len() != inst1.len() {
+            return Ok(false);
+        }
+        // Only equate universe instance positions that actually occur in `def.value`;
+        // phantom internal scheme variables cannot affect `unfold_global` and equating
+        // them would flood `self.ucs` with redundant edges.
+        for &k in &def.value_level_ixs {
+            let l1 = inst1[k];
+            let l2 = inst2[k];
+            match (l1, l2) {
+                (Level::Const(m), Level::Const(n)) => {
+                    if m != n {
+                        return Ok(false);
+                    }
+                }
+                _ if l1 == l2 => {}
+                _ => {
+                    self.ucs.push(Constraint::new(l1, Rel::Le, l2));
+                    self.ucs.push(Constraint::new(l2, Rel::Le, l1));
+                }
+            }
+        }
+        let Some(mut cur_ty) = self.globals.type_of(g, inst1) else {
+            return Ok(false);
+        };
+        for (a1, a2) in args1.iter().zip(args2.iter()) {
+            let wty = self.norm_for_conv(&cur_ty, level, var_types, depth + 1)?;
+            match wty {
+                Value::Pi { dom, cod, .. } => {
+                    if !self.conv_at(level, a1, a2, &dom, var_types, depth + 1)? {
+                        return Ok(false);
+                    }
+                    cur_ty = self
+                        .eval_ctx()
+                        .apply_closure(&cod, (*a1).clone(), EVAL_DEPTH_LIMIT)?;
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Height-ordered delta-lazy equality pre-pass for `conv_type` and `conv_at`
+    /// (bypassed for `Unit`, `Void`, and PMCT-eta `Pi` types so eta irrelevance
+    /// never equates irrelevant subterms or records spurious level constraints).
+    ///
+    /// Globals in Sigil are strictly acyclic in definition index order, so
+    /// `g1 > g2` implies `g2` can never unfold into `g1`: we unfold only the
+    /// higher-index global one step at a time, and when both sides share a
+    /// global head we try argument congruence before unfolding.
+    fn try_delta_lazy_eq(
+        &mut self,
+        level: usize,
+        a: &Value,
+        b: &Value,
+        var_types: &mut Vec<Option<Value>>,
+        depth: u32,
+    ) -> Result<DeltaEq, EvalError> {
+        if depth > DEPTH_LIMIT {
+            return Ok(DeltaEq::Unchanged);
+        }
+        // Zero-clone fast paths on borrowed `&Value`s.
+        if let (Value::Var(x), Value::Var(y)) = (a, b) {
+            if x == y {
+                return Ok(DeltaEq::Equal);
+            }
+            return Ok(DeltaEq::Unchanged);
+        }
+        match (a, b) {
+            (Value::Fst(p1), Value::Fst(p2)) | (Value::Snd(p1), Value::Snd(p2))
+                if split_global_spine(p1).is_some() && split_global_spine(p2).is_some() =>
+            {
+                let ucs_ckpt = self.ucs.len();
+                if matches!(
+                    self.try_delta_lazy_eq(level, p1, p2, var_types, depth + 1)?,
+                    DeltaEq::Equal
+                ) {
+                    return Ok(DeltaEq::Equal);
+                }
+                self.ucs.truncate(ucs_ckpt);
+                return Ok(DeltaEq::Unchanged);
+            }
+            _ => {}
+        }
+        if !(is_delta_lazy_candidate(a) && is_delta_lazy_candidate(b)) {
+            return Ok(DeltaEq::Unchanged);
+        }
+        // Zero-clone direct same-global spine check before any `whnf_no_delta` cloning.
+        if let (Some((g1, inst1, args1)), Some((g2, inst2, args2))) =
+            (split_global_spine(a), split_global_spine(b))
+        {
+            if g1 == g2 && args1.len() == args2.len() {
+                let ucs_ckpt = self.ucs.len();
+                if self.match_same_global_spine(
+                    level, g1, inst1, &args1, inst2, &args2, var_types, depth + 1,
+                )? {
+                    return Ok(DeltaEq::Equal);
+                }
+                self.ucs.truncate(ucs_ckpt);
+            }
+        }
+
+        let mut cur_a = self.eval_ctx().whnf_no_delta(a, EVAL_DEPTH_LIMIT)?;
+        let mut cur_b = self.eval_ctx().whnf_no_delta(b, EVAL_DEPTH_LIMIT)?;
+        let mut stepped = false;
+        let finish = |stepped: bool, ca: Value, cb: Value| {
+            if stepped {
+                DeltaEq::Reduced(ca, cb)
+            } else {
+                DeltaEq::Unchanged
+            }
+        };
+        loop {
+            if *self.fuel == 0 {
+                return Err(EvalError {
+                    msg: "evaluation fuel exhausted during conversion".to_string(),
+                });
+            }
+            if let (Value::Var(x), Value::Var(y)) = (&cur_a, &cur_b) {
+                if x == y {
+                    return Ok(DeltaEq::Equal);
+                }
+                return Ok(finish(stepped, cur_a, cur_b));
+            }
+            match (&cur_a, &cur_b) {
+                (Value::Fst(p1), Value::Fst(p2)) | (Value::Snd(p1), Value::Snd(p2))
+                    if split_global_spine(p1).is_some() && split_global_spine(p2).is_some() =>
+                {
+                    let ucs_ckpt = self.ucs.len();
+                    if matches!(
+                        self.try_delta_lazy_eq(level, p1, p2, var_types, depth + 1)?,
+                        DeltaEq::Equal
+                    ) {
+                        return Ok(DeltaEq::Equal);
+                    }
+                    self.ucs.truncate(ucs_ckpt);
+                    return Ok(finish(stepped, cur_a, cur_b));
+                }
+                _ => {}
+            }
+            let head_pair = match (split_global_spine(&cur_a), split_global_spine(&cur_b)) {
+                (Some((g1, inst1, args1)), Some((g2, inst2, args2))) => {
+                    if g1 == g2 && args1.len() == args2.len() {
+                        if !stepped {
+                            // Already checked directly on `(a, b)` when both were direct global spines;
+                            // if either side beta-reduced in `whnf_no_delta`, check now.
+                            let direct_both =
+                                split_global_spine(a).is_some() && split_global_spine(b).is_some();
+                            if direct_both {
+                                Some((g1, g2, true))
+                            } else {
+                                let ucs_ckpt = self.ucs.len();
+                                let matched = self.match_same_global_spine(
+                                    level, g1, inst1, &args1, inst2, &args2, var_types, depth + 1,
+                                )?;
+                                if matched {
+                                    return Ok(DeltaEq::Equal);
+                                }
+                                self.ucs.truncate(ucs_ckpt);
+                                Some((g1, g2, true))
+                            }
+                        } else {
+                            let ucs_ckpt = self.ucs.len();
+                            let matched = self.match_same_global_spine(
+                                level, g1, inst1, &args1, inst2, &args2, var_types, depth + 1,
+                            )?;
+                            if matched {
+                                return Ok(DeltaEq::Equal);
+                            }
+                            self.ucs.truncate(ucs_ckpt);
+                            Some((g1, g2, true))
+                        }
+                    } else {
+                        Some((g1, g2, false))
+                    }
+                }
+                _ => None,
+            };
+            let Some((g1, g2, same_arity_mismatch)) = head_pair else {
+                return Ok(finish(stepped, cur_a, cur_b));
+            };
+            if same_arity_mismatch || g1 == g2 {
+                let next_a = self
+                    .eval_ctx()
+                    .unfold_global_head(&cur_a, EVAL_DEPTH_LIMIT)?;
+                let next_b = self
+                    .eval_ctx()
+                    .unfold_global_head(&cur_b, EVAL_DEPTH_LIMIT)?;
+                match (next_a, next_b) {
+                    (Some(na), Some(nb)) => {
+                        cur_a = self.eval_ctx().whnf_no_delta(&na, EVAL_DEPTH_LIMIT)?;
+                        cur_b = self.eval_ctx().whnf_no_delta(&nb, EVAL_DEPTH_LIMIT)?;
+                        stepped = true;
+                    }
+                    _ => return Ok(finish(stepped, cur_a, cur_b)),
+                }
+            } else if g1 > g2 {
+                match self
+                    .eval_ctx()
+                    .unfold_global_head(&cur_a, EVAL_DEPTH_LIMIT)?
+                {
+                    Some(na) => {
+                        cur_a = self.eval_ctx().whnf_no_delta(&na, EVAL_DEPTH_LIMIT)?;
+                        stepped = true;
+                    }
+                    None => return Ok(finish(stepped, cur_a, cur_b)),
+                }
+            } else {
+                match self
+                    .eval_ctx()
+                    .unfold_global_head(&cur_b, EVAL_DEPTH_LIMIT)?
+                {
+                    Some(nb) => {
+                        cur_b = self.eval_ctx().whnf_no_delta(&nb, EVAL_DEPTH_LIMIT)?;
+                        stepped = true;
+                    }
+                    None => return Ok(finish(stepped, cur_a, cur_b)),
+                }
+            }
+        }
+    }
+
     /// Type-directed definitional equality on types (`Γ ⊢ A ≡ B`).
     /// Rolls back any universe constraints pushed during a failed comparison.
     pub fn conv_type(
@@ -473,8 +755,17 @@ impl<'a> ConvCtx<'a> {
         let ucs_ckpt = self.ucs.len();
         let mut scratch = Vec::new();
         let var_types = ensure_var_types(level, var_types, &mut scratch);
-        let wa = self.norm_for_conv(a, level, var_types, depth)?;
-        let wb = self.norm_for_conv(b, level, var_types, depth)?;
+        let (wa, wb) = match self.try_delta_lazy_eq(level, a, b, var_types, depth)? {
+            DeltaEq::Equal => return Ok(true),
+            DeltaEq::Unchanged => (
+                self.norm_for_conv(a, level, var_types, depth)?,
+                self.norm_for_conv(b, level, var_types, depth)?,
+            ),
+            DeltaEq::Reduced(ca, cb) => (
+                self.norm_for_conv(&ca, level, var_types, depth)?,
+                self.norm_for_conv(&cb, level, var_types, depth)?,
+            ),
+        };
         let ok = match (&wa, &wb) {
             (Value::Sort(x), Value::Sort(y)) => conv_sort_eq(*x, *y, self.ucs),
             (Value::Prim(p1), Value::Prim(p2)) if p1 == p2 && p1.is_type_head() => true,
@@ -599,8 +890,27 @@ impl<'a> ConvCtx<'a> {
         if matches!(wty, Value::Sort(_)) {
             return self.conv_type(level, a, b, var_types, depth + 1);
         }
-        let wa = self.norm_for_conv(a, level, var_types, depth)?;
-        let wb = self.norm_for_conv(b, level, var_types, depth)?;
+        let is_pmct_pi = matches!(wty, Value::Pi { .. })
+            && self.pmct_budget > 0
+            && self.is_pmct_eta_type(&wty, level, var_types, depth + 1)?;
+        let (wa, wb) = if matches!(wty, Value::Prim(Prim::Unit | Prim::Void)) || is_pmct_pi {
+            (
+                self.norm_for_conv(a, level, var_types, depth)?,
+                self.norm_for_conv(b, level, var_types, depth)?,
+            )
+        } else {
+            match self.try_delta_lazy_eq(level, a, b, var_types, depth)? {
+                DeltaEq::Equal => return Ok(true),
+                DeltaEq::Unchanged => (
+                    self.norm_for_conv(a, level, var_types, depth)?,
+                    self.norm_for_conv(b, level, var_types, depth)?,
+                ),
+                DeltaEq::Reduced(ca, cb) => (
+                    self.norm_for_conv(&ca, level, var_types, depth)?,
+                    self.norm_for_conv(&cb, level, var_types, depth)?,
+                ),
+            }
+        };
         let ok = match &wty {
             Value::Prim(Prim::Unit) => {
                 let a_ok = matches!(wa, Value::Prim(Prim::Pt)) || is_neutral_value(&wa);
@@ -611,8 +921,7 @@ impl<'a> ConvCtx<'a> {
             Value::Pi { dom, cod, .. } => {
                 if !is_callable_value(&wa) || !is_callable_value(&wb) {
                     false
-                } else if (self.pmct_budget > 0
-                    && self.is_pmct_eta_type(&wty, level, var_types, depth + 1)?)
+                } else if is_pmct_pi
                     || (!matches!(wa, Value::Lam { .. })
                         && !matches!(wb, Value::Lam { .. })
                         && self

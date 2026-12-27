@@ -526,6 +526,93 @@ impl<'a> EvalCtx<'a> {
         self.whnf_in(value, EVAL_DEPTH_LIMIT)
     }
 
+    /// Weak-head normal form without delta-unfolding `Value::Global`:
+    /// resolves assigned metavariables, performs head beta-reductions and
+    /// canonical pair projection iota, and leaves `Global`-headed spines
+    /// folded so conversion can match identical globals before unfolding.
+    pub(super) fn whnf_no_delta(
+        &mut self,
+        value: &Value,
+        depth: u32,
+    ) -> Result<Value, EvalError> {
+        let mut cur = value.clone();
+        loop {
+            if depth == 0 {
+                return Err(EvalError {
+                    msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                        .to_string(),
+                });
+            }
+            self.spend()?;
+            match cur {
+                Value::Meta { id, span, spine } => {
+                    if let Some(resolved) = (self.metas)(id, &spine) {
+                        cur = resolved;
+                    } else {
+                        return Ok(Value::Meta { id, span, spine });
+                    }
+                }
+                Value::App(f, a) => {
+                    let head = self.whnf_no_delta(&f, depth - 1)?;
+                    match head {
+                        Value::Lam { body, .. } => {
+                            cur = self.apply_closure(&body, (*a).clone(), depth - 1)?;
+                        }
+                        other => return Ok(Value::App(Box::new(other), a)),
+                    }
+                }
+                Value::Fst(p) => match self.whnf_no_delta(&p, depth - 1)? {
+                    Value::Pair(a, _) => cur = *a,
+                    pw => return Ok(Value::Fst(Box::new(pw))),
+                },
+                Value::Snd(p) => match self.whnf_no_delta(&p, depth - 1)? {
+                    Value::Pair(_, b) => cur = *b,
+                    pw => return Ok(Value::Snd(Box::new(pw))),
+                },
+                _ => return Ok(cur),
+            }
+        }
+    }
+
+    /// Unfold the outermost `Value::Global(g, inst)` head of an application
+    /// spine exactly one delta step, re-applying its arguments lazily (beta +
+    /// syntactic iota only, leaving inner globals folded). Returns `Ok(None)`
+    /// if the head is not a known unfoldable global.
+    pub(super) fn unfold_global_head(
+        &mut self,
+        value: &Value,
+        depth: u32,
+    ) -> Result<Option<Value>, EvalError> {
+        if depth == 0 {
+            return Err(EvalError {
+                msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                    .to_string(),
+            });
+        }
+        let mut cur = value;
+        let mut args: Vec<&Value> = Vec::new();
+        while let Value::App(f, a) = cur {
+            args.push(a.as_ref());
+            cur = f.as_ref();
+        }
+        let Value::Global(g, inst) = cur else {
+            return Ok(None);
+        };
+        self.spend()?;
+        let Some(gv) = unfold_global(*g, inst, self.globals) else {
+            return Ok(None);
+        };
+        if matches!(&gv, Value::Global(g2, inst2) if g2 == g && inst2 == inst) {
+            return Ok(None);
+        }
+        args.reverse();
+        let mut acc = gv;
+        for a in args {
+            acc = self.do_apply_lazy(acc, a.clone(), depth - 1)?;
+        }
+        Ok(Some(acc))
+    }
+
     /// Consult active proof-gated rewrite rules on a stuck `Value::App(fun, arg)`.
     /// Returns `Ok(Some(reduct))` when a rule matches (re-applying any trailing args).
     fn try_rewrite_app(
@@ -665,6 +752,9 @@ pub(super) fn unfold_global(g: usize, inst: &[Level], globals: &GlobalVals) -> O
     let def = globals.get(g)?.as_ref()?;
     if def.levels.len() != inst.len() {
         return None;
+    }
+    if def.levels.is_empty() {
+        return Some(def.value.clone());
     }
     let m: HashMap<u32, Level> = def
         .levels

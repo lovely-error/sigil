@@ -313,6 +313,10 @@ pub struct GlobalDef {
     pub value: Value,
     pub ty: Value,
     pub levels: Vec<u32>,
+    /// Indices into `levels` of variables that actually appear in `value`.
+    /// Scheme variables outside this set cannot affect `unfold_global` and
+    /// need not be equated when matching two spines of the same global.
+    pub value_level_ixs: Vec<usize>,
 }
 
 impl GlobalVals {

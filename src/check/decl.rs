@@ -4,8 +4,8 @@
 use super::scope::{display_name, fresh_wild};
 use super::{Checker, Checkpoint, Ctx, Decl, ItemCheckReport, ItemDeps, ItemStatus, Scheme};
 use crate::core::{
-    level_vars_constraint, level_vars_value, pretty_core_human, pretty_value_display, Core, Env,
-    GlobalDef, RewriteTable, Sort, Value, FUEL_LIMIT,
+    level_vars_constraint, level_vars_value, level_vars_value_effective, pretty_core_human,
+    pretty_value_display, Core, Env, GlobalDef, RewriteTable, Sort, Value, FUEL_LIMIT,
 };
 use crate::lexer::Span;
 use crate::meta::contains_meta;
@@ -412,6 +412,13 @@ impl Checker {
                 for c in &retained {
                     level_vars_constraint(c, &mut vars);
                 }
+                let mut val_eff_vars: Vec<u32> = Vec::new();
+                level_vars_value_effective(&val_v, &self.gvals, &mut val_eff_vars);
+                let value_level_ixs: Vec<usize> = vars
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| val_eff_vars.contains(v).then_some(i))
+                    .collect();
                 let scheme = Scheme {
                     vars,
                     constraints: retained,
@@ -422,6 +429,7 @@ impl Checker {
                     value: val_v,
                     ty: ty_v,
                     levels: scheme.vars.clone(),
+                    value_level_ixs,
                 }));
                 self.gschemes.push(scheme);
                 self.failed.push(false);
