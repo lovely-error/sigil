@@ -23,11 +23,11 @@ use std::sync::Arc;
 use super::{Checker, Ctx, MetaEntry, RewriteEntry, UOut};
 use crate::core::{
     apply_pat_subst, apply_pat_subst_shifted, classify_lhs_head, core_to_pat, eval, eval_prim_type,
-    has_free_local, is_unary_miller_var, level_vars_constraint, level_vars_core, no_metas,
-    quote_typed_m, subst_level_core, subst_vars_value, unify_pats_nested, validate_direction_pat,
-    Closure, ConvCtx, Core, DirectionReject, Env, EvalCtx, GlobalVals, Pat, PatUnify, Prim,
-    RewriteReject, RewriteRule, Sort, SortFamilyGuard, Value, WildEqGuard, EVAL_DEPTH_LIMIT,
-    FUEL_LIMIT,
+    has_free_local, is_unary_miller_var, level_vars_constraint, level_vars_core,
+    level_vars_pat_non_wild, no_metas, prim_conv_type, quote_typed_m, subst_level_core,
+    subst_vars_value, unify_pats_nested, validate_direction_pat, Closure, ConvCtx, Core,
+    DirectionReject, Env, EtaBind, EvalCtx, GlobalVals, Pat, PatUnify, Prim, RewriteReject,
+    RewriteRule, Sort, SortFamilyGuard, Value, WildEqGuard, EVAL_DEPTH_LIMIT, FUEL_LIMIT,
 };
 use crate::levels::{check_satisfiable, Constraint, Level, Rel};
 use crate::lexer::Span;
@@ -271,7 +271,7 @@ impl Checker {
         if !found_nonlin {
             let (head, spine_arity, lhs_pat, _rhs_pat) =
                 validate_direction_pat(base_pat, lhs_core, rhs_core, arity, ty_lvs)?;
-            let (sort_guards, wild_guards) = self
+            let (final_pat, sort_guards, wild_guards) = self
                 .verify_forced_pattern_and_guards(
                     &lhs_pat,
                     lhs_core,
@@ -285,7 +285,7 @@ impl Checker {
             return Ok(OrientedRule {
                 head,
                 spine_arity,
-                lhs_pat,
+                lhs_pat: final_pat,
                 sort_guards,
                 wild_guards,
             });
@@ -345,13 +345,13 @@ impl Checker {
                 arity,
                 ty_lvs,
             ) {
-                Ok((sort_guards, wild_guards)) => {
-                    let (head, spine_arity, lhs_pat, _rhs_pat) =
+                Ok((final_pat, sort_guards, wild_guards)) => {
+                    let (head, spine_arity, _lhs_pat, _rhs_pat) =
                         validate_direction_pat(candidate_pat, lhs_core, rhs_core, arity, ty_lvs)?;
                     return Ok(OrientedRule {
                         head,
                         spine_arity,
-                        lhs_pat,
+                        lhs_pat: final_pat,
                         sort_guards,
                         wild_guards,
                     });
@@ -426,7 +426,7 @@ impl Checker {
         var_types_norm: &[Core],
         arity: usize,
         ty_lvs: &[u32],
-    ) -> Result<(Vec<SortFamilyGuard>, Vec<WildEqGuard>), ForceVerifyErr> {
+    ) -> Result<(Pat, Vec<SortFamilyGuard>, Vec<WildEqGuard>), ForceVerifyErr> {
         let ckpt = self.ucheckpoint();
         let force_level_start = self.levels.next_id();
         let res = self.verify_forced_pattern_inner(
@@ -456,7 +456,7 @@ impl Checker {
         ty_lvs: &[u32],
         ckpt: &super::Checkpoint,
         force_level_start: u32,
-    ) -> Result<(Vec<SortFamilyGuard>, Vec<WildEqGuard>), ForceVerifyErr> {
+    ) -> Result<(Pat, Vec<SortFamilyGuard>, Vec<WildEqGuard>), ForceVerifyErr> {
         let mut fctx = ForceCtx {
             arity,
             local_ctx: Ctx::default(),
@@ -640,6 +640,7 @@ impl Checker {
                 allowed_local_tys: allowed_local_tys_c,
                 orig: orig_core,
                 orig_ty: orig_ty_c,
+                eta_binds: Vec::new(),
             });
         }
 
@@ -722,7 +723,437 @@ impl Checker {
             return Err(ForceVerifyErr::UnforcedVar(k));
         }
 
-        Ok((sort_guards, wild_guards))
+        // 3. Lift non-variable patterns at type-directed irrelevance/eta types
+        //    (`Void`, `PMCT`-eta `Pi`, and compound non-`()` `Unit` terms) into
+        //    guarded `Pat::Wild` + `WildEqGuard` slots so single rules preserve
+        //    conversion congruence, and reject stuck PMCT-eta redexes in LHS.
+        let mut irrel_sites: Vec<IrrelSite> = Vec::new();
+        let mut irrel_ctx = thm_ctx.clone();
+        self.collect_irrel_sites_root(candidate_pat, &mut irrel_ctx, arity, &mut irrel_sites)?;
+
+        if irrel_sites.is_empty() {
+            return Ok((candidate_pat.clone(), sort_guards, wild_guards));
+        }
+
+        let mut guard_by_path: HashMap<Vec<PathStep>, WildEqGuard> = HashMap::new();
+        for (w, g) in fctx.wilds.iter().zip(wild_guards) {
+            guard_by_path.insert(w.path.clone(), g);
+        }
+
+        let mut final_pat = candidate_pat.clone();
+        for site in irrel_sites {
+            let Some(sub_pat) = pat_at_path(&final_pat, &site.path).cloned() else {
+                return Err(ForceVerifyErr::Failed);
+            };
+            let mut sub_vars = Vec::new();
+            collect_non_wild_vars(&sub_pat, &mut sub_vars);
+
+            let mut eta_binds: Vec<(usize, EtaBind)> = Vec::with_capacity(sub_vars.len());
+            for k in sub_vars {
+                let mut fw = FUEL_LIMIT;
+                let k_ty_w = self
+                    .whnf(&thm_tys[k], &mut fw)
+                    .map_err(|_| ForceVerifyErr::Failed)?;
+                if matches!(k_ty_w, Value::Prim(Prim::Unit)) {
+                    eta_binds.push((k, EtaBind::UnitPt));
+                    continue;
+                }
+                if site.bdepth == 0 {
+                    let mut fuel_c = FUEL_LIMIT;
+                    let mut local_ucs = Vec::new();
+                    let mut vt: Vec<Option<Value>> = thm_tys.iter().cloned().map(Some).collect();
+                    let mut conv = ConvCtx::new(
+                        &self.gvals,
+                        &no_metas,
+                        &mut fuel_c,
+                        &mut local_ucs,
+                        true,
+                    );
+                    let same_ty = conv
+                        .conv_type(arity, &thm_tys[k], &site.expected_ty, &mut vt, 0)
+                        .unwrap_or(false);
+                    if same_ty && local_ucs.is_empty() {
+                        eta_binds.push((k, EtaBind::MatchedVal));
+                        continue;
+                    }
+                }
+                return Err(ForceVerifyErr::UnforcedVar(k));
+            }
+
+            let allowed_locals: Vec<usize> = (0..site.bdepth).collect();
+            let mut allowed_local_tys_c: Vec<Core> = Vec::with_capacity(site.bdepth);
+            for (j, lty) in site.local_tys.iter().enumerate() {
+                let mut fq = FUEL_LIMIT;
+                let Ok(ty_c) = self.quote(arity + j, lty, &mut fq) else {
+                    return Err(ForceVerifyErr::Failed);
+                };
+                allowed_local_tys_c.push(erase_fresh_levels_for_conv_ty(&ty_c, force_level_start));
+            }
+            let orig_core = sub_pat.to_core(arity, site.bdepth);
+            let mut fq = FUEL_LIMIT;
+            let Ok(orig_ty_raw) = self.quote(arity + site.bdepth, &site.expected_ty, &mut fq)
+            else {
+                return Err(ForceVerifyErr::Failed);
+            };
+            let orig_ty_c = erase_fresh_levels_for_conv_ty(&orig_ty_raw, force_level_start);
+
+            guard_by_path.insert(
+                site.path.clone(),
+                WildEqGuard {
+                    allowed_local_tys: allowed_local_tys_c,
+                    orig: orig_core,
+                    orig_ty: orig_ty_c,
+                    eta_binds,
+                },
+            );
+            let lifted = Pat::Wild {
+                allowed_locals,
+                orig: Box::new(sub_pat),
+            };
+            final_pat = replace_pat_at(&final_pat, &site.path, &lifted);
+        }
+
+        // Verify lifting did not hide any scheme level variable needed by RHS.
+        if !ty_lvs.is_empty() {
+            let mut lhs_lvs = Vec::new();
+            let mut rhs_lvs = Vec::new();
+            level_vars_pat_non_wild(&final_pat, &mut lhs_lvs);
+            level_vars_core(rhs_core, &mut rhs_lvs);
+            for &u in &rhs_lvs {
+                if ty_lvs.contains(&u) && !lhs_lvs.contains(&u) {
+                    return Err(ForceVerifyErr::UnboundLevelVar(u));
+                }
+            }
+        }
+
+        // Collect all active `WildEqGuard`s in exact `match_pat_node` preorder.
+        let mut ordered_wild_guards = Vec::new();
+        collect_wild_guards_preorder(
+            &final_pat,
+            &mut Vec::new(),
+            &mut guard_by_path,
+            &mut ordered_wild_guards,
+        )?;
+
+        Ok((final_pat, sort_guards, ordered_wild_guards))
+    }
+
+    fn is_pmct_eta_in_ctx(&self, ty: &Value, ctx: &Ctx) -> Result<bool, ForceVerifyErr> {
+        let mut fuel = FUEL_LIMIT;
+        let mut local_ucs = Vec::new();
+        let vt = ctx.conv_types(ctx.len());
+        let mut conv = ConvCtx::new(&self.gvals, &no_metas, &mut fuel, &mut local_ucs, true);
+        let is_pmct = conv
+            .is_pmct_eta_type(ty, ctx.len(), &vt, 0)
+            .map_err(|_| ForceVerifyErr::Failed)?;
+        Ok(is_pmct && local_ucs.is_empty())
+    }
+
+    fn collect_irrel_sites_root(
+        &mut self,
+        root: &Pat,
+        ctx: &mut Ctx,
+        arity: usize,
+        out: &mut Vec<IrrelSite>,
+    ) -> Result<(), ForceVerifyErr> {
+        let mut path = Vec::new();
+        self.collect_irrel_sites_infer(root, &mut path, ctx, arity, out)?;
+        Ok(())
+    }
+
+    fn collect_irrel_sites_check(
+        &mut self,
+        pat: &Pat,
+        expected: &Value,
+        path: &mut Vec<PathStep>,
+        ctx: &mut Ctx,
+        arity: usize,
+        out: &mut Vec<IrrelSite>,
+    ) -> Result<(), ForceVerifyErr> {
+        if matches!(pat, Pat::Var(_) | Pat::Wild { .. }) {
+            return Ok(());
+        }
+        let mut fw = FUEL_LIMIT;
+        let w = self
+            .norm_head(expected, ctx, &mut fw)
+            .map_err(|_| ForceVerifyErr::Failed)?;
+
+        if !path.is_empty() {
+            let needs_lift = match &w {
+                Value::Prim(Prim::Void) => true,
+                Value::Prim(Prim::Unit) => !matches!(pat, Pat::Prim(Prim::Pt)),
+                Value::Pi { .. } => {
+                    !matches!(pat, Pat::Lam(b) if is_unary_miller_var(b).is_some())
+                        && self.is_pmct_eta_in_ctx(&w, ctx)?
+                }
+                _ => false,
+            };
+            if needs_lift {
+                let bdepth = ctx.len().saturating_sub(arity);
+                let mut local_tys = Vec::with_capacity(bdepth);
+                for idx in arity..ctx.len() {
+                    let Some(lt) = ctx.types[idx].clone() else {
+                        return Err(ForceVerifyErr::Failed);
+                    };
+                    local_tys.push(lt);
+                }
+                out.push(IrrelSite {
+                    path: path.clone(),
+                    expected_ty: w,
+                    bdepth,
+                    local_tys,
+                });
+                return Ok(());
+            }
+        }
+
+        match pat {
+            Pat::Lam(body) => {
+                if is_unary_miller_var(body).is_some() {
+                    return Ok(());
+                }
+                let Value::Pi { dom, cod, .. } = w else {
+                    return Err(ForceVerifyErr::Failed);
+                };
+                let lvl = ctx.len();
+                let fresh = Value::Var(lvl);
+                let cod_v = self
+                    .apply_closure(&cod, fresh.clone())
+                    .map_err(|_| ForceVerifyErr::Failed)?;
+                ctx.push_named("_", (*dom).clone(), fresh);
+                path.push(PathStep::Lam);
+                let res = self.collect_irrel_sites_check(body, &cod_v, path, ctx, arity, out);
+                path.pop();
+                pop_ctx(ctx);
+                res
+            }
+            Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
+                let is_pi = matches!(pat, Pat::Pi { .. });
+                let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+                path.push(if is_pi {
+                    PathStep::PiDom
+                } else {
+                    PathStep::SigmaDom
+                });
+                self.collect_irrel_sites_check(dom, &sort_ty, path, ctx, arity, out)?;
+                path.pop();
+                let bdepth = ctx.len().saturating_sub(arity);
+                let dom_v = eval(&dom.to_core(arity, bdepth), &ctx.values, &self.gvals)
+                    .map_err(|_| ForceVerifyErr::Failed)?;
+                let lvl = ctx.len();
+                ctx.push_named("_", dom_v, Value::Var(lvl));
+                path.push(if is_pi {
+                    PathStep::PiCod
+                } else {
+                    PathStep::SigmaCod
+                });
+                let res = if is_unary_miller_var(cod).is_some() {
+                    Ok(())
+                } else {
+                    self.collect_irrel_sites_check(cod, &sort_ty, path, ctx, arity, out)
+                };
+                path.pop();
+                pop_ctx(ctx);
+                res
+            }
+            Pat::Either(a, b) => {
+                let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+                path.push(PathStep::EitherL);
+                self.collect_irrel_sites_check(a, &sort_ty, path, ctx, arity, out)?;
+                path.pop();
+                path.push(PathStep::EitherR);
+                self.collect_irrel_sites_check(b, &sort_ty, path, ctx, arity, out)?;
+                path.pop();
+                Ok(())
+            }
+            Pat::Quotient(a, r) => {
+                let sort_ty = Value::Sort(Sort::Type(Level::Const(0)));
+                path.push(PathStep::QuotDom);
+                self.collect_irrel_sites_check(a, &sort_ty, path, ctx, arity, out)?;
+                path.pop();
+                let bdepth = ctx.len().saturating_sub(arity);
+                let a_v = eval(&a.to_core(arity, bdepth), &ctx.values, &self.gvals)
+                    .map_err(|_| ForceVerifyErr::Failed)?;
+                let rel_ty = Value::Pi {
+                    name: "_".to_string(),
+                    dom: Arc::new(a_v.clone()),
+                    cod: Closure::new(
+                        Env::from(vec![a_v]),
+                        Core::Pi {
+                            name: "_".to_string(),
+                            dom: Box::new(Core::Bound(1)),
+                            cod: Arc::new(Core::Sort(Sort::Type(Level::Const(0)))),
+                        },
+                    ),
+                };
+                path.push(PathStep::QuotRel);
+                self.collect_irrel_sites_check(r, &rel_ty, path, ctx, arity, out)?;
+                path.pop();
+                Ok(())
+            }
+            Pat::Pair(a, b) => {
+                let Value::Sigma { dom, cod, .. } = w else {
+                    return Err(ForceVerifyErr::Failed);
+                };
+                path.push(PathStep::PairL);
+                self.collect_irrel_sites_check(a, &dom, path, ctx, arity, out)?;
+                path.pop();
+                let bdepth = ctx.len().saturating_sub(arity);
+                let a_v = eval(&a.to_core(arity, bdepth), &ctx.values, &self.gvals)
+                    .map_err(|_| ForceVerifyErr::Failed)?;
+                let cod_v = self
+                    .apply_closure(&cod, a_v)
+                    .map_err(|_| ForceVerifyErr::Failed)?;
+                path.push(PathStep::PairR);
+                self.collect_irrel_sites_check(b, &cod_v, path, ctx, arity, out)?;
+                path.pop();
+                Ok(())
+            }
+            Pat::Inl(a) => {
+                let Value::Either(l, _) = w else {
+                    return Err(ForceVerifyErr::Failed);
+                };
+                path.push(PathStep::Inl);
+                let res = self.collect_irrel_sites_check(a, &l, path, ctx, arity, out);
+                path.pop();
+                res
+            }
+            Pat::Inr(b) => {
+                let Value::Either(_, r) = w else {
+                    return Err(ForceVerifyErr::Failed);
+                };
+                path.push(PathStep::Inr);
+                let res = self.collect_irrel_sites_check(b, &r, path, ctx, arity, out);
+                path.pop();
+                res
+            }
+            Pat::QuotMk(a) => {
+                let Value::Quotient(dom, _) = w else {
+                    return Err(ForceVerifyErr::Failed);
+                };
+                path.push(PathStep::QuotMk);
+                let res = self.collect_irrel_sites_check(a, &dom, path, ctx, arity, out);
+                path.pop();
+                res
+            }
+            Pat::App(_, _) | Pat::Fst(_) | Pat::Snd(_) => {
+                self.collect_irrel_sites_infer(pat, path, ctx, arity, out)?;
+                Ok(())
+            }
+            Pat::Var(_) | Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => Ok(()),
+        }
+    }
+
+    fn collect_irrel_sites_infer(
+        &mut self,
+        pat: &Pat,
+        path: &mut Vec<PathStep>,
+        ctx: &mut Ctx,
+        arity: usize,
+        out: &mut Vec<IrrelSite>,
+    ) -> Result<Value, ForceVerifyErr> {
+        match pat {
+            Pat::Var(k) => ctx
+                .types
+                .get(*k)
+                .and_then(|o| o.clone())
+                .ok_or(ForceVerifyErr::Failed),
+            Pat::Local(ix) => {
+                let len = ctx.len();
+                if *ix >= len {
+                    return Err(ForceVerifyErr::Failed);
+                }
+                ctx.types[len - 1 - *ix]
+                    .clone()
+                    .ok_or(ForceVerifyErr::Failed)
+            }
+            Pat::Sort(_) => Ok(Value::Sort(Sort::Type(Level::Const(0)))),
+            Pat::Prim(Prim::Void | Prim::Unit) => Ok(Value::Sort(Sort::Star)),
+            Pat::Prim(Prim::Pt) => Ok(Value::Prim(Prim::Unit)),
+            Pat::Prim(p) => prim_conv_type(*p).ok_or(ForceVerifyErr::Failed),
+            Pat::Fst(p) => {
+                path.push(PathStep::Fst);
+                let pty = self.collect_irrel_sites_infer(p, path, ctx, arity, out)?;
+                path.pop();
+                let mut fw = FUEL_LIMIT;
+                match self
+                    .norm_head(&pty, ctx, &mut fw)
+                    .map_err(|_| ForceVerifyErr::Failed)?
+                {
+                    Value::Sigma { dom, .. } => Ok(Arc::unwrap_or_clone(dom)),
+                    _ => Err(ForceVerifyErr::Failed),
+                }
+            }
+            Pat::Snd(p) => {
+                path.push(PathStep::Snd);
+                let pty = self.collect_irrel_sites_infer(p, path, ctx, arity, out)?;
+                path.pop();
+                let mut fw = FUEL_LIMIT;
+                match self
+                    .norm_head(&pty, ctx, &mut fw)
+                    .map_err(|_| ForceVerifyErr::Failed)?
+                {
+                    Value::Sigma { cod, .. } => {
+                        let bdepth = ctx.len().saturating_sub(arity);
+                        let pv = eval(&p.to_core(arity, bdepth), &ctx.values, &self.gvals)
+                            .map_err(|_| ForceVerifyErr::Failed)?;
+                        let fst_v = match pv {
+                            Value::Pair(a, _) => Arc::unwrap_or_clone(a),
+                            other => Value::Fst(Arc::new(other)),
+                        };
+                        self.apply_closure(&cod, fst_v)
+                            .map_err(|_| ForceVerifyErr::Failed)
+                    }
+                    _ => Err(ForceVerifyErr::Failed),
+                }
+            }
+            Pat::App(_, _) => {
+                let (base, args) = pat.flatten_app();
+                let n = args.len();
+                for _ in 0..n {
+                    path.push(PathStep::AppF);
+                }
+                let mut cur_ty = self.collect_irrel_sites_infer(base, path, ctx, arity, out)?;
+                for arg in args {
+                    path.pop(); // pop one AppF
+                    let mut fw = FUEL_LIMIT;
+                    let wty = self
+                        .norm_head(&cur_ty, ctx, &mut fw)
+                        .map_err(|_| ForceVerifyErr::Failed)?;
+                    // Applying a PMCT-eta-typed term in a non-irrelevant LHS position
+                    // is a stuck PMCT-eta redex (convertible to its payload `x`).
+                    if self.is_pmct_eta_in_ctx(&wty, ctx)? {
+                        return Err(ForceVerifyErr::ContainsRedex);
+                    }
+                    let Value::Pi { dom, cod, .. } = wty else {
+                        return Err(ForceVerifyErr::Failed);
+                    };
+                    path.push(PathStep::AppA);
+                    self.collect_irrel_sites_check(arg, &dom, path, ctx, arity, out)?;
+                    path.pop();
+                    let bdepth = ctx.len().saturating_sub(arity);
+                    let arg_v = eval(&arg.to_core(arity, bdepth), &ctx.values, &self.gvals)
+                        .map_err(|_| ForceVerifyErr::Failed)?;
+                    cur_ty = self
+                        .apply_closure(&cod, arg_v)
+                        .map_err(|_| ForceVerifyErr::Failed)?;
+                }
+                Ok(cur_ty)
+            }
+            Pat::Pi { .. } | Pat::Sigma { .. } | Pat::Either(_, _) | Pat::Quotient(_, _) => {
+                let s = Value::Sort(Sort::Type(Level::Const(0)));
+                self.collect_irrel_sites_check(pat, &s, path, ctx, arity, out)?;
+                Ok(s)
+            }
+            Pat::Wild { orig, .. } => {
+                let bdepth = ctx.len().saturating_sub(arity);
+                let orig_c = orig.to_core(arity, bdepth);
+                self.infer(&orig_c, ctx).map_err(|_| ForceVerifyErr::Failed)
+            }
+            Pat::Lam(_) | Pat::Pair(_, _) | Pat::Inl(_) | Pat::Inr(_) | Pat::QuotMk(_) => {
+                Err(ForceVerifyErr::Failed)
+            }
+        }
     }
 
     /// Check whether `forced_ty` and `thm_ty` differ solely by narrowing a
@@ -2120,9 +2551,146 @@ enum ForceStepErr {
     Other,
 }
 
+struct IrrelSite {
+    path: Vec<PathStep>,
+    expected_ty: Value,
+    bdepth: usize,
+    local_tys: Vec<Value>,
+}
+
+fn collect_non_wild_vars(pat: &Pat, out: &mut Vec<usize>) {
+    match pat {
+        Pat::Var(v) => {
+            if !out.contains(v) {
+                out.push(*v);
+            }
+        }
+        Pat::Wild { .. } | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
+            collect_non_wild_vars(dom, out);
+            collect_non_wild_vars(cod, out);
+        }
+        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) | Pat::App(a, b) => {
+            collect_non_wild_vars(a, out);
+            collect_non_wild_vars(b, out);
+        }
+        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) | Pat::Lam(a) => {
+            collect_non_wild_vars(a, out);
+        }
+    }
+}
+
+fn collect_wild_guards_preorder(
+    pat: &Pat,
+    path: &mut Vec<PathStep>,
+    by_path: &mut HashMap<Vec<PathStep>, WildEqGuard>,
+    out: &mut Vec<WildEqGuard>,
+) -> Result<(), ForceVerifyErr> {
+    match pat {
+        Pat::Wild { .. } => {
+            let guard = by_path.remove(path).ok_or(ForceVerifyErr::Failed)?;
+            out.push(guard);
+            Ok(())
+        }
+        Pat::Var(_) | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => Ok(()),
+        Pat::Pi { dom, cod } => {
+            path.push(PathStep::PiDom);
+            collect_wild_guards_preorder(dom, path, by_path, out)?;
+            path.pop();
+            path.push(PathStep::PiCod);
+            collect_wild_guards_preorder(cod, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Sigma { dom, cod } => {
+            path.push(PathStep::SigmaDom);
+            collect_wild_guards_preorder(dom, path, by_path, out)?;
+            path.pop();
+            path.push(PathStep::SigmaCod);
+            collect_wild_guards_preorder(cod, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Pair(a, b) => {
+            path.push(PathStep::PairL);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            path.push(PathStep::PairR);
+            collect_wild_guards_preorder(b, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Fst(a) => {
+            path.push(PathStep::Fst);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Snd(a) => {
+            path.push(PathStep::Snd);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Either(a, b) => {
+            path.push(PathStep::EitherL);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            path.push(PathStep::EitherR);
+            collect_wild_guards_preorder(b, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Inl(a) => {
+            path.push(PathStep::Inl);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Inr(a) => {
+            path.push(PathStep::Inr);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Quotient(a, r) => {
+            path.push(PathStep::QuotDom);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            path.push(PathStep::QuotRel);
+            collect_wild_guards_preorder(r, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::QuotMk(a) => {
+            path.push(PathStep::QuotMk);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::Lam(b) => {
+            path.push(PathStep::Lam);
+            collect_wild_guards_preorder(b, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+        Pat::App(f, a) => {
+            path.push(PathStep::AppF);
+            collect_wild_guards_preorder(f, path, by_path, out)?;
+            path.pop();
+            path.push(PathStep::AppA);
+            collect_wild_guards_preorder(a, path, by_path, out)?;
+            path.pop();
+            Ok(())
+        }
+    }
+}
+
 enum ForceVerifyErr {
     UnforcedVar(usize),
     UnsolvedWilds(Vec<Vec<PathStep>>),
+    UnboundLevelVar(u32),
+    ContainsRedex,
     Failed,
 }
 
@@ -2130,6 +2698,8 @@ impl ForceVerifyErr {
     fn into_direction_reject(self, fallback_nonlin: usize) -> DirectionReject {
         match self {
             ForceVerifyErr::UnforcedVar(v) => DirectionReject::UnforcedBinderType(v),
+            ForceVerifyErr::UnboundLevelVar(u) => DirectionReject::UnboundLevelVar(u),
+            ForceVerifyErr::ContainsRedex => DirectionReject::ContainsRedex,
             ForceVerifyErr::UnsolvedWilds(_) | ForceVerifyErr::Failed => {
                 DirectionReject::NonLinearVar(fallback_nonlin)
             }

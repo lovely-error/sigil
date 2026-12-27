@@ -3953,3 +3953,268 @@ fn rewrite_gate3b_catches_definitional_wild_eq_guard_overlap() {
     ));
     assert_eq!(c_disjoint.rewrite_rules().len(), 2);
 }
+
+#[test]
+fn rewrite_preserves_congruence_under_unit_sigma_void_and_pmct_eta() {
+    // 4A. Unit-eta: single unconditional rule matching `()` also matches neutral `u : Unit`,
+    //     preserving β/δ subject reduction while keeping the rule unconditional.
+    let c4a = ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def r_unit : (f : Unit -> Unit -> Bool) -> (g : Unit -> Unit -> Bool) -> (b : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 b) ())
+            (either_rect Unit Unit (\_. Unit -> Bool) f g b ()) =
+          \f g b. either_rect Unit Unit
+            (\x. path Bool
+              (either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 x) ())
+              (either_rect Unit Unit (\_. Unit -> Bool) f g x ()))
+            (\_. id_path Bool (f () ()))
+            (\_. id_path Bool (g () ()))
+            b;
+        rewrite r_unit;
+
+        def F : (Unit -> Unit -> Bool) -> (Unit -> Unit -> Bool) -> Bool -> Unit -> Bool =
+          \f g b u. either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 b) u;
+        def G : (Unit -> Unit -> Bool) -> (Unit -> Unit -> Bool) -> Bool -> Unit -> Bool =
+          \f g b u. either_rect Unit Unit (\_. Unit -> Bool) f g b u;
+        def sr4a_reduct : (f : Unit -> Unit -> Bool) -> (g : Unit -> Unit -> Bool) ->
+          (b : Bool) -> (u : Unit) -> path Bool (F f g b u) (G f g b u) =
+          \f g b u. id_path Bool (G f g b ());
+        "#
+    ));
+    assert_eq!(c4a.rewrite_rules().len(), 1);
+    assert!(c4a.rewrite_rules()[0].is_unconditional());
+
+    // 4B. Sigma-eta: single rule matching `(x, y)` also matches neutral `p : Bool and Bool`,
+    //     preserving β/δ subject reduction while keeping the rule unconditional.
+    let c4b = ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def P2 : * = Bool and Bool;
+        def r_pair : (f : Unit -> P2 -> Bool) -> (g : Unit -> P2 -> Bool) ->
+          (b : Bool) -> (x : Bool) -> (y : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot2 b) (x, y))
+            (either_rect Unit Unit (\_. P2 -> Bool) f g b (x, y)) =
+          \f g b x y. either_rect Unit Unit
+            (\c. path Bool
+              (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot2 c) (x, y))
+              (either_rect Unit Unit (\_. P2 -> Bool) f g c (x, y)))
+            (\_. id_path Bool (f () (x, y)))
+            (\_. id_path Bool (g () (x, y)))
+            b;
+        rewrite r_pair;
+
+        def F : (Unit -> P2 -> Bool) -> (Unit -> P2 -> Bool) -> Bool -> P2 -> Bool =
+          \f g b p. either_rect Unit Unit (\_. P2 -> Bool) f g (bnot2 b) p;
+        def G : (Unit -> P2 -> Bool) -> (Unit -> P2 -> Bool) -> Bool -> P2 -> Bool =
+          \f g b p. either_rect Unit Unit (\_. P2 -> Bool) f g b p;
+        def sr4b_reduct : (f : Unit -> P2 -> Bool) -> (g : Unit -> P2 -> Bool) ->
+          (b : Bool) -> (p : P2) -> path Bool (F f g b p) (G f g b p) =
+          \f g b p. id_path Bool (G f g b (fst p, snd p));
+        "#
+    ));
+    assert_eq!(c4b.rewrite_rules().len(), 1);
+    assert!(c4b.rewrite_rules()[0].is_unconditional());
+
+    // 4C. Void-irrelevance: single rule matching `absurd Void v` is lifted into a
+    //     guarded `WildEqGuard` with `EtaBind::MatchedVal`, so it matches neutral `v : Void`
+    //     and preserves β/δ subject reduction.
+    let c4c = ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def r_void : (f : Unit -> Void -> Bool) -> (g : Unit -> Void -> Bool) ->
+          (b : Bool) -> (v : Void) ->
+          path Bool
+            (either_rect Unit Unit (\_. Void -> Bool) f g (bnot2 b) (absurd Void v))
+            (either_rect Unit Unit (\_. Void -> Bool) f g b (absurd Void v)) =
+          \f g b v. either_rect Unit Unit
+            (\x. path Bool
+              (either_rect Unit Unit (\_. Void -> Bool) f g (bnot2 x) (absurd Void v))
+              (either_rect Unit Unit (\_. Void -> Bool) f g x (absurd Void v)))
+            (\_. id_path Bool (f () (absurd Void v)))
+            (\_. id_path Bool (g () (absurd Void v)))
+            b;
+        rewrite r_void;
+
+        def F : (Unit -> Void -> Bool) -> (Unit -> Void -> Bool) -> Bool -> Void -> Bool =
+          \f g b v. either_rect Unit Unit (\_. Void -> Bool) f g (bnot2 b) v;
+        def G : (Unit -> Void -> Bool) -> (Unit -> Void -> Bool) -> Bool -> Void -> Bool =
+          \f g b v. either_rect Unit Unit (\_. Void -> Bool) f g b v;
+        def sr4c_reduct : (f : Unit -> Void -> Bool) -> (g : Unit -> Void -> Bool) ->
+          (b : Bool) -> (v : Void) -> path Bool (F f g b v) (G f g b v) =
+          \f g b v. id_path Bool (G f g b (absurd Void v));
+        "#
+    ));
+    assert_eq!(c4c.rewrite_rules().len(), 1);
+    assert!(!c4c.rewrite_rules()[0].is_unconditional());
+
+    // 4D. PMCT-eta: single rule matching `\P x. x` at `IdU` is lifted into a guarded
+    //     `WildEqGuard`, so it matches neutral `p : IdU` and preserves β/δ subject reduction.
+    let c4d = ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def IdU : * = (P : Unit -> *) -> P () -> P ();
+        def r_pmct : (f : Unit -> IdU -> Bool) -> (g : Unit -> IdU -> Bool) -> (b : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. IdU -> Bool) f g (bnot2 b) (\P x. x))
+            (either_rect Unit Unit (\_. IdU -> Bool) f g b (\P x. x)) =
+          \f g b. either_rect Unit Unit
+            (\x. path Bool
+              (either_rect Unit Unit (\_. IdU -> Bool) f g (bnot2 x) (\P x. x))
+              (either_rect Unit Unit (\_. IdU -> Bool) f g x (\P x. x)))
+            (\_. id_path Bool (f () (\P x. x)))
+            (\_. id_path Bool (g () (\P x. x)))
+            b;
+        rewrite r_pmct;
+
+        def F : (Unit -> IdU -> Bool) -> (Unit -> IdU -> Bool) -> Bool -> IdU -> Bool =
+          \f g b p. either_rect Unit Unit (\_. IdU -> Bool) f g (bnot2 b) p;
+        def G : (Unit -> IdU -> Bool) -> (Unit -> IdU -> Bool) -> Bool -> IdU -> Bool =
+          \f g b p. either_rect Unit Unit (\_. IdU -> Bool) f g b p;
+        def sr4d_reduct : (f : Unit -> IdU -> Bool) -> (g : Unit -> IdU -> Bool) ->
+          (b : Bool) -> (p : IdU) -> path Bool (F f g b p) (G f g b p) =
+          \f g b p. id_path Bool (G f g b (\P x. x));
+        "#
+    ));
+    assert_eq!(c4d.rewrite_rules().len(), 1);
+    assert!(!c4d.rewrite_rules()[0].is_unconditional());
+
+    // 4E. Non-recoverable variable trapped inside an irrelevant `Unit` subpattern
+    //     (`c : Bool` inside `either_rect ... (\_. Unit) ... c`) must be rejected.
+    let c_unrec = check_program(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def r_bad_unit : (f : Unit -> Unit -> Bool) -> (g : Unit -> Unit -> Bool) ->
+          (b : Bool) -> (c : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 b)
+              (either_rect Unit Unit (\_. Unit) (\_. ()) (\_. ()) c))
+            (either_rect Unit Unit (\_. Unit -> Bool) f g b
+              (either_rect Unit Unit (\_. Unit) (\_. ()) (\_. ()) c)) =
+          \f g b c. either_rect Unit Unit
+            (\x. path Bool
+              (either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 x)
+                (either_rect Unit Unit (\_. Unit) (\_. ()) (\_. ()) c))
+              (either_rect Unit Unit (\_. Unit -> Bool) f g x
+                (either_rect Unit Unit (\_. Unit) (\_. ()) (\_. ()) c)))
+            (\_. id_path Bool (f () ()))
+            (\_. id_path Bool (g () ()))
+            b;
+        rewrite r_bad_unit;
+        "#
+    ))
+    .expect("must parse");
+    assert!(c_unrec.decls.iter().all(|d| d.ok));
+    assert!(c_unrec.rewrites[0].outcome.is_err());
+
+    // 4F. Gate 3B overlap between `Pat::Pair` and a forced `Sigma`-typed neutral
+    //     (`absurd P2 v` has type `P2`, zero iota CPs, and doesn't rewrite `(x, y)`,
+    //     yet `r_pair` matches `absurd P2 v` via Sigma-eta) is caught as `NonJoinableRuleCp`.
+    let c_pair_cp = check_program(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot4 : Bool -> Bool = \b. bnot2 (bnot2 b);
+        def P2 : * = Bool and Bool;
+        def r_neutral : (f : Unit -> P2 -> Bool) -> (g : Unit -> P2 -> Bool) ->
+          (b : Bool) -> (v : Void) ->
+          path Bool
+            (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot4 b) (absurd P2 v))
+            (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot2 b) (absurd P2 v)) =
+          \f g b v. either_rect Unit Unit
+            (\x. path Bool
+              (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot4 x) (absurd P2 v))
+              (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot2 x) (absurd P2 v)))
+            (\_. id_path Bool (f () (absurd P2 v)))
+            (\_. id_path Bool (g () (absurd P2 v)))
+            b;
+        def r_pair : (f : Unit -> P2 -> Bool) -> (g : Unit -> P2 -> Bool) ->
+          (b : Bool) -> (x : Bool) -> (y : Bool) ->
+          path Bool
+            (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot4 b) (x, y))
+            (either_rect Unit Unit (\_. P2 -> Bool) f g b (x, y)) =
+          \f g b x y. either_rect Unit Unit
+            (\c. path Bool
+              (either_rect Unit Unit (\_. P2 -> Bool) f g (bnot4 c) (x, y))
+              (either_rect Unit Unit (\_. P2 -> Bool) f g c (x, y)))
+            (\_. id_path Bool (f () (x, y)))
+            (\_. id_path Bool (g () (x, y)))
+            b;
+        rewrite r_neutral;
+        rewrite r_pair;
+        "#
+    ))
+    .expect("must parse");
+    assert!(c_pair_cp.decls.iter().all(|d| d.ok));
+    assert!(c_pair_cp.rewrites[0].outcome.is_ok());
+    assert!(
+        matches!(
+            c_pair_cp.rewrites[1].outcome,
+            Err(RewriteReject::NonJoinableRuleCp { .. })
+        ),
+        "expected NonJoinableRuleCp for Pair vs Sigma neutral overlap, got {:?}",
+        c_pair_cp.rewrites[1].outcome
+    );
+
+    // 4G. Stuck PMCT-eta redex `p (\_. Bool) btrue` inside a non-irrelevant LHS
+    //     position must be rejected (`ContainsRedex`) instead of breaking congruence
+    //     against `btrue`.
+    let c_pmct_redex = check_program(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def IdU : * = (P : Unit -> *) -> P () -> P ();
+        def r_pmct_redex : (f : Unit -> Bool -> Bool) -> (g : Unit -> Bool -> Bool) ->
+          (b : Bool) -> (p : IdU) ->
+          path Bool
+            (either_rect Unit Unit (\_. Bool -> Bool) f g (bnot2 b) (p (\_. Bool) btrue))
+            (either_rect Unit Unit (\_. Bool -> Bool) f g b (p (\_. Bool) btrue)) =
+          \f g b p. either_rect Unit Unit
+            (\x. path Bool
+              (either_rect Unit Unit (\_. Bool -> Bool) f g (bnot2 x) (p (\_. Bool) btrue))
+              (either_rect Unit Unit (\_. Bool -> Bool) f g x (p (\_. Bool) btrue)))
+            (\_. id_path Bool (f () btrue))
+            (\_. id_path Bool (g () btrue))
+            b;
+        rewrite r_pmct_redex;
+        "#
+    ))
+    .expect("must parse");
+    assert!(c_pmct_redex.decls.iter().all(|d| d.ok));
+    assert!(c_pmct_redex.rewrites[0].outcome.is_err());
+
+    // 4H. Compound `Unit`-typed subterm (`unit_rect (\_. Unit) () u`) is lifted
+    //     into a guarded `WildEqGuard` with `EtaBind::UnitPt`, matching both `()`
+    //     and neutral `u : Unit` congruently.
+    let c_unit_compound = ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def r_unit_c : (f : Unit -> Unit -> Bool) -> (g : Unit -> Unit -> Bool) ->
+          (b : Bool) -> (u : Unit) ->
+          path Bool
+            (either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 b) (unit_rect (\_. Unit) () u))
+            (either_rect Unit Unit (\_. Unit -> Bool) f g b (unit_rect (\_. Unit) () u)) =
+          \f g b u. either_rect Unit Unit
+            (\x. path Bool
+              (either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 x) (unit_rect (\_. Unit) () u))
+              (either_rect Unit Unit (\_. Unit -> Bool) f g x (unit_rect (\_. Unit) () u)))
+            (\_. id_path Bool (f () ()))
+            (\_. id_path Bool (g () ()))
+            b;
+        rewrite r_unit_c;
+
+        def F : (Unit -> Unit -> Bool) -> (Unit -> Unit -> Bool) -> Bool -> Unit -> Bool =
+          \f g b u. either_rect Unit Unit (\_. Unit -> Bool) f g (bnot2 b) u;
+        def G : (Unit -> Unit -> Bool) -> (Unit -> Unit -> Bool) -> Bool -> Unit -> Bool =
+          \f g b u. either_rect Unit Unit (\_. Unit -> Bool) f g b u;
+        def sr4h_pt : (f : Unit -> Unit -> Bool) -> (g : Unit -> Unit -> Bool) -> (b : Bool) ->
+          path Bool (F f g b ()) (G f g b ()) =
+          \f g b. id_path Bool (G f g b ());
+        def sr4h_var : (f : Unit -> Unit -> Bool) -> (g : Unit -> Unit -> Bool) ->
+          (b : Bool) -> (u : Unit) -> path Bool (F f g b u) (G f g b u) =
+          \f g b u. id_path Bool (G f g b u);
+        "#
+    ));
+    assert_eq!(c_unit_compound.rewrite_rules().len(), 1);
+    assert!(!c_unit_compound.rewrite_rules()[0].is_unconditional());
+}

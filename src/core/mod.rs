@@ -40,9 +40,10 @@ pub use prim::{eval_prim_type, prim_conv_type, prim_type_core};
 pub use quote::{quote, quote_m, quote_typed_m};
 pub use rewrite::{
     apply_pat_subst, apply_pat_subst_shifted, classify_lhs_head, core_to_pat, cpo_gt,
-    has_free_local, is_admissible_prim_head, is_unary_miller_var, unify_pats, unify_pats_nested,
-    validate_direction, validate_direction_pat, DirectionReject, Pat, PatUnify, RewriteHead,
-    RewriteReject, RewriteRule, RewriteTable, SortFamilyGuard, WildEqGuard,
+    has_free_local, is_admissible_prim_head, is_unary_miller_var, level_vars_pat_non_wild,
+    unify_pats, unify_pats_nested, validate_direction, validate_direction_pat, DirectionReject,
+    EtaBind, Pat, PatUnify, RewriteHead, RewriteReject, RewriteRule, RewriteTable, SortFamilyGuard,
+    WildEqGuard,
 };
 pub use subst::{
     level_vars_constraint, level_vars_core, level_vars_value, level_vars_value_effective,

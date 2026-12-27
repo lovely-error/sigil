@@ -182,7 +182,7 @@ impl<'a> ConvCtx<'a> {
         EvalCtx::new(self.globals, self.metas, self.fuel)
     }
 
-    fn is_pmct_eta_type(
+    pub fn is_pmct_eta_type(
         &mut self,
         ty: &Value,
         level: usize,

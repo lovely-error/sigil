@@ -564,7 +564,7 @@ pub fn validate_direction_pat(
     Ok((head, spine_arity, lhs, rhs))
 }
 
-fn level_vars_pat_non_wild(p: &Pat, out: &mut Vec<u32>) {
+pub fn level_vars_pat_non_wild(p: &Pat, out: &mut Vec<u32>) {
     match p {
         Pat::Sort(Sort::Type(Level::Var(u))) => {
             if !out.contains(u) {
@@ -1622,10 +1622,20 @@ fn unify_pat_in(
             outer_bdepth,
             deferred,
         ),
-        // Conservative fail-closed guard for η-overlap between a lambda and a callable neutral
-        // inside already-matched compound heads (`depth > 0`); at root `depth == 0`, a rule LHS
-        // is never a `Lam` so a `Lam` subterm cannot match a rule root.
+        // Conservative fail-closed guards for η-overlaps between canonical constructors
+        // (`Lam`, `Pair`, `()`) and stuck neutrals inside compound heads (`depth > 0`);
+        // at root `depth == 0`, a rule LHS is never a constructor or lambda.
         (Pat::Lam(_), other) | (other, Pat::Lam(_)) if depth > 0 && is_pat_neutral(other) => {
+            UnifyStep::Ambiguous
+        }
+        (Pat::Pair(_, _), other) | (other, Pat::Pair(_, _))
+            if depth > 0 && is_pat_neutral(other) =>
+        {
+            UnifyStep::Ambiguous
+        }
+        (Pat::Prim(Prim::Pt), other) | (other, Pat::Prim(Prim::Pt))
+            if depth > 0 && is_pat_neutral(other) =>
+        {
             UnifyStep::Ambiguous
         }
         _ => UnifyStep::Fail,
@@ -1649,9 +1659,22 @@ pub struct SortFamilyGuard {
     pub max_sort: Sort,
 }
 
+/// How a pattern variable inside a lifted eta/irrelevance `Pat::Wild` subterm
+/// (`Void`, `PMCT`-eta `Pi`, or compound `Unit`) is recovered at match time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtaBind {
+    /// Bind the variable to the matched value itself (sound at `bdepth == 0` when
+    /// the variable's type is definitionally equal to the lifted irrelevant type).
+    MatchedVal,
+    /// Bind the variable to `()` (sound whenever the variable's type is `Unit`).
+    UnitPt,
+}
+
 /// Targeted runtime guard verifying that a `Pat::Wild` occurrence matched at
 /// runtime is definitionally equal to its original pattern `orig` (blocking
-/// subsumption widening such as `* <: Type0` in `either_eta`'s motive).
+/// subsumption widening such as `* <: Type0` in `either_eta`'s motive, and
+/// providing congruent type-directed matching for `Void`/`PMCT`/compound `Unit`
+/// subpatterns).
 #[derive(Debug, Clone)]
 pub struct WildEqGuard {
     /// Types of the `allowed_locals` binders, each quoted at `level = arity + j`.
@@ -1660,6 +1683,8 @@ pub struct WildEqGuard {
     pub orig: Core,
     /// Expected type of `orig`, quoted at `level = arity + allowed_locals.len()`.
     pub orig_ty: Core,
+    /// Optional bindings synthesized from irrelevant/singleton types at match time.
+    pub eta_binds: Vec<(usize, EtaBind)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1769,6 +1794,33 @@ fn is_callable_for_eta(v: &Value) -> bool {
         v,
         Value::Var(_) | Value::Global(_, _) | Value::App(_, _) | Value::Fst(_) | Value::Snd(_)
     ) || matches!(v, Value::Prim(p) if p.is_callable_const())
+}
+
+fn is_neutral_for_eta(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Var(_) | Value::Global(_, _) | Value::App(_, _) | Value::Fst(_) | Value::Snd(_)
+    )
+}
+
+fn val_eta_eq(a: &Value, b: &Value, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    match (a, b) {
+        (Value::Var(i), Value::Var(j)) => i == j,
+        (Value::Global(g1, l1), Value::Global(g2, l2)) => g1 == g2 && l1 == l2,
+        (Value::Prim(p1), Value::Prim(p2)) => p1 == p2,
+        (Value::Sort(s1), Value::Sort(s2)) => s1 == s2,
+        (Value::App(f1, a1), Value::App(f2, a2)) => {
+            (Arc::ptr_eq(f1, f2) || val_eta_eq(f1, f2, depth - 1))
+                && (Arc::ptr_eq(a1, a2) || val_eta_eq(a1, a2, depth - 1))
+        }
+        (Value::Fst(x), Value::Fst(y)) | (Value::Snd(x), Value::Snd(y)) => {
+            Arc::ptr_eq(x, y) || val_eta_eq(x, y, depth - 1)
+        }
+        _ => false,
+    }
 }
 
 /// Exact free-level check for sentinel variables (`l >= sentinel_base`): unlike
@@ -2157,6 +2209,22 @@ fn match_pat_node(
             };
             cap_sentinels.push(s_lvl);
         }
+        let guard_idx = wild_captures.len();
+        if let Some(guard) = rule.wild_guards.get(guard_idx) {
+            for &(var_k, bind_kind) in &guard.eta_binds {
+                match bind_kind {
+                    EtaBind::MatchedVal => {
+                        if mentions_sentinel_value(val_ref, sentinel_base) {
+                            return Ok(false);
+                        }
+                        bindings[var_k] = Some(val_ref.clone());
+                    }
+                    EtaBind::UnitPt => {
+                        bindings[var_k] = Some(Value::Prim(Prim::Pt));
+                    }
+                }
+            }
+        }
         wild_captures.push((val_ref.clone(), cap_sentinels));
         return Ok(true);
     }
@@ -2180,6 +2248,9 @@ fn match_pat_node(
                 && local_sentinels[local_sentinels.len() - 1 - *ix] == *l)
         }
         (Pat::Prim(p1), Value::Prim(p2)) => Ok(p1 == p2),
+        // Unit-eta: any stuck neutral at a `Unit` position (`Pat::Prim(Prim::Pt)`)
+        // is definitionally equal to `()`, preserving congruence `u ≡ () ⟹ F u ≡ F ()`.
+        (Pat::Prim(Prim::Pt), other) if is_neutral_for_eta(other) => Ok(true),
         (Pat::Sort(ps), Value::Sort(vs)) => match (ps, vs) {
             (Sort::Star, Sort::Star) => Ok(true),
             (Sort::Type(Level::Const(m)), Sort::Type(Level::Const(n))) => Ok(m == n),
@@ -2260,6 +2331,67 @@ fn match_pat_node(
                 level_map,
                 wild_captures,
             )
+        }
+        // Sigma-eta: any stuck neutral at a `Sigma` position matches `(pa, pb)`
+        // by eta-expanding to `(fst other, snd other)`.
+        (Pat::Pair(pa, pb), other) if is_neutral_for_eta(other) => {
+            let fst_v = Value::Fst(Arc::new(other.clone()));
+            let snd_v = Value::Snd(Arc::new(other.clone()));
+            if !match_pat_node(
+                rule,
+                pa,
+                &fst_v,
+                true,
+                ctx,
+                depth - 1,
+                sentinel_base,
+                next_sentinel,
+                local_sentinels,
+                bindings,
+                level_map,
+                wild_captures,
+            )? {
+                return Ok(false);
+            }
+            match_pat_node(
+                rule,
+                pb,
+                &snd_v,
+                true,
+                ctx,
+                depth - 1,
+                sentinel_base,
+                next_sentinel,
+                local_sentinels,
+                bindings,
+                level_map,
+                wild_captures,
+            )
+        }
+        // Reverse Sigma-eta contraction: `(fst p, snd p)` matches a non-`Pair`
+        // pattern against `p` when both projections target the same neutral `p`.
+        (other_pat, Value::Pair(va, vb)) if !matches!(other_pat, Pat::Pair(_, _)) => {
+            let fa = ctx.whnf_in(va, depth - 1)?;
+            let sb = ctx.whnf_in(vb, depth - 1)?;
+            if let (Value::Fst(p1), Value::Snd(p2)) = (fa, sb) {
+                if val_eta_eq(&p1, &p2, 16) {
+                    return match_pat_node(
+                        rule,
+                        other_pat,
+                        &p1,
+                        true,
+                        ctx,
+                        depth - 1,
+                        sentinel_base,
+                        next_sentinel,
+                        local_sentinels,
+                        bindings,
+                        level_map,
+                        wild_captures,
+                    );
+                }
+            }
+            Ok(false)
         }
         (Pat::Fst(p), Value::Fst(v))
         | (Pat::Snd(p), Value::Snd(v))
