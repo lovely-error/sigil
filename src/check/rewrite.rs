@@ -22,11 +22,12 @@ use std::sync::Arc;
 
 use super::{Checker, Ctx, MetaEntry, RewriteEntry, UOut};
 use crate::core::{
-    apply_pat_subst, classify_lhs_head, core_to_pat, eval, eval_prim_type, is_unary_miller_var,
-    level_vars_constraint, level_vars_core, no_metas, quote_typed_m, subst_level_core,
-    subst_vars_value, unify_pats, validate_direction_pat, Closure, ConvCtx, Core, DirectionReject,
-    Env, EvalCtx, GlobalVals, Pat, PatUnify, Prim, RewriteReject, RewriteRule, Sort,
-    SortFamilyGuard, Value, WildEqGuard, EVAL_DEPTH_LIMIT, FUEL_LIMIT,
+    apply_pat_subst, apply_pat_subst_shifted, classify_lhs_head, core_to_pat, eval, eval_prim_type,
+    has_free_local, is_unary_miller_var, level_vars_constraint, level_vars_core, no_metas,
+    quote_typed_m, subst_level_core, subst_vars_value, unify_pats_nested, validate_direction_pat,
+    Closure, ConvCtx, Core, DirectionReject, Env, EvalCtx, GlobalVals, Pat, PatUnify, Prim,
+    RewriteReject, RewriteRule, Sort, SortFamilyGuard, Value, WildEqGuard, EVAL_DEPTH_LIMIT,
+    FUEL_LIMIT,
 };
 use crate::levels::{check_satisfiable, Constraint, Level, Rel};
 use crate::lexer::Span;
@@ -1911,7 +1912,11 @@ fn check_pair_overlaps(
         if proper_only && path.is_empty() {
             continue;
         }
-        match unify_pats(&inner.lhs, sub, total_vars) {
+        let outer_bdepth = path
+            .iter()
+            .filter(|s| matches!(s, PathStep::Lam | PathStep::PiCod | PathStep::SigmaCod))
+            .count();
+        match unify_pats_nested(&inner.lhs, sub, total_vars, a1, outer_bdepth) {
             PatUnify::NoOverlap => continue,
             PatUnify::Ambiguous => {
                 return Err(RewriteReject::NonJoinableRuleCp {
@@ -1930,19 +1935,31 @@ fn check_pair_overlaps(
                 }
                 let cp_level = free_vars.len();
 
-                // Evaluate every variable `0..total_vars` into a `Value` over `Var(0..cp_level)`.
+                // Evaluate every local-free variable `0..total_vars` into a `Value`
+                // over `Var(0..cp_level)`. Outer vars (`>= a1`) are local-free; inner
+                // vars (`< a1`) bound to enclosing `outer` locals stay `None` and are
+                // only substituted syntactically inside `outer`'s binders for `branch2`.
                 let free_env: Env = (0..cp_level).map(Value::Var).collect();
-                let mut var_vals: Vec<Value> = Vec::with_capacity(total_vars);
+                let mut var_vals: Vec<Option<Value>> = Vec::with_capacity(total_vars);
                 for v in 0..total_vars {
                     if let Some(&lvl) = lvl_of.get(&v) {
-                        var_vals.push(Value::Var(lvl));
+                        var_vals.push(Some(Value::Var(lvl)));
                     } else {
-                        let resolved = apply_pat_subst(&Pat::Var(v), &mgu);
-                        let remapped = remap_pat_vars(&resolved, &lvl_of);
-                        let core = remapped.to_core(cp_level, 0);
-                        let val = eval(&core, &free_env, spec_globals)
-                            .map_err(RewriteReject::EvalError)?;
-                        var_vals.push(val);
+                        let resolved = apply_pat_subst_shifted(&Pat::Var(v), &mgu, 0);
+                        if has_free_local(&resolved, 0) {
+                            if v >= a1 {
+                                return Err(RewriteReject::NonJoinableRuleCp {
+                                    other_rule: other_name.to_string(),
+                                });
+                            }
+                            var_vals.push(None);
+                        } else {
+                            let remapped = remap_pat_vars(&resolved, &lvl_of);
+                            let core = remapped.to_core(cp_level, 0);
+                            let val = eval(&core, &free_env, spec_globals)
+                                .map_err(RewriteReject::EvalError)?;
+                            var_vals.push(Some(val));
+                        }
                     }
                 }
 
@@ -1950,25 +1967,35 @@ fn check_pair_overlaps(
                 let mut cp_var_types: Vec<Option<Value>> = Vec::with_capacity(cp_level);
                 for &v in &free_vars {
                     let ty_v = if v < a1 {
-                        eval(
-                            &inner.var_types[v],
-                            &Env::from(var_vals[..v].to_vec()),
-                            spec_globals,
-                        )
-                        .map_err(RewriteReject::EvalError)?
+                        let mut prefix = Vec::with_capacity(v);
+                        for u in 0..v {
+                            let Some(val) = var_vals[u].clone() else {
+                                return Err(RewriteReject::NonJoinableRuleCp {
+                                    other_rule: other_name.to_string(),
+                                });
+                            };
+                            prefix.push(val);
+                        }
+                        eval(&inner.var_types[v], &Env::from(prefix), spec_globals)
+                            .map_err(RewriteReject::EvalError)?
                     } else {
                         let k = v - a1;
-                        eval(
-                            &outer.var_types[k],
-                            &Env::from(var_vals[a1..(a1 + k)].to_vec()),
-                            spec_globals,
-                        )
-                        .map_err(RewriteReject::EvalError)?
+                        let prefix: Vec<Value> = var_vals[a1..(a1 + k)]
+                            .iter()
+                            .map(|o| o.clone().expect("outer vars are local-free"))
+                            .collect();
+                        eval(&outer.var_types[k], &Env::from(prefix), spec_globals)
+                            .map_err(RewriteReject::EvalError)?
                     };
                     cp_var_types.push(Some(ty_v));
                 }
 
-                let outer_env: Env = Env::from(var_vals[a1..total_vars].to_vec());
+                let outer_env: Env = Env::from(
+                    var_vals[a1..total_vars]
+                        .iter()
+                        .map(|o| o.clone().expect("outer vars are local-free"))
+                        .collect::<Vec<_>>(),
+                );
                 let eq_ty_inst = eval(&outer.eq_ty, &outer_env, spec_globals)
                     .map_err(RewriteReject::EvalError)?;
 
@@ -1977,9 +2004,12 @@ fn check_pair_overlaps(
                     eval(&outer.rhs, &outer_env, spec_globals).map_err(RewriteReject::EvalError)?;
 
                 // Branch 2: inner rule fires at `path` inside `outer.lhs`.
-                let replaced = replace_pat_at(&outer_lhs_shifted, &path, &inner_rhs_pat);
-                let instantiated = apply_pat_subst(&replaced, &mgu);
-                let remapped = remap_pat_vars(&instantiated, &lvl_of);
+                // Shift enclosing `outer` locals inside `inner_rhs_pat` past any
+                // internal binders of `inner_rhs_pat` before splicing under `path`.
+                let inner_rhs_inst = apply_pat_subst_shifted(&inner_rhs_pat, &mgu, 0);
+                let outer_lhs_inst = apply_pat_subst(&outer_lhs_shifted, &mgu);
+                let branch2_pat = replace_pat_at(&outer_lhs_inst, &path, &inner_rhs_inst);
+                let remapped = remap_pat_vars(&branch2_pat, &lvl_of);
                 let branch2_core = remapped.to_core(cp_level, 0);
                 let branch2 = eval(&branch2_core, &free_env, spec_globals)
                     .map_err(RewriteReject::EvalError)?;

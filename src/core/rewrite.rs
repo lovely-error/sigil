@@ -976,11 +976,52 @@ pub enum PatUnify {
     Ambiguous,
 }
 
-/// Unify two `Pat`s over a shared variable space `0..total_vars`.
+/// Unify two `Pat`s over a shared variable space `0..total_vars` at root depth.
 pub fn unify_pats(p1: &Pat, p2: &Pat, total_vars: usize) -> PatUnify {
+    unify_pats_nested(p1, p2, total_vars, total_vars, 0)
+}
+
+/// Unify `inner_pat` (pattern variables `0..inner_arity`, closed at root) against
+/// `outer_sub` (a subterm of an outer LHS sitting under `outer_bdepth` enclosing
+/// binders, whose pattern variables are `inner_arity..total_vars`).
+///
+/// Enclosing outer locals (`Pat::Local(ix)` with `ix >= bdepth` at internal
+/// depth `bdepth`) may be captured by inner variables (`< inner_arity`) because
+/// `inner` executes *inside* `outer`'s binders at runtime, whereas outer
+/// variables (`>= inner_arity`) may never capture any local.
+pub fn unify_pats_nested(
+    inner_pat: &Pat,
+    outer_sub: &Pat,
+    total_vars: usize,
+    inner_arity: usize,
+    outer_bdepth: usize,
+) -> PatUnify {
     let mut subst = vec![None; total_vars];
-    match unify_pat_in(p1, p2, &mut subst, 0, 0) {
-        UnifyStep::Ok => PatUnify::Unified(subst),
+    let step = unify_pat_in(
+        inner_pat,
+        outer_sub,
+        &mut subst,
+        0,
+        0,
+        inner_arity,
+        outer_bdepth,
+    );
+    match step {
+        UnifyStep::Ok => {
+            // Post-check: no outer variable (`>= inner_arity`) may transitively
+            // resolve to a term containing a free local (escaping `outer`'s binders).
+            if outer_bdepth > 0 {
+                for w in inner_arity..total_vars {
+                    if subst[w].is_some() {
+                        let resolved = apply_pat_subst_shifted(&Pat::Var(w), &subst, 0);
+                        if has_free_local(&resolved, 0) {
+                            return PatUnify::NoOverlap;
+                        }
+                    }
+                }
+            }
+            PatUnify::Unified(subst)
+        }
         UnifyStep::Fail => PatUnify::NoOverlap,
         UnifyStep::Ambiguous => PatUnify::Ambiguous,
     }
@@ -993,16 +1034,101 @@ enum UnifyStep {
     Ambiguous,
 }
 
-fn resolve_pat_var(p: &Pat, subst: &[Option<Pat>]) -> Pat {
+/// Shift all `Pat::Local(ix)` with `ix >= cutoff` by `delta`.
+pub fn shift_pat_locals(p: &Pat, cutoff: usize, delta: isize) -> Pat {
+    if delta == 0 {
+        return p.clone();
+    }
+    match p {
+        Pat::Local(ix) => {
+            if *ix >= cutoff {
+                Pat::Local((*ix as isize + delta) as usize)
+            } else {
+                Pat::Local(*ix)
+            }
+        }
+        Pat::Wild {
+            allowed_locals,
+            orig,
+        } => Pat::Wild {
+            allowed_locals: allowed_locals.clone(),
+            orig: Box::new(shift_pat_locals(orig, cutoff, delta)),
+        },
+        Pat::Var(_) | Pat::Sort(_) | Pat::Prim(_) => p.clone(),
+        Pat::Pi { dom, cod } => Pat::Pi {
+            dom: Box::new(shift_pat_locals(dom, cutoff, delta)),
+            cod: Box::new(shift_pat_locals(cod, cutoff + 1, delta)),
+        },
+        Pat::Sigma { dom, cod } => Pat::Sigma {
+            dom: Box::new(shift_pat_locals(dom, cutoff, delta)),
+            cod: Box::new(shift_pat_locals(cod, cutoff + 1, delta)),
+        },
+        Pat::Lam(b) => Pat::Lam(Box::new(shift_pat_locals(b, cutoff + 1, delta))),
+        Pat::Pair(a, b) => Pat::Pair(
+            Box::new(shift_pat_locals(a, cutoff, delta)),
+            Box::new(shift_pat_locals(b, cutoff, delta)),
+        ),
+        Pat::Fst(a) => Pat::Fst(Box::new(shift_pat_locals(a, cutoff, delta))),
+        Pat::Snd(a) => Pat::Snd(Box::new(shift_pat_locals(a, cutoff, delta))),
+        Pat::Either(a, b) => Pat::Either(
+            Box::new(shift_pat_locals(a, cutoff, delta)),
+            Box::new(shift_pat_locals(b, cutoff, delta)),
+        ),
+        Pat::Inl(a) => Pat::Inl(Box::new(shift_pat_locals(a, cutoff, delta))),
+        Pat::Inr(a) => Pat::Inr(Box::new(shift_pat_locals(a, cutoff, delta))),
+        Pat::Quotient(a, r) => Pat::Quotient(
+            Box::new(shift_pat_locals(a, cutoff, delta)),
+            Box::new(shift_pat_locals(r, cutoff, delta)),
+        ),
+        Pat::QuotMk(a) => Pat::QuotMk(Box::new(shift_pat_locals(a, cutoff, delta))),
+        Pat::App(f, a) => Pat::App(
+            Box::new(shift_pat_locals(f, cutoff, delta)),
+            Box::new(shift_pat_locals(a, cutoff, delta)),
+        ),
+    }
+}
+
+/// Whether `p` contains a free local index strictly bound *inside* the current
+/// unified subterm (`cutoff <= ix < cutoff + bdepth`, or any `ix >= cutoff`
+/// when `outer_bdepth == 0`).
+fn has_internal_free_local(p: &Pat, cutoff: usize, bdepth: usize, outer_bdepth: usize) -> bool {
+    match p {
+        Pat::Local(ix) => {
+            *ix >= cutoff && (outer_bdepth == 0 || *ix < cutoff + bdepth)
+        }
+        Pat::Wild { orig, .. } => has_internal_free_local(orig, cutoff, bdepth, outer_bdepth),
+        Pat::Var(_) | Pat::Sort(_) | Pat::Prim(_) => false,
+        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
+            has_internal_free_local(dom, cutoff, bdepth, outer_bdepth)
+                || has_internal_free_local(cod, cutoff + 1, bdepth, outer_bdepth)
+        }
+        Pat::Lam(b) => has_internal_free_local(b, cutoff + 1, bdepth, outer_bdepth),
+        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) | Pat::App(a, b) => {
+            has_internal_free_local(a, cutoff, bdepth, outer_bdepth)
+                || has_internal_free_local(b, cutoff, bdepth, outer_bdepth)
+        }
+        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) => {
+            has_internal_free_local(a, cutoff, bdepth, outer_bdepth)
+        }
+    }
+}
+
+fn resolve_pat_var(p: &Pat, subst: &[Option<Pat>], bdepth: usize) -> Pat {
     let mut cur = p.clone();
+    let mut resolved_from_subst = false;
     while let Pat::Var(v) = cur {
         if let Some(Some(next)) = subst.get(v) {
             cur = next.clone();
+            resolved_from_subst = true;
         } else {
             break;
         }
     }
-    cur
+    if resolved_from_subst && bdepth > 0 {
+        shift_pat_locals(&cur, 0, bdepth as isize)
+    } else {
+        cur
+    }
 }
 
 fn occurs_pat_var(v: usize, p: &Pat, subst: &[Option<Pat>]) -> bool {
@@ -1031,10 +1157,17 @@ fn occurs_pat_var(v: usize, p: &Pat, subst: &[Option<Pat>]) -> bool {
 
 /// Apply a `Pat` substitution (returned by `unify_pats`) to a `Pat`.
 pub fn apply_pat_subst(p: &Pat, subst: &[Option<Pat>]) -> Pat {
+    apply_pat_subst_shifted(p, subst, 0)
+}
+
+/// Apply a `Pat` substitution while shifting any enclosing `Pat::Local`s inside
+/// substituted values by the binder depth `bdepth` accumulated within `p`.
+pub fn apply_pat_subst_shifted(p: &Pat, subst: &[Option<Pat>], bdepth: usize) -> Pat {
     match p {
         Pat::Var(v) => {
             if let Some(Some(t)) = subst.get(*v) {
-                apply_pat_subst(t, subst)
+                let resolved = apply_pat_subst_shifted(t, subst, 0);
+                shift_pat_locals(&resolved, 0, bdepth as isize)
             } else {
                 Pat::Var(*v)
             }
@@ -1044,40 +1177,40 @@ pub fn apply_pat_subst(p: &Pat, subst: &[Option<Pat>]) -> Pat {
             orig,
         } => Pat::Wild {
             allowed_locals: allowed_locals.clone(),
-            orig: Box::new(apply_pat_subst(orig, subst)),
+            orig: Box::new(apply_pat_subst_shifted(orig, subst, bdepth)),
         },
         Pat::Local(ix) => Pat::Local(*ix),
         Pat::Sort(s) => Pat::Sort(*s),
         Pat::Prim(pr) => Pat::Prim(*pr),
         Pat::Pi { dom, cod } => Pat::Pi {
-            dom: Box::new(apply_pat_subst(dom, subst)),
-            cod: Box::new(apply_pat_subst(cod, subst)),
+            dom: Box::new(apply_pat_subst_shifted(dom, subst, bdepth)),
+            cod: Box::new(apply_pat_subst_shifted(cod, subst, bdepth + 1)),
         },
         Pat::Sigma { dom, cod } => Pat::Sigma {
-            dom: Box::new(apply_pat_subst(dom, subst)),
-            cod: Box::new(apply_pat_subst(cod, subst)),
+            dom: Box::new(apply_pat_subst_shifted(dom, subst, bdepth)),
+            cod: Box::new(apply_pat_subst_shifted(cod, subst, bdepth + 1)),
         },
         Pat::Pair(a, b) => Pat::Pair(
-            Box::new(apply_pat_subst(a, subst)),
-            Box::new(apply_pat_subst(b, subst)),
+            Box::new(apply_pat_subst_shifted(a, subst, bdepth)),
+            Box::new(apply_pat_subst_shifted(b, subst, bdepth)),
         ),
-        Pat::Fst(a) => Pat::Fst(Box::new(apply_pat_subst(a, subst))),
-        Pat::Snd(a) => Pat::Snd(Box::new(apply_pat_subst(a, subst))),
+        Pat::Fst(a) => Pat::Fst(Box::new(apply_pat_subst_shifted(a, subst, bdepth))),
+        Pat::Snd(a) => Pat::Snd(Box::new(apply_pat_subst_shifted(a, subst, bdepth))),
         Pat::Either(a, b) => Pat::Either(
-            Box::new(apply_pat_subst(a, subst)),
-            Box::new(apply_pat_subst(b, subst)),
+            Box::new(apply_pat_subst_shifted(a, subst, bdepth)),
+            Box::new(apply_pat_subst_shifted(b, subst, bdepth)),
         ),
-        Pat::Inl(a) => Pat::Inl(Box::new(apply_pat_subst(a, subst))),
-        Pat::Inr(b) => Pat::Inr(Box::new(apply_pat_subst(b, subst))),
+        Pat::Inl(a) => Pat::Inl(Box::new(apply_pat_subst_shifted(a, subst, bdepth))),
+        Pat::Inr(b) => Pat::Inr(Box::new(apply_pat_subst_shifted(b, subst, bdepth))),
         Pat::Quotient(a, r) => Pat::Quotient(
-            Box::new(apply_pat_subst(a, subst)),
-            Box::new(apply_pat_subst(r, subst)),
+            Box::new(apply_pat_subst_shifted(a, subst, bdepth)),
+            Box::new(apply_pat_subst_shifted(r, subst, bdepth)),
         ),
-        Pat::QuotMk(a) => Pat::QuotMk(Box::new(apply_pat_subst(a, subst))),
-        Pat::Lam(b) => Pat::Lam(Box::new(apply_pat_subst(b, subst))),
+        Pat::QuotMk(a) => Pat::QuotMk(Box::new(apply_pat_subst_shifted(a, subst, bdepth))),
+        Pat::Lam(b) => Pat::Lam(Box::new(apply_pat_subst_shifted(b, subst, bdepth + 1))),
         Pat::App(f, a) => Pat::App(
-            Box::new(apply_pat_subst(f, subst)),
-            Box::new(apply_pat_subst(a, subst)),
+            Box::new(apply_pat_subst_shifted(f, subst, bdepth)),
+            Box::new(apply_pat_subst_shifted(a, subst, bdepth)),
         ),
     }
 }
@@ -1142,17 +1275,27 @@ fn unify_miller_with_body(
     subst: &mut [Option<Pat>],
     depth: usize,
     bdepth: usize,
+    inner_arity: usize,
+    outer_bdepth: usize,
 ) -> UnifyStep {
     if pat_contains_wild(body) || has_free_local(body, 1) {
         return UnifyStep::Ambiguous;
     }
     let lam = Pat::Lam(Box::new(body.clone()));
-    if let Pat::Var(rv) = resolve_pat_var(&Pat::Var(v), subst) {
+    if let Pat::Var(rv) = resolve_pat_var(&Pat::Var(v), subst, bdepth) {
         if occurs_pat_var(rv, &lam, subst) {
             return UnifyStep::Ambiguous;
         }
     }
-    unify_pat_in(&Pat::Var(v), &lam, subst, depth + 1, bdepth)
+    unify_pat_in(
+        &Pat::Var(v),
+        &lam,
+        subst,
+        depth + 1,
+        bdepth,
+        inner_arity,
+        outer_bdepth,
+    )
 }
 
 fn unify_binder_body(
@@ -1161,14 +1304,65 @@ fn unify_binder_body(
     subst: &mut [Option<Pat>],
     depth: usize,
     bdepth: usize,
+    inner_arity: usize,
+    outer_bdepth: usize,
 ) -> UnifyStep {
     match (is_unary_miller_var(b1), is_unary_miller_var(b2)) {
-        (Some(v1), Some(v2)) => {
-            unify_pat_in(&Pat::Var(v1), &Pat::Var(v2), subst, depth + 1, bdepth)
+        (Some(v1), Some(v2)) => unify_pat_in(
+            &Pat::Var(v1),
+            &Pat::Var(v2),
+            subst,
+            depth + 1,
+            bdepth,
+            inner_arity,
+            outer_bdepth,
+        ),
+        (Some(v1), None) => {
+            unify_miller_with_body(v1, b2, subst, depth, bdepth, inner_arity, outer_bdepth)
         }
-        (Some(v1), None) => unify_miller_with_body(v1, b2, subst, depth, bdepth),
-        (None, Some(v2)) => unify_miller_with_body(v2, b1, subst, depth, bdepth),
-        (None, None) => unify_pat_in(b1, b2, subst, depth + 1, bdepth + 1),
+        (None, Some(v2)) => {
+            unify_miller_with_body(v2, b1, subst, depth, bdepth, inner_arity, outer_bdepth)
+        }
+        (None, None) => unify_pat_in(
+            b1,
+            b2,
+            subst,
+            depth + 1,
+            bdepth + 1,
+            inner_arity,
+            outer_bdepth,
+        ),
+    }
+}
+
+fn bind_pat_var(
+    v: usize,
+    other: &Pat,
+    subst: &mut [Option<Pat>],
+    bdepth: usize,
+    inner_arity: usize,
+    outer_bdepth: usize,
+) -> UnifyStep {
+    if occurs_pat_var(v, other, subst) {
+        return UnifyStep::Fail;
+    }
+    if v < inner_arity {
+        if has_internal_free_local(other, 0, bdepth, outer_bdepth) {
+            return UnifyStep::Fail;
+        }
+        let stored = if bdepth > 0 {
+            shift_pat_locals(other, bdepth, -(bdepth as isize))
+        } else {
+            other.clone()
+        };
+        subst[v] = Some(stored);
+        UnifyStep::Ok
+    } else {
+        if has_free_local(other, 0) {
+            return UnifyStep::Fail;
+        }
+        subst[v] = Some(other.clone());
+        UnifyStep::Ok
     }
 }
 
@@ -1178,9 +1372,11 @@ fn unify_pat_in(
     subst: &mut [Option<Pat>],
     depth: usize,
     bdepth: usize,
+    inner_arity: usize,
+    outer_bdepth: usize,
 ) -> UnifyStep {
-    let a = resolve_pat_var(p1, subst);
-    let b = resolve_pat_var(p2, subst);
+    let a = resolve_pat_var(p1, subst, bdepth);
+    let b = resolve_pat_var(p2, subst, bdepth);
     match (&a, &b) {
         // Conservative fail-closed guard for any remaining unary Miller pattern
         // `App(Var(v), Local(0))` against ANY pattern (including `Pat::Var` and
@@ -1202,7 +1398,7 @@ fn unify_pat_in(
             {
                 return UnifyStep::Fail;
             }
-            unify_pat_in(o1, o2, subst, depth, bdepth)
+            unify_pat_in(o1, o2, subst, depth, bdepth, inner_arity, outer_bdepth)
         }
         (
             Pat::Wild {
@@ -1214,7 +1410,7 @@ fn unify_pat_in(
             if !pat_only_uses_allowed_locals(other, bdepth, 0, allowed_locals) {
                 return UnifyStep::Fail;
             }
-            unify_pat_in(orig, other, subst, depth, bdepth)
+            unify_pat_in(orig, other, subst, depth, bdepth, inner_arity, outer_bdepth)
         }
         (
             other,
@@ -1226,24 +1422,19 @@ fn unify_pat_in(
             if !pat_only_uses_allowed_locals(other, bdepth, 0, allowed_locals) {
                 return UnifyStep::Fail;
             }
-            unify_pat_in(other, orig, subst, depth, bdepth)
+            unify_pat_in(other, orig, subst, depth, bdepth, inner_arity, outer_bdepth)
         }
         (Pat::Var(v1), Pat::Var(v2)) if v1 == v2 => UnifyStep::Ok,
+        // Always bind an inner var (`< inner_arity`) to an outer var (`>= inner_arity`)
+        // so outer vars never transitively absorb enclosing outer locals.
+        (Pat::Var(v1), Pat::Var(v2)) if *v1 >= inner_arity && *v2 < inner_arity => {
+            bind_pat_var(*v2, &Pat::Var(*v1), subst, bdepth, inner_arity, outer_bdepth)
+        }
         (Pat::Var(v), other) => {
-            if occurs_pat_var(*v, other, subst) || has_free_local(other, 0) {
-                UnifyStep::Fail
-            } else {
-                subst[*v] = Some(other.clone());
-                UnifyStep::Ok
-            }
+            bind_pat_var(*v, other, subst, bdepth, inner_arity, outer_bdepth)
         }
         (other, Pat::Var(v)) => {
-            if occurs_pat_var(*v, other, subst) || has_free_local(other, 0) {
-                UnifyStep::Fail
-            } else {
-                subst[*v] = Some(other.clone());
-                UnifyStep::Ok
-            }
+            bind_pat_var(*v, other, subst, bdepth, inner_arity, outer_bdepth)
         }
         (Pat::Local(i), Pat::Local(j)) => {
             if i == j {
@@ -1273,8 +1464,10 @@ fn unify_pat_in(
         },
         (Pat::Pi { dom: d1, cod: c1 }, Pat::Pi { dom: d2, cod: c2 })
         | (Pat::Sigma { dom: d1, cod: c1 }, Pat::Sigma { dom: d2, cod: c2 }) => {
-            match unify_pat_in(d1, d2, subst, depth + 1, bdepth) {
-                UnifyStep::Ok => unify_binder_body(c1, c2, subst, depth, bdepth),
+            match unify_pat_in(d1, d2, subst, depth + 1, bdepth, inner_arity, outer_bdepth) {
+                UnifyStep::Ok => {
+                    unify_binder_body(c1, c2, subst, depth, bdepth, inner_arity, outer_bdepth)
+                }
                 other => other,
             }
         }
@@ -1282,8 +1475,10 @@ fn unify_pat_in(
         | (Pat::Either(a1, b1), Pat::Either(a2, b2))
         | (Pat::Quotient(a1, b1), Pat::Quotient(a2, b2))
         | (Pat::App(a1, b1), Pat::App(a2, b2)) => {
-            match unify_pat_in(a1, a2, subst, depth + 1, bdepth) {
-                UnifyStep::Ok => unify_pat_in(b1, b2, subst, depth + 1, bdepth),
+            match unify_pat_in(a1, a2, subst, depth + 1, bdepth, inner_arity, outer_bdepth) {
+                UnifyStep::Ok => {
+                    unify_pat_in(b1, b2, subst, depth + 1, bdepth, inner_arity, outer_bdepth)
+                }
                 other => other,
             }
         }
@@ -1291,8 +1486,12 @@ fn unify_pat_in(
         | (Pat::Snd(x), Pat::Snd(y))
         | (Pat::Inl(x), Pat::Inl(y))
         | (Pat::Inr(x), Pat::Inr(y))
-        | (Pat::QuotMk(x), Pat::QuotMk(y)) => unify_pat_in(x, y, subst, depth + 1, bdepth),
-        (Pat::Lam(x), Pat::Lam(y)) => unify_binder_body(x, y, subst, depth, bdepth),
+        | (Pat::QuotMk(x), Pat::QuotMk(y)) => {
+            unify_pat_in(x, y, subst, depth + 1, bdepth, inner_arity, outer_bdepth)
+        }
+        (Pat::Lam(x), Pat::Lam(y)) => {
+            unify_binder_body(x, y, subst, depth, bdepth, inner_arity, outer_bdepth)
+        }
         // Conservative fail-closed guard for η-overlap between a lambda and a callable neutral
         // inside already-matched compound heads (`depth > 0`); at root `depth == 0`, a rule LHS
         // is never a `Lam` so a `Lam` subterm cannot match a rule root.

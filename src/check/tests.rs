@@ -3791,3 +3791,61 @@ fn rewrite_gate3b_catches_unary_miller_vs_var_overlap() {
     ));
     assert_eq!(c_join.rewrite_rules().len(), 2);
 }
+
+#[test]
+fn rewrite_gate3b_binder_aware_overlaps_under_pat_local() {
+    // Regression for Issue #3 (Option 3B): `r_outer` contains `bnot4 y` under a
+    // lambda binder (`Pat::Local(0)`), while `r_inner` rewrites `bnot4 y ~> bnot2 y`.
+    // Previously Gate 3B returned `NoOverlap` on `Pat::Local(0)`, letting `r_inner`
+    // silently shadow `r_outer` and break δ-subject-reduction.
+    let base = format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot4 : Bool -> Bool = \b. bnot2 (bnot2 b);
+
+        def r_inner : (y : Bool) -> path Bool (bnot4 y) (bnot2 y) =
+          \y. either_rect Unit Unit (\b. path Bool (bnot4 b) (bnot2 b))
+            (\_. id_path Bool btrue) (\_. id_path Bool bfalse) y;
+
+        def r_outer : (g : Unit -> Bool -> Bool) -> (b : Bool) ->
+          path (Bool -> Bool)
+            (either_rect Unit Unit (\_. Bool -> Bool) (\_ y. bnot4 y) g (bnot2 b))
+            (either_rect Unit Unit (\_. Bool -> Bool) (\_ y. bnot4 y) g b) =
+          \g b. either_rect Unit Unit
+            (\x. path (Bool -> Bool)
+              (either_rect Unit Unit (\_. Bool -> Bool) (\_ y. bnot4 y) g (bnot2 x))
+              (either_rect Unit Unit (\_. Bool -> Bool) (\_ y. bnot4 y) g x))
+            (\_. id_path (Bool -> Bool) (\y. bnot4 y))
+            (\_. id_path (Bool -> Bool) (g ()))
+            b;
+        "#
+    );
+
+    // Non-joinable binder-nested overlap: `r_inner` must be rejected by Gate 3B.
+    let c_rej =
+        check_program(&format!("{base}\nrewrite r_outer;\nrewrite r_inner;")).expect("must parse");
+    assert!(c_rej.decls.iter().all(|d| d.ok));
+    assert!(c_rej.rewrites[0].outcome.is_ok());
+    assert!(
+        matches!(
+            c_rej.rewrites[1].outcome,
+            Err(RewriteReject::NonJoinableRuleCp { .. })
+        ),
+        "expected NonJoinableRuleCp for binder-nested overlap, got {:?}",
+        c_rej.rewrites[1].outcome
+    );
+
+    // Joinable binder-nested overlap (Option 3B precision): when `r_join` reduces
+    // `bnot2 y ~> y`, both branches (`r_outer` at root vs `r_join` inside `\y. bnot4 y`)
+    // normalize to `either_rect ... (\_ y. y) g b`, so both rules are cleanly admitted!
+    let c_join = ok(&format!(
+        r#"{base}
+        def r_join : (y : Bool) -> path Bool (bnot2 y) y =
+          \y. either_rect Unit Unit (\b. path Bool (bnot2 b) b)
+            (\_. id_path Bool btrue) (\_. id_path Bool bfalse) y;
+        rewrite r_outer;
+        rewrite r_join;
+        "#
+    ));
+    assert_eq!(c_join.rewrite_rules().len(), 2);
+}
