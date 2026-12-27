@@ -1627,6 +1627,17 @@ fn infer_sort_value_accepts_pair_type_projections() {
 }
 
 #[test]
+fn fast_sort_inference_preserves_cumulativity_and_aliased_w() {
+    // A small type annotated at a larger sort (`Type0`) must still unfold
+    // to `*` when checked in `*` (bottom-sort fast path only fires on `*`).
+    ok("def SmallInBig : Type0 = Unit; def ok_small : * = SmallInBig;");
+    // An aliased `W` whose Pi codomain is `Type(?m)` still computes tight
+    // `W A B` sorts (accepting `*` for small args, rejecting `*` for `* : Type0`).
+    ok("def MyW : (A:Type) -> (A -> Type) -> Type = W; def ok_myw : * = MyW Unit (\\_. Void);");
+    fails("def MyW : (A:Type) -> (A -> Type) -> Type = W; def bad_myw : * = MyW * (\\_. Void);");
+}
+
+#[test]
 fn unit_eta_no_spurious_universe_cycle() {
     // Failed structural conversion before Unit-eta must roll back any
     // universe constraints pushed on the failed branch.

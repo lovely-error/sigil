@@ -124,7 +124,170 @@ impl Checker {
         }
     }
 
+    /// Synthesize the type of an already-checked, meta-free `Value` directly
+    /// without quoting or re-checking arguments. Returns `Ok(None)` when the
+    /// value is a metavariable or a non-neutral/check-only form so callers
+    /// can fall back to `norm_head` or `quote` + `infer`.
+    fn infer_value_type(
+        &mut self,
+        v: &Value,
+        ctx: &Ctx,
+    ) -> Result<Option<Value>, CheckError> {
+        match v {
+            Value::Var(l) => {
+                if *l >= ctx.len() {
+                    return Err(CheckError::new(format!(
+                        "stuck level {l} beyond context {}",
+                        ctx.len()
+                    )));
+                }
+                let ty = ctx.types[*l]
+                    .clone()
+                    .ok_or_else(|| CheckError::new(format!("untyped variable at level {l}")))?;
+                Ok(Some(ty))
+            }
+            Value::Global(g, inst) => {
+                self.instantiate_global_constraints(*g, inst)?;
+                let scheme = self.gschemes.get(*g).expect("validated above");
+                let ty = self
+                    .gtypes
+                    .get(*g)
+                    .and_then(|o| o.as_ref())
+                    .ok_or_else(|| CheckError::new(format!("unknown global g{g}")))?;
+                if scheme.vars.is_empty() {
+                    Ok(Some(ty.clone()))
+                } else {
+                    let map: HashMap<u32, Level> = scheme
+                        .vars
+                        .iter()
+                        .copied()
+                        .zip(inst.iter().copied())
+                        .collect();
+                    Ok(Some(subst_level_value(ty, &map)))
+                }
+            }
+            Value::Prim(Prim::Void | Prim::Unit) => Ok(Some(Value::Sort(Sort::Star))),
+            Value::Prim(Prim::Pt) => Ok(Some(Value::Prim(Prim::Unit))),
+            Value::Prim(Prim::W) => Ok(Some(self.w_type()?)),
+            Value::Prim(p) => Ok(Some(
+                eval_prim_type(*p, &mut || {
+                    Core::Sort(Sort::Type(self.levels.fresh_level()))
+                })
+                .expect("callable primitive constant has a type")?,
+            )),
+            Value::Fst(p) => {
+                let Some(pty) = self.infer_value_type(p, ctx)? else {
+                    return Ok(None);
+                };
+                let mut fuel = FUEL_LIMIT;
+                match self.norm_head(&pty, ctx, &mut fuel)? {
+                    Value::Sigma { dom, .. } => Ok(Some(*dom)),
+                    _ => Ok(None),
+                }
+            }
+            Value::Snd(p) => {
+                let Some(pty) = self.infer_value_type(p, ctx)? else {
+                    return Ok(None);
+                };
+                let mut fuel = FUEL_LIMIT;
+                match self.norm_head(&pty, ctx, &mut fuel)? {
+                    Value::Sigma { cod, .. } => {
+                        let fst_p = match p.as_ref() {
+                            Value::Pair(a, _) => (**a).clone(),
+                            _ => Value::Fst(p.clone()),
+                        };
+                        Ok(Some(self.apply_closure(&cod, fst_p)?))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Value::App(f, a) => {
+                // Direct `W A B` fast path: avoids minting throwaway `W` level variables.
+                if let Value::App(head, a_val) = f.as_ref() {
+                    if matches!(head.as_ref(), Value::Prim(Prim::W)) {
+                        return Ok(Some(Value::Sort(self.infer_w_value_sort(a_val, a, ctx)?)));
+                    }
+                }
+                let Some(fty) = self.infer_value_type(f, ctx)? else {
+                    return Ok(None);
+                };
+                let mut fuel = FUEL_LIMIT;
+                match self.norm_head(&fty, ctx, &mut fuel)? {
+                    Value::Pi { cod, .. } => {
+                        let fresh = Value::Var(ctx.len());
+                        let probe_cod = self.apply_closure(&cod, fresh)?;
+                        let mut fuel_c = FUEL_LIMIT;
+                        let probe_w = self.whnf(&probe_cod, &mut fuel_c)?;
+                        if matches!(probe_w, Value::Sort(Sort::Type(_)) | Value::Meta { .. }) {
+                            let mut fw = FUEL_LIMIT;
+                            if let Value::App(head, a_val) = self.whnf(f, &mut fw)? {
+                                let mut hf = FUEL_LIMIT;
+                                if matches!(self.whnf(&head, &mut hf)?, Value::Prim(Prim::W)) {
+                                    return Ok(Some(Value::Sort(
+                                        self.infer_w_value_sort(&a_val, a, ctx)?,
+                                    )));
+                                }
+                            }
+                        }
+                        Ok(Some(self.apply_closure(&cod, (**a).clone())?))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn infer_w_value_sort(
+        &mut self,
+        a_val: &Value,
+        b_val: &Value,
+        ctx: &Ctx,
+    ) -> Result<Sort, CheckError> {
+        let sort_a = self.infer_sort_value(a_val, ctx)?;
+        let mut ctx2 = ctx.clone();
+        let fresh_ix = ctx2.len();
+        let fresh_v = Value::Var(fresh_ix);
+        ctx2.push(a_val.clone(), fresh_v.clone());
+        let b_app = match b_val {
+            Value::Lam { body, .. } => self.apply_closure(body, fresh_v)?,
+            neutral => Value::App(Box::new(neutral.clone()), Box::new(fresh_v)),
+        };
+        let sort_b = self.infer_sort_value(&b_app, &ctx2)?;
+        Ok(self.predicative_max(&sort_a, &sort_b))
+    }
+
+    /// Bottom-sort short-circuit for already-checked, meta-free neutrals:
+    /// `*` is the unique minimum sort (and no `Sort` inhabits `*`), so when
+    /// value-level type synthesis directly yields `*`, no unfolding can
+    /// tighten the sort or reveal a `Sort` / non-type.
+    fn try_fast_star_sort(&mut self, v: &Value, ctx: &Ctx) -> Result<bool, CheckError> {
+        if !matches!(
+            v,
+            Value::Var(_)
+                | Value::Global(_, _)
+                | Value::App(_, _)
+                | Value::Fst(_)
+                | Value::Snd(_)
+        ) || (!self.metas.is_empty() && contains_meta(v))
+        {
+            return Ok(false);
+        }
+        let ckpt = self.ucheckpoint();
+        if let Some(tty) = self.infer_value_type(v, ctx)? {
+            let mut fuel = FUEL_LIMIT;
+            if matches!(self.norm_head(&tty, ctx, &mut fuel)?, Value::Sort(Sort::Star)) {
+                return Ok(true);
+            }
+        }
+        self.urollback(&ckpt);
+        Ok(false)
+    }
+
     pub(super) fn infer_sort_value(&mut self, v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
+        if self.try_fast_star_sort(v, ctx)? {
+            return Ok(Sort::Star);
+        }
         let mut fuel = FUEL_LIMIT;
         let w = self.norm_head(v, ctx, &mut fuel)?;
         match w {
@@ -178,9 +341,20 @@ impl Checker {
             | Value::Fst(_)
             | Value::Snd(_)
             | Value::Meta { .. } => {
-                let mut fuel2 = FUEL_LIMIT;
-                let c = self.quote(ctx.len(), &w, &mut fuel2)?;
-                let tty = self.infer(&c, ctx)?;
+                let tty = if !self.metas.is_empty() && contains_meta(&w) {
+                    let mut fuel2 = FUEL_LIMIT;
+                    let c = self.quote(ctx.len(), &w, &mut fuel2)?;
+                    self.infer(&c, ctx)?
+                } else {
+                    match self.infer_value_type(&w, ctx)? {
+                        Some(t) => t,
+                        None => {
+                            let mut fuel2 = FUEL_LIMIT;
+                            let c = self.quote(ctx.len(), &w, &mut fuel2)?;
+                            self.infer(&c, ctx)?
+                        }
+                    }
+                };
                 let mut fuel3 = FUEL_LIMIT;
                 match self.norm_head(&tty, ctx, &mut fuel3)? {
                     Value::Sort(s) => Ok(s),
@@ -212,6 +386,9 @@ impl Checker {
     }
 
     pub(super) fn is_type_value(&mut self, v: &Value, ctx: &Ctx) -> Result<Sort, CheckError> {
+        if self.try_fast_star_sort(v, ctx)? {
+            return Ok(Sort::Star);
+        }
         let mut fuel = FUEL_LIMIT;
         if let Ok(Value::Sort(s)) = self.norm_head(v, ctx, &mut fuel) {
             if let Sort::Type(Level::Const(n)) = s {
@@ -265,14 +442,19 @@ impl Checker {
         a_v: &Value,
         ctx: &Ctx,
     ) -> Result<Sort, CheckError> {
-        let rel_ty = self.quot_rel_type(a_v);
-        let mut fq = FUEL_LIMIT;
-        let r_c = self.quote(ctx.len(), r_v, &mut fq)?;
-        self.check(&r_c, &rel_ty, ctx).map_err(|e| {
-            CheckError::new(format!(
-                "quotient relation must be a binary family on the carrier (R : A -> A -> Type _): {e}"
-            ))
-        })?;
+        // Syntactic `check_quot_rel` in `check_ty` already validated `R` on
+        // syntax before evaluation. Only fall back to quote+check when `r_v`
+        // contains an unsolved metavariable that may need constraint solving.
+        if !self.metas.is_empty() && contains_meta(r_v) {
+            let rel_ty = self.quot_rel_type(a_v);
+            let mut fq = FUEL_LIMIT;
+            let r_c = self.quote(ctx.len(), r_v, &mut fq)?;
+            self.check(&r_c, &rel_ty, ctx).map_err(|e| {
+                CheckError::new(format!(
+                    "quotient relation must be a binary family on the carrier (R : A -> A -> Type _): {e}"
+                ))
+            })?;
+        }
         // Level: sort of `R x y` for fresh `x1, x2 : A`.
         let mut ctx2 = ctx.clone();
         let x1 = Value::Var(ctx2.len());
@@ -570,14 +752,14 @@ impl Checker {
                 let w = self.norm_head(&fty, ctx, &mut fuel)?;
                 match w {
                     Value::Pi { dom, cod, .. } => {
-                        // Full `W A B` spine: only check if `f`'s codomain can be a `Sort`
-                        // (`W A : (B : A -> Type(?b)) -> Type(?m)`), avoiding unfolding
-                        // ordinary term/proof functions on every application.
+                        // Full `W A B` spine: `W A` always lands in `Type(?m)` (never `*`),
+                        // so only probe when `f`'s codomain is `Sort::Type(_)` or a `Meta`,
+                        // avoiding unfolding `*`-valued families on every application.
                         let fresh = Value::Var(ctx.len());
                         let probe_cod = self.apply_closure(&cod, fresh)?;
                         let mut fuel_c = FUEL_LIMIT;
                         let probe_w = self.whnf(&probe_cod, &mut fuel_c)?;
-                        if matches!(probe_w, Value::Sort(_) | Value::Meta { .. }) {
+                        if matches!(probe_w, Value::Sort(Sort::Type(_)) | Value::Meta { .. }) {
                             if let Some(ty) = self.infer_w_app(f, a, ctx)? {
                                 return Ok(ty);
                             }
