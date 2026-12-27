@@ -18,7 +18,8 @@ use crate::meta::free_levels_value;
 /// Dispatch head for a fully-normalized, non-variable neutral LHS pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RewriteHead {
-    /// Spine `Prim(p) a_1 ... a_k` (`k >= 1`) for an eliminator or stuck primitive.
+    /// Spine `Prim(p) a_1 ... a_k` (`k >= prim_min_lhs_arity(p)`) for an
+    /// eliminator (with scrutinee exposed) or stuck axiom.
     Prim(Prim),
     /// Outermost `Fst(e)`.
     Fst,
@@ -42,6 +43,18 @@ pub fn is_admissible_prim_head(p: Prim) -> bool {
             | Prim::Absurd
             | Prim::QuotSound
     )
+}
+
+/// Minimum spine arity required for an admissible primitive LHS head so every
+/// eliminator exposes its scrutinee to Gate 3A iota-critical-pair checking.
+pub fn prim_min_lhs_arity(p: Prim) -> usize {
+    match p {
+        Prim::Absurd => 2,
+        Prim::UnitRect => 3,
+        Prim::SigRect | Prim::WRect | Prim::QuotSound => 5,
+        Prim::EitherRect | Prim::QuotLift | Prim::QuotInd => 6,
+        _ => usize::MAX,
+    }
 }
 
 /// Reason a single orientation (`l ⇝ r` or `r ⇝ l`) was rejected.
@@ -472,7 +485,9 @@ pub fn classify_lhs_head(lhs: &Pat) -> Option<(RewriteHead, usize)> {
         Pat::App(_, _) => {
             let (base, args) = lhs.flatten_app();
             match base {
-                Pat::Prim(p) if is_admissible_prim_head(*p) && !args.is_empty() => {
+                Pat::Prim(p)
+                    if is_admissible_prim_head(*p) && args.len() >= prim_min_lhs_arity(*p) =>
+                {
                     Some((RewriteHead::Prim(*p), args.len()))
                 }
                 Pat::Fst(_) | Pat::Snd(_) if !args.is_empty() => {

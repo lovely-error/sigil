@@ -3571,3 +3571,89 @@ fn w_app_respects_declared_domain_codomain_and_ascriptions() {
         def ok2 : Type0 = w2 (\_. Unit);
     "#);
 }
+
+#[test]
+fn rewrite_rejects_partial_eliminator_lhs_head() {
+    use crate::core::DirectionReject;
+
+    let fext_prelude = format!(
+        r#"{RW_PRELUDE}
+        def PEq : (A:*) -> (B:*) -> ((A -> B) -> (A -> B) -> *) =
+          \A B f g. (x:A) -> path B (f x) (g x);
+        def ExtEqFun : (A:*) -> (B:*) -> * = \A B. Quot (A -> B) (PEq A B);
+        def ext_fun_app : (A:*) -> (B:*) -> ExtEqFun A B -> A -> B =
+          \A B q x. quot_lift (A -> B) (PEq A B) B (\f. f x) (\f g pw. pw x) q;
+        def fext : (A:*) -> (B:*) -> (f:A -> B) -> (g:A -> B) -> ((x:A) -> path B (f x) (g x)) -> path (A -> B) f g =
+          \A B f g p. path_subst (ExtEqFun A B) (quot_mk f : ExtEqFun A B) (quot_mk g : ExtEqFun A B)
+            (quot_sound (A -> B) (PEq A B) f g p)
+            (\c. path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)) (ext_fun_app A B c))
+            (id_path (A -> B) (ext_fun_app A B (quot_mk f : ExtEqFun A B)));
+        "#
+    );
+
+    // 1. Partial `unit_rect` (2 args < 3) theorem typechecks cleanly, but
+    //    `rewrite` must reject it as an invalid (under-applied) head rather than
+    //    skipping Gate 3A iota-critical-pair checking.
+    let c_unit = check_program(&format!(
+        r#"{fext_prelude}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot2_id : (b:Bool) -> path Bool (bnot2 b) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot2 x) x)
+                (\_. id_path Bool btrue) (\_. id_path Bool bfalse) b;
+        def u_partial : path (Unit -> Bool -> Bool) (unit_rect (\_. Bool -> Bool) bnot2) (\_ b. b) =
+          fext Unit (Bool -> Bool) (unit_rect (\_. Bool -> Bool) bnot2) (\_ b. b)
+            (\u. unit_rect (\x. path (Bool -> Bool) (unit_rect (\_. Bool -> Bool) bnot2 x) (\b. b))
+              (fext Bool Bool bnot2 (\b. b) bnot2_id)
+              u);
+        rewrite u_partial;
+        "#
+    ))
+    .expect("must parse");
+    assert!(
+        c_unit.decls.iter().all(|d| d.ok),
+        "theorem itself must check: {:?}",
+        c_unit.decls.iter().filter(|d| !d.ok).collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        c_unit.rewrites[0].outcome,
+        Err(RewriteReject::Unorientable {
+            fwd: DirectionReject::InvalidHead,
+            ..
+        })
+    ));
+
+    // 2. Partial `w_rect` (4 args < 5) theorem also typechecks cleanly, and
+    //    `rewrite` must reject it with `InvalidHead` (closing the partial-spine
+    //    bypass of `examples/fail_rewrite_iota_cp.sig`).
+    let c_w = check_program(&format!(
+        r#"{fext_prelude}
+        def WTree : * = W Bool (\_. Unit);
+        def w_step : (a:Bool) -> (Unit -> WTree) -> (Unit -> WTree) -> WTree =
+          \a f ih. sup Bool (\_. Unit) a ih;
+        def w_partial : WTree -> WTree = w_rect Bool (\_. Unit) (\_. WTree) w_step;
+        def w_id_eq : (w:WTree) -> path WTree (w_partial w) w =
+          \w. w_rect Bool (\_. Unit) (\x. path WTree (w_partial x) x)
+            (\a f ih. path_subst (Unit -> WTree) (\b. w_partial (f b)) f
+              (fext Unit WTree (\b. w_partial (f b)) f ih)
+              (\g. path WTree (sup Bool (\_. Unit) a (\b. w_partial (f b))) (sup Bool (\_. Unit) a g))
+              (id_path WTree (sup Bool (\_. Unit) a (\b. w_partial (f b)))))
+            w;
+        def w_partial_eq : path (WTree -> WTree) w_partial (\w. w) =
+          fext WTree WTree w_partial (\w. w) w_id_eq;
+        rewrite w_partial_eq;
+        "#
+    ))
+    .expect("must parse");
+    assert!(
+        c_w.decls.iter().all(|d| d.ok),
+        "theorem itself must check: {:?}",
+        c_w.decls.iter().filter(|d| !d.ok).collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        c_w.rewrites[0].outcome,
+        Err(RewriteReject::Unorientable {
+            fwd: DirectionReject::InvalidHead,
+            ..
+        })
+    ));
+}
