@@ -203,7 +203,9 @@ impl Checker {
                 }
             }
             Value::App(f, a) => {
-                // Direct `W A B` fast path: avoids minting throwaway `W` level variables.
+                // Direct canonical `W A B` fast path (already reduced to `Prim::W`):
+                // avoids minting throwaway `W` level variables without bypassing
+                // any outer alias's declared `Pi` type.
                 if let Value::App(head, a_val) = f.as_ref() {
                     if matches!(head.as_ref(), Value::Prim(Prim::W)) {
                         return Ok(Some(Value::Sort(self.infer_w_value_sort(a_val, a, ctx)?)));
@@ -214,24 +216,7 @@ impl Checker {
                 };
                 let mut fuel = FUEL_LIMIT;
                 match self.norm_head(&fty, ctx, &mut fuel)? {
-                    Value::Pi { cod, .. } => {
-                        let fresh = Value::Var(ctx.len());
-                        let probe_cod = self.apply_closure(&cod, fresh)?;
-                        let mut fuel_c = FUEL_LIMIT;
-                        let probe_w = self.whnf(&probe_cod, &mut fuel_c)?;
-                        if matches!(probe_w, Value::Sort(Sort::Type(_)) | Value::Meta { .. }) {
-                            let mut fw = FUEL_LIMIT;
-                            if let Value::App(head, a_val) = self.whnf(f, &mut fw)? {
-                                let mut hf = FUEL_LIMIT;
-                                if matches!(self.whnf(&head, &mut hf)?, Value::Prim(Prim::W)) {
-                                    return Ok(Some(Value::Sort(
-                                        self.infer_w_value_sort(&a_val, a, ctx)?,
-                                    )));
-                                }
-                            }
-                        }
-                        Ok(Some(self.apply_closure(&cod, (**a).clone())?))
-                    }
+                    Value::Pi { cod, .. } => Ok(Some(self.apply_closure(&cod, (**a).clone())?)),
                     _ => Ok(None),
                 }
             }
@@ -748,23 +733,19 @@ impl Checker {
                 }
             }
             Core::App(f, a) => {
+                // Syntactic full `W A B` formation: compute `predicative_max` directly
+                // only for bare `W A B`, never unfolding through global aliases, `let`
+                // bindings, or type ascriptions that may restrict `dom`/`cod`.
+                if let Core::App(head, a_core) = f.as_ref() {
+                    if matches!(head.as_ref(), Core::Prim(Prim::W)) {
+                        return self.infer_w_app(a_core, a, ctx);
+                    }
+                }
                 let fty = self.infer(f, ctx)?;
                 let mut fuel = FUEL_LIMIT;
                 let w = self.norm_head(&fty, ctx, &mut fuel)?;
                 match w {
                     Value::Pi { dom, cod, .. } => {
-                        // Full `W A B` spine: `W A` always lands in `Type(?m)` (never `*`),
-                        // so only probe when `f`'s codomain is `Sort::Type(_)` or a `Meta`,
-                        // avoiding unfolding `*`-valued families on every application.
-                        let fresh = Value::Var(ctx.len());
-                        let probe_cod = self.apply_closure(&cod, fresh)?;
-                        let mut fuel_c = FUEL_LIMIT;
-                        let probe_w = self.whnf(&probe_cod, &mut fuel_c)?;
-                        if matches!(probe_w, Value::Sort(Sort::Type(_)) | Value::Meta { .. }) {
-                            if let Some(ty) = self.infer_w_app(f, a, ctx)? {
-                                return Ok(ty);
-                            }
-                        }
                         self.check(a, &dom, ctx)?;
                         let av = self.eval(a, &ctx.values)?;
                         let cod_v = self.apply_closure(&cod, av)?;
@@ -883,33 +864,17 @@ impl Checker {
         }
     }
 
-    /// Result type of a complete `W A B` application: `Type(max(sort(A),
-    /// sort(B fresh)))` via `predicative_max` (computed when the actuals are
-    /// concrete, floating only under genuine ambiguity). Returns `None` for
-    /// non-`W` spines (including partial `W A`, which elaborates generically).
-    /// `A` was already validated by the inner application; `B` is checked
-    /// here against `(A -> Type(?b))` so its actual codomain bounds `?b`.
+    /// Result type of a syntactic `W A B` application: `predicative_max(sort(A),
+    /// sort(B fresh))` (computed when the actuals are concrete, floating only
+    /// under genuine ambiguity). Validates `A` as a type and checks `B` against
+    /// `(A -> Type(?b))` so its actual codomain bounds `?b`.
     pub(super) fn infer_w_app(
         &mut self,
-        f: &Core,
+        a_core: &Core,
         b_core: &Core,
         ctx: &Ctx,
-    ) -> Result<Option<Value>, CheckError> {
-        let fv = self.eval(f, &ctx.values)?;
-        let mut fuel = FUEL_LIMIT;
-        let hw = self.whnf(&fv, &mut fuel)?;
-        // Exactly one collected argument (`A`); head must be bare `W`
-        // (possibly global-aliased — unfolded above).
-        let a_val = match hw {
-            Value::App(head, a) => {
-                let mut hf = FUEL_LIMIT;
-                match self.whnf(&head, &mut hf)? {
-                    Value::Prim(Prim::W) => Arc::unwrap_or_clone(a),
-                    _ => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
-        };
+    ) -> Result<Value, CheckError> {
+        let a_val = self.check_ty(a_core, ctx)?;
         let sort_a = self.infer_sort_value(&a_val, ctx)?;
         let lb = self.fresh_level();
         let pi_b = Value::Pi {
@@ -930,7 +895,7 @@ impl Checker {
             neutral => Value::App(Arc::new(neutral), Arc::new(fresh)),
         };
         let sort_b = self.infer_sort_value(&b_app, &ctx2)?;
-        Ok(Some(Value::Sort(self.predicative_max(&sort_a, &sort_b))))
+        Ok(Value::Sort(self.predicative_max(&sort_a, &sort_b)))
     }
 
     // -- checking -----------------------------------------------------------

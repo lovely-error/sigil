@@ -3522,3 +3522,52 @@ fn rewrite_sort_family_guard_and_unconditional_classification() {
     assert_eq!(c_mono.rewrite_rules().len(), 1);
     assert!(c_mono.rewrite_rules()[0].is_unconditional());
 }
+
+#[test]
+fn w_app_respects_declared_domain_codomain_and_ascriptions() {
+    // Direct syntactic `W A B` still computes exact `predicative_max` sorts.
+    ok(r#"
+        def w_small_ok : * = W Unit (\_. Unit);
+        def w_large_ok : Type6 = W Unit (\_. Type5);
+        def w_nested_ok : * = W (W Unit (\_. Unit)) (\_. Unit);
+    "#);
+
+    // Global alias with narrowed domain `Unit -> *` must reject `\_. Type5`.
+    fails(
+        r#"
+        def w_small : (Unit -> *) -> Type0 = W Unit;
+        def bad_w_app : Type6 = w_small (\_. Type5);
+        "#,
+    );
+
+    // Explicit type ascription on `W Unit` must not be discarded by `infer_w_app`.
+    fails(r#"def bad_w_ann : Type6 = ((W Unit) : (Unit -> *) -> Type0) (\_. Type5);"#);
+
+    // Annotated `let` binding must enforce its declared domain just like lambda abstraction.
+    fails(
+        r#"
+        def bad_w_let : Type6 = let f : (Unit -> *) -> Type0 = W Unit in f (\_. Type5);
+        "#,
+    );
+
+    // Contravariant `Pi` domain `(Type5 -> *) -> Type1` on `W *` must reject `* -> *`.
+    fails(
+        r#"
+        def w_sub : (Type5 -> *) -> Type1 = W *;
+        def impred : * -> * = \A. (X : *) -> (A -> X) -> X;
+        def bad_dom_app : Type1 = w_sub impred;
+        "#,
+    );
+
+    // Definitionally equal `w1 = W Unit` and `w2 = \b. W Unit b` behave uniformly:
+    // neither can accept `\_. Type5` at `(Unit -> *) -> Type0`, and both accept `\_. Unit`.
+    ok(r#"
+        def path : (A : Type) -> A -> A -> * = \A x y. (P : A -> *) -> P x -> P y;
+        def id_path : (A : Type) -> (x : A) -> path A x x = \A x P px. px;
+        def w1 : (Unit -> *) -> Type0 = W Unit;
+        def w2 : (Unit -> *) -> Type0 = \b. W Unit b;
+        def eq_w1_w2 : path ((Unit -> *) -> Type0) w1 w2 = id_path ((Unit -> *) -> Type0) w1;
+        def ok1 : Type0 = w1 (\_. Unit);
+        def ok2 : Type0 = w2 (\_. Unit);
+    "#);
+}
