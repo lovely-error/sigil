@@ -839,6 +839,8 @@ fn rewrite_wild_scope_guard_and_miller_codomain() {
         spine_arity: 2,
         lhs,
         rhs: Core::Bound(0),
+        sort_guards: vec![],
+        wild_guards: vec![],
     });
 
     // Allowed: `\h. Var(0)` does not mention `h`.
@@ -901,6 +903,8 @@ fn rewrite_wild_scope_guard_and_miller_codomain() {
         spine_arity: 2,
         lhs: miller_lhs,
         rhs: miller_rhs,
+        sort_guards: vec![],
+        wild_guards: vec![],
     });
 
     // Non-dependent codomain `Unit -> Bool` (i.e. `B = \_. Bool`) matches and reduces to `Bool`.
@@ -968,6 +972,8 @@ fn rewrite_whnf_binder_scope_escape_and_meta_stuck() {
         spine_arity: 2,
         lhs,
         rhs,
+        sort_guards: vec![],
+        wild_guards: vec![],
     });
 
     // 1. Target `absurd (\_. Var(0)) Var(1)` matches and rewrites to `Var(0)`.
@@ -1048,4 +1054,78 @@ fn rewrite_whnf_binder_scope_escape_and_meta_stuck() {
         matches!(res4, Value::Prim(Prim::Pt)),
         "over-applied rule must reduce, got {res4:?}"
     );
+}
+
+#[test]
+fn rewrite_validate_direction_rejects_level_var_only_in_wild() {
+    use super::rewrite::{validate_direction_pat, DirectionReject, Pat};
+    use crate::levels::Level;
+
+    // LHS: `absurd .(Type(?0)) x` where `Level::Var(0)` only appears inside `Pat::Wild`,
+    // while RHS mentions `Type(?0)` directly.
+    let lhs_pat = Pat::App(
+        Box::new(Pat::App(
+            Box::new(Pat::Prim(Prim::Absurd)),
+            Box::new(Pat::Wild {
+                allowed_locals: vec![],
+                orig: Box::new(Pat::Sort(Sort::Type(Level::Var(0)))),
+            }),
+        )),
+        Box::new(Pat::Var(0)),
+    );
+    let lhs_core = Core::app(
+        Core::app(
+            Core::Prim(Prim::Absurd),
+            Core::Sort(Sort::Type(Level::Var(0))),
+        ),
+        Core::Bound(0),
+    );
+    let rhs_core = Core::Sort(Sort::Type(Level::Var(0)));
+    assert_eq!(
+        validate_direction_pat(lhs_pat, &lhs_core, &rhs_core, 1, &[0]).unwrap_err(),
+        DirectionReject::UnboundLevelVar(0)
+    );
+}
+
+#[test]
+fn rewrite_unify_pats_wild_wild_checks_orig_and_scope() {
+    use super::rewrite::{unify_pats, Pat, PatUnify};
+
+    // 1. Conflicting `orig` payloads inside `(Pat::Wild, Pat::Wild)` must fail to unify.
+    let w_unit = Pat::Wild {
+        allowed_locals: vec![],
+        orig: Box::new(Pat::Prim(Prim::Unit)),
+    };
+    let w_void = Pat::Wild {
+        allowed_locals: vec![],
+        orig: Box::new(Pat::Prim(Prim::Void)),
+    };
+    assert!(matches!(
+        unify_pats(&w_unit, &w_void, 0),
+        PatUnify::NoOverlap
+    ));
+
+    // 2. Compatible `orig` payloads unify pattern variables.
+    let w_var0 = Pat::Wild {
+        allowed_locals: vec![],
+        orig: Box::new(Pat::Var(0)),
+    };
+    match unify_pats(&w_var0, &w_unit, 1) {
+        PatUnify::Unified(subst) => assert_eq!(subst[0], Some(Pat::Prim(Prim::Unit))),
+        other => panic!("expected PatUnify::Unified, got {other:?}"),
+    }
+
+    // 3. Scope mismatch under a binder (`allowed_locals: []` vs `Local(0)`) must fail.
+    let lam_no_local = Pat::Lam(Box::new(Pat::Wild {
+        allowed_locals: vec![],
+        orig: Box::new(Pat::Var(0)),
+    }));
+    let lam_uses_local = Pat::Lam(Box::new(Pat::Wild {
+        allowed_locals: vec![0],
+        orig: Box::new(Pat::Local(0)),
+    }));
+    assert!(matches!(
+        unify_pats(&lam_no_local, &lam_uses_local, 1),
+        PatUnify::NoOverlap
+    ));
 }

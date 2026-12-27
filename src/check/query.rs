@@ -3,7 +3,9 @@
 //! all universe/meta state cleanly after every query.
 
 use super::{Checker, Ctx};
-use crate::core::{pretty_core_in_ctx, pretty_value_in_ctx, Core, Value, FUEL_LIMIT};
+use crate::core::{
+    pretty_core_in_ctx, pretty_value_in_ctx, quote_typed_m, Core, Value, FUEL_LIMIT,
+};
 use crate::meta::free_levels_value;
 use crate::parser::{parse_expr, SItem};
 
@@ -157,9 +159,18 @@ impl Checker {
                 let val = self.eval(&core, &ctx.values).map_err(|e| format!("{e}"))?;
                 let zval = self.zonk_value(&val).map_err(|e| format!("{e}"))?;
                 let mut fuel = FUEL_LIMIT;
-                let norm_c = self
-                    .quote(ctx.len(), &zval, &mut fuel)
-                    .map_err(|e| format!("{e}"))?;
+                let vt = ctx.conv_types(ctx.len());
+                let norm_c = quote_typed_m(
+                    ctx.len(),
+                    &zval,
+                    &vt,
+                    &self.gvals,
+                    &crate::core::no_metas,
+                    &mut fuel,
+                    0,
+                    false,
+                )
+                .map_err(|e| format!("{e}"))?;
                 let val_s = pretty_core_in_ctx(&norm_c, &ctx.names, &self.gnames);
                 Ok(ScratchpadOutput {
                     kind: "norm",
@@ -174,7 +185,7 @@ impl Checker {
                 let val = self.eval(&core, &ctx.values).map_err(|e| format!("{e}"))?;
                 let zval = self.zonk_value(&val).map_err(|e| format!("{e}"))?;
                 let mut fuel = FUEL_LIMIT;
-                let wval = self.whnf(&zval, &mut fuel).map_err(|e| format!("{e}"))?;
+                let wval = self.norm_head(&zval, ctx, &mut fuel).map_err(|e| format!("{e}"))?;
                 Ok(ScratchpadOutput {
                     kind: "whnf",
                     ty: Some(self.pretty_in_ctx(&ty_v, ctx)),

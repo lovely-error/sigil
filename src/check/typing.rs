@@ -472,7 +472,7 @@ impl Checker {
     /// Register a fresh metavariable restricted to the distinct `Core::Bound`
     /// variables listed in `sp_c`, remapping `expected_ty` and binder types
     /// into that compact `origin_ctx`.
-    fn register_restricted_hole(
+    pub(super) fn register_restricted_hole(
         &mut self,
         id: u32,
         span: Span,

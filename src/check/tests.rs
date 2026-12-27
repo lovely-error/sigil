@@ -3278,3 +3278,247 @@ fn scheme_projection_eliminates_dead_vars_and_scales_type_poly_chain() {
     assert!(c.gschemes[8].constraints.is_empty());
     assert!(c.ucons.is_empty());
 }
+
+#[test]
+fn rewrite_soundness_rejects_untyped_var_and_circular_forced_dot() {
+    use crate::core::{DirectionReject, RewriteReject};
+
+    // 1. Strictly linear `fst (g ())` exploit (`fail_rewrite_untyped_var.sig`):
+    //    `g`'s theorem type `Unit -> ((b : Bool) and T b)` is not determined by LHS syntax.
+    let c_untyped = check_program(include_str!("../../examples/fail_rewrite_untyped_var.sig"))
+        .expect("fail_rewrite_untyped_var.sig must parse");
+    assert!(c_untyped.rewrite_rules().is_empty());
+    assert_eq!(c_untyped.rewrites.len(), 1);
+    assert!(
+        matches!(
+            c_untyped.rewrites[0].outcome,
+            Err(RewriteReject::Unorientable {
+                fwd: DirectionReject::UnforcedBinderType(0),
+                ..
+            })
+        ),
+        "expected UnforcedBinderType(0), got: {:?}",
+        c_untyped.rewrites[0].outcome
+    );
+    assert!(c_untyped
+        .decls
+        .iter()
+        .find(|d| d.name == "lin_fst")
+        .unwrap()
+        .ok);
+    assert!(!c_untyped
+        .decls
+        .iter()
+        .find(|d| d.name == "eq_fn")
+        .unwrap()
+        .ok);
+    assert!(!c_untyped
+        .decls
+        .iter()
+        .find(|d| d.name == "boom")
+        .unwrap()
+        .ok);
+
+    // 2. Circular `Pat::Wild` exploit (`fail_rewrite_forced_dot.sig`):
+    //    `(\_ _. x)` is no longer forced once `base_ctx` theorem types are removed.
+    let c_dot = check_program(include_str!("../../examples/fail_rewrite_forced_dot.sig"))
+        .expect("fail_rewrite_forced_dot.sig must parse");
+    assert!(c_dot.rewrite_rules().is_empty());
+    assert_eq!(c_dot.rewrites.len(), 1);
+    assert!(
+        matches!(
+            c_dot.rewrites[0].outcome,
+            Err(RewriteReject::Unorientable {
+                fwd: DirectionReject::NonLinearVar(0),
+                ..
+            })
+        ),
+        "expected NonLinearVar(0), got: {:?}",
+        c_dot.rewrites[0].outcome
+    );
+    assert!(c_dot
+        .decls
+        .iter()
+        .find(|d| d.name == "exploit_thm")
+        .unwrap()
+        .ok);
+    assert!(!c_dot.decls.iter().find(|d| d.name == "eq_fn").unwrap().ok);
+    assert!(!c_dot.decls.iter().find(|d| d.name == "boom").unwrap().ok);
+}
+
+#[test]
+fn rewrite_wild_eq_guard_blocks_either_eta_subject_reduction_widening() {
+    let base_poly = r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def either_eta_poly : (A:Type) -> (B:Type) -> (e:A or B) ->
+          (P:(A or B) -> *) ->
+          P (either_rect A B (\_. A or B) (\a. inl a) (\b. inr b) e) -> P e =
+          \A B e. either_rect A B
+            (\x. (P:(A or B) -> *) ->
+              P (either_rect A B (\_. A or B) (\a. inl a) (\b. inr b) x) -> P x)
+            (\a P h. h)
+            (\b P h. h)
+            e;
+        rewrite either_eta_poly;
+    "#;
+    let mut c_poly = ok(&format!(
+        r#"{base_poly}
+        def ok_star_match : (e : * or *) ->
+          path (* or *) (either_rect * * (\_. * or *) (\a. inl a) (\b. inr b) e) e =
+          \e. id_path (* or *) e;
+        "#
+    ));
+    assert_eq!(c_poly.rewrite_rules().len(), 1);
+    let poly_rule = &c_poly.rewrite_rules()[0];
+    assert!(poly_rule.sort_guards.is_empty());
+    assert!(!poly_rule.wild_guards.is_empty());
+    assert!(!poly_rule.is_unconditional());
+
+    // Widened motive `(\_. Type0 or Type0)` on `e : * or *` is well-typed (since `* <: Type0`),
+    // so ONLY `WildEqGuard` stops `either_eta_poly` from reducing it to `e : * or *`.
+    let widened_norm = c_poly
+        .eval_scratchpad(&super::ScratchpadQuery::Norm(
+            "((\\e. either_rect * * (\\_. Type0 or Type0) (\\a. inl a) (\\b. inr b) e) : (* or *) -> (Type0 or Type0))"
+                .to_string(),
+        ))
+        .expect("Norm widened");
+    assert!(
+        widened_norm
+            .value
+            .as_deref()
+            .is_some_and(|v| v.contains("either_rect")),
+        "WildEqGuard must keep widened motive stuck, got: {:?}",
+        widened_norm.value
+    );
+
+    // If `either_eta_poly` falsely fired on widened motives, both `Type0 or Type0`
+    // and `Type1 or Type1` would reduce to `e` and become convertible.
+    fails(&format!(
+        r#"{base_poly}
+        def bad_widened_conv : (e : * or *) ->
+          path (Type1 or Type1)
+            (either_rect * * (\_. Type0 or Type0) (\a. inl a) (\b. inr b) e)
+            (either_rect * * (\_. Type1 or Type1) (\a. inl a) (\b. inr b) e) =
+          \e. id_path (Type1 or Type1)
+            (either_rect * * (\_. Type0 or Type0) (\a. inl a) (\b. inr b) e);
+        "#
+    ));
+
+    // Same check for `*`-restricted `either_eta`: carries both `SortFamilyGuard` and `WildEqGuard`.
+    let base_star = r#"
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def either_eta : (A:*) -> (B:*) -> (e:A or B) ->
+          path (A or B) (either_rect A B (\_. A or B) (\a. inl a) (\b. inr b) e) e =
+          \A B e. either_rect A B
+            (\x. path (A or B) (either_rect A B (\_. A or B) (\a. inl a) (\b. inr b) x) x)
+            (\a. id_path (A or B) (inl a))
+            (\b. id_path (A or B) (inr b))
+            e;
+        rewrite either_eta;
+    "#;
+    let c_star = ok(base_star);
+    let star_rule = &c_star.rewrite_rules()[0];
+    assert_eq!(star_rule.sort_guards.len(), 2);
+    assert!(!star_rule.wild_guards.is_empty());
+    assert!(!star_rule.is_unconditional());
+    fails(&format!(
+        r#"{base_star}
+        def bad_star_widened : (e : * or *) ->
+          path (Type1 or Type1)
+            (either_rect * * (\_. Type0 or Type0) (\a. inl a) (\b. inr b) e)
+            (either_rect * * (\_. Type1 or Type1) (\a. inl a) (\b. inr b) e) =
+          \e. id_path (Type1 or Type1)
+            (either_rect * * (\_. Type0 or Type0) (\a. inl a) (\b. inr b) e);
+        "#
+    ));
+}
+
+#[test]
+fn rewrite_sort_family_guard_and_unconditional_classification() {
+    // 1. `*`-restricted `either_rect_app` emits 4 `SortFamilyGuard`s and must NOT fire at `Type0`.
+    let star_src = r#"
+        def Bool : * = Unit or Unit;
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def either_rect_app :
+          (A:*) -> (B:*) -> (C:*) -> (D:*) ->
+          (f:A -> C -> D) -> (g:B -> C -> D) -> (e:A or B) -> (x:C) ->
+          path D (either_rect A B (\_. C -> D) f g e x)
+                 (either_rect A B (\_. D) (\a. f a x) (\b. g b x) e) =
+          \A B C D f g e x. either_rect A B
+            (\s. path D (either_rect A B (\_. C -> D) f g s x)
+                        (either_rect A B (\_. D) (\a. f a x) (\b. g b x) s))
+            (\a. id_path D (f a x))
+            (\b. id_path D (g b x))
+            e;
+        rewrite either_rect_app;
+    "#;
+    let c_star = ok(&format!(
+        r#"{star_src}
+        def ok_small :
+          (f:Unit -> Unit -> Bool) -> (g:Unit -> Unit -> Bool) -> (e:Unit or Unit) -> (x:Unit) ->
+          path Bool (either_rect Unit Unit (\_. Unit -> Bool) f g e x)
+                    (either_rect Unit Unit (\_. Bool) (\a. f a x) (\b. g b x) e) =
+          \f g e x. id_path Bool (either_rect Unit Unit (\_. Bool) (\a. f a x) (\b. g b x) e);
+        "#
+    ));
+    let r_star = &c_star.rewrite_rules()[0];
+    assert_eq!(r_star.sort_guards.len(), 4);
+    assert!(r_star.wild_guards.is_empty());
+    assert!(!r_star.is_unconditional());
+
+    fails(&format!(
+        r#"{star_src}
+        def blocked_large_A :
+          (f:Type0 -> Unit -> Bool) -> (g:Unit -> Unit -> Bool) -> (e:Type0 or Unit) -> (x:Unit) ->
+          path Bool (either_rect Type0 Unit (\_. Unit -> Bool) f g e x)
+                    (either_rect Type0 Unit (\_. Bool) (\a. f a x) (\b. g b x) e) =
+          \f g e x. id_path Bool (either_rect Type0 Unit (\_. Bool) (\a. f a x) (\b. g b x) e);
+        "#
+    ));
+
+    // 2. Universe-polymorphic `either_rect_app_poly` (inline Leibniz goal to avoid
+    //    `path`'s extra `?p` constraint) has zero guards (unconditional fast path)
+    //    and fires at `Type0`.
+    let poly_src = r#"
+        def Bool : * = Unit or Unit;
+        def path : (T:Type) -> (a:T) -> (b:T) -> * = \T a b. (P:(T -> *)) -> P a -> P b;
+        def id_path : (T:Type) -> (v:T) -> path T v v = \T v P h. h;
+        def either_rect_app_poly :
+          (A:Type) -> (B:Type) -> (C:Type) -> (D:Type) ->
+          (f:A -> C -> D) -> (g:B -> C -> D) -> (e:A or B) -> (x:C) ->
+          (P:D -> *) ->
+          P (either_rect A B (\_. C -> D) f g e x) ->
+          P (either_rect A B (\_. D) (\a. f a x) (\b. g b x) e) =
+          \A B C D f g e x. either_rect A B
+            (\s. (P:D -> *) ->
+              P (either_rect A B (\_. C -> D) f g s x) ->
+              P (either_rect A B (\_. D) (\a. f a x) (\b. g b x) s))
+            (\a P h. h)
+            (\b P h. h)
+            e;
+        rewrite either_rect_app_poly;
+        def ok_large_A :
+          (f:Type0 -> Unit -> Bool) -> (g:Unit -> Unit -> Bool) -> (e:Type0 or Unit) -> (x:Unit) ->
+          path Bool (either_rect Type0 Unit (\_. Unit -> Bool) f g e x)
+                    (either_rect Type0 Unit (\_. Bool) (\a. f a x) (\b. g b x) e) =
+          \f g e x. id_path Bool (either_rect Type0 Unit (\_. Bool) (\a. f a x) (\b. g b x) e);
+    "#;
+    let c_poly = ok(poly_src);
+    assert_eq!(c_poly.rewrite_rules().len(), 1);
+    assert!(c_poly.rewrite_rules()[0].is_unconditional());
+
+    // 3. Monomorphic ground rules (`bnot_bnot`) are unconditional (zero runtime guard overhead).
+    let c_mono = ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot_bnot : (b:Bool) -> path Bool (bnot (bnot b)) b =
+          \b. either_rect Unit Unit (\x. path Bool (bnot (bnot x)) x)
+                (\u. id_path Bool (inl u)) (\u. id_path Bool (inr u)) b;
+        rewrite bnot_bnot;
+        "#
+    ));
+    assert_eq!(c_mono.rewrite_rules().len(), 1);
+    assert!(c_mono.rewrite_rules()[0].is_unconditional());
+}

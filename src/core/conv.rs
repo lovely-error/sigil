@@ -7,6 +7,11 @@ use super::ir::{
     Core, Env, EvalError, GlobalVals, MetaLookup, Prim, Value, DEPTH_LIMIT, EVAL_DEPTH_LIMIT,
 };
 use super::prim::prim_conv_type;
+use super::rewrite::{
+    eval_rule_rhs, try_match_rule_capture, RewriteHead, RewriteRule, RuleMatchCapture,
+    SortFamilyGuard, WildEqGuard,
+};
+use super::subst::subst_level_core;
 use crate::levels::{Constraint, Level, Rel, Sort};
 use crate::meta::{contains_meta, free_levels_value};
 use std::sync::Arc;
@@ -14,6 +19,9 @@ use std::sync::Arc;
 /// Maximum nesting depth for recursive endpoint checks inside `is_pmct_eta_type`.
 /// Sequential PMCT transport chains do not decrement this budget.
 pub const PMCT_NESTING_LIMIT: u8 = 8;
+
+/// Maximum nesting depth for runtime guard verification inside guarded rewrite rules.
+pub const RW_GUARD_NESTING_LIMIT: u8 = 8;
 
 /// O(1) structural/pointer equality on `Arc`-shared `Value`s.
 /// Returns `false` for `Meta` so unsolved holes always route through unification.
@@ -113,13 +121,15 @@ fn split_global_spine(v: &Value) -> Option<(usize, &[Level], Vec<&Value>)> {
 }
 
 /// Shared context for type-directed NbE conversion (`globals`, metavariable
-/// lookup, fuel budget, collected universe constraints, and PMCT eta budget).
+/// lookup, fuel budget, collected universe constraints, PMCT eta budget, and
+/// guarded-rewrite verification budget).
 pub struct ConvCtx<'a> {
     pub globals: &'a GlobalVals,
     pub metas: MetaLookup<'a>,
     pub fuel: &'a mut u32,
     pub ucs: &'a mut Vec<Constraint>,
     pub pmct_budget: u8,
+    pub rw_budget: u8,
 }
 
 impl<'a> ConvCtx<'a> {
@@ -130,21 +140,23 @@ impl<'a> ConvCtx<'a> {
         ucs: &'a mut Vec<Constraint>,
         allow_pmct: bool,
     ) -> Self {
-        Self::with_pmct_budget(
+        Self::with_budgets(
             globals,
             metas,
             fuel,
             ucs,
             if allow_pmct { PMCT_NESTING_LIMIT } else { 0 },
+            RW_GUARD_NESTING_LIMIT,
         )
     }
 
-    fn with_pmct_budget(
+    fn with_budgets(
         globals: &'a GlobalVals,
         metas: MetaLookup<'a>,
         fuel: &'a mut u32,
         ucs: &'a mut Vec<Constraint>,
         pmct_budget: u8,
+        rw_budget: u8,
     ) -> Self {
         Self {
             globals,
@@ -152,6 +164,7 @@ impl<'a> ConvCtx<'a> {
             fuel,
             ucs,
             pmct_budget,
+            rw_budget,
         }
     }
 
@@ -185,12 +198,13 @@ impl<'a> ConvCtx<'a> {
         }
         let mut local_ucs = Vec::new();
         let eq = {
-            let mut sub = ConvCtx::with_pmct_budget(
+            let mut sub = ConvCtx::with_budgets(
                 self.globals,
                 self.metas,
                 self.fuel,
                 &mut local_ucs,
                 self.pmct_budget - 1,
+                self.rw_budget,
             );
             sub.is_pmct_eta_type_inner(&wty, level, var_types, depth)?
         };
@@ -517,9 +531,462 @@ impl<'a> ConvCtx<'a> {
         Ok(None)
     }
 
-    /// Normalize a value to WHNF followed by type-directed PMCT eta steps
-    /// (including projection heads and eliminator scrutinees) while fuel and
-    /// `pmct_budget` allow.
+    /// Verify that a runtime `Value` denotes a type whose sort is `<= max_sort`
+    /// (`Sort::Star` or concrete `Sort::Type(Const(n))`), failing closed on
+    /// unknown neutrals, non-types, metavariables, or higher sorts, without
+    /// pushing any universe constraints.
+    fn is_sort_le(
+        &mut self,
+        v: &Value,
+        max_sort: Sort,
+        level: usize,
+        var_types: &[Option<Value>],
+        depth: u32,
+    ) -> Result<bool, EvalError> {
+        if depth > DEPTH_LIMIT || contains_meta(v) {
+            return Ok(false);
+        }
+        let sort_le = |actual: Sort, bound: Sort| -> bool {
+            match (actual, bound) {
+                (Sort::Star, _) => true,
+                (Sort::Type(Level::Const(m)), Sort::Type(Level::Const(n))) => m <= n,
+                _ => false,
+            }
+        };
+        let w = self.norm_for_conv(v, level, var_types, depth + 1)?;
+        if contains_meta(&w) {
+            return Ok(false);
+        }
+        match w {
+            Value::Sort(Sort::Star) => Ok(sort_le(Sort::Type(Level::Const(0)), max_sort)),
+            Value::Sort(Sort::Type(Level::Const(n))) => Ok(n
+                .checked_add(1)
+                .is_some_and(|m| sort_le(Sort::Type(Level::Const(m)), max_sort))),
+            Value::Sort(Sort::Type(Level::Var(_))) => Ok(false),
+            Value::Prim(p) if p.is_type_head() => Ok(true),
+            Value::Pi { dom, cod, .. } => {
+                // Impredicative into `*`: if codomain is in `*`, domain can be at any sort.
+                let fresh = Value::Var(level);
+                let cod_v = self
+                    .eval_ctx()
+                    .apply_closure(&cod, fresh, EVAL_DEPTH_LIMIT)?;
+                let vt = extend_var_types(var_types, level, &[(*dom).clone()]);
+                if self.is_sort_le(&cod_v, Sort::Star, level + 1, &vt, depth + 1)? {
+                    return Ok(true);
+                }
+                if matches!(max_sort, Sort::Star) {
+                    return Ok(false);
+                }
+                Ok(
+                    self.is_sort_le(&dom, max_sort, level, var_types, depth + 1)?
+                        && self.is_sort_le(&cod_v, max_sort, level + 1, &vt, depth + 1)?,
+                )
+            }
+            Value::Sigma { dom, cod, .. } => {
+                if !self.is_sort_le(&dom, max_sort, level, var_types, depth + 1)? {
+                    return Ok(false);
+                }
+                let fresh = Value::Var(level);
+                let cod_v = self
+                    .eval_ctx()
+                    .apply_closure(&cod, fresh, EVAL_DEPTH_LIMIT)?;
+                let vt = extend_var_types(var_types, level, &[(*dom).clone()]);
+                self.is_sort_le(&cod_v, max_sort, level + 1, &vt, depth + 1)
+            }
+            Value::Either(a, b) => Ok(
+                self.is_sort_le(&a, max_sort, level, var_types, depth + 1)?
+                    && self.is_sort_le(&b, max_sort, level, var_types, depth + 1)?,
+            ),
+            Value::Quotient(a, r) => {
+                if !self.is_sort_le(&a, max_sort, level, var_types, depth + 1)? {
+                    return Ok(false);
+                }
+                let x1 = Value::Var(level);
+                let x2 = Value::Var(level + 1);
+                let r1 = self
+                    .eval_ctx()
+                    .do_apply((*r).clone(), x1, EVAL_DEPTH_LIMIT)?;
+                let r12 = self.eval_ctx().do_apply(r1, x2, EVAL_DEPTH_LIMIT)?;
+                let vt = extend_var_types(var_types, level, &[(*a).clone(), (*a).clone()]);
+                self.is_sort_le(&r12, max_sort, level + 2, &vt, depth + 1)
+            }
+            Value::App(ref f, ref b) if matches!(f.as_ref(), Value::App(h, _) if matches!(h.as_ref(), Value::Prim(Prim::W))) => {
+                let Value::App(_, a) = f.as_ref() else {
+                    unreachable!()
+                };
+                if !self.is_sort_le(a, max_sort, level, var_types, depth + 1)? {
+                    return Ok(false);
+                }
+                let fresh = Value::Var(level);
+                let ba = self
+                    .eval_ctx()
+                    .do_apply((**b).clone(), fresh, EVAL_DEPTH_LIMIT)?;
+                let vt = extend_var_types(var_types, level, &[(**a).clone()]);
+                self.is_sort_le(&ba, max_sort, level + 1, &vt, depth + 1)
+            }
+            Value::Var(_)
+            | Value::Global(_, _)
+            | Value::App(_, _)
+            | Value::Fst(_)
+            | Value::Snd(_) => {
+                let Some(ty) = self.value_type_norm(&w, level, var_types, depth + 1)? else {
+                    return Ok(false);
+                };
+                let wty = self.norm_for_conv(&ty, level, var_types, depth + 1)?;
+                match wty {
+                    Value::Sort(s) => Ok(sort_le(s, max_sort)),
+                    _ => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn check_sort_family_guard(
+        &mut self,
+        guard: &SortFamilyGuard,
+        cap: &RuleMatchCapture,
+        level: usize,
+        var_types: &[Option<Value>],
+        depth: u32,
+    ) -> Result<bool, EvalError> {
+        let mut cur_val = cap.bindings[guard.var].clone();
+        let mut eval_env: Env = cap.bindings.iter().cloned().collect();
+        let mut cur_lvl = level.max(cap.next_sentinel);
+        let mut vt = extend_var_types(var_types, cur_lvl, &[]);
+
+        for dom_core in &guard.doms {
+            let dom_inst = if cap.level_map.is_empty() {
+                dom_core.clone()
+            } else {
+                subst_level_core(dom_core, &cap.level_map)
+            };
+            let dom_v = self
+                .eval_ctx()
+                .eval_in(&dom_inst, &eval_env, EVAL_DEPTH_LIMIT)?;
+            let fresh = Value::Var(cur_lvl);
+            cur_val = self
+                .eval_ctx()
+                .do_apply(cur_val, fresh.clone(), EVAL_DEPTH_LIMIT)?;
+            eval_env.push(fresh);
+            vt.push(Some(dom_v));
+            cur_lvl += 1;
+        }
+
+        let mut local_ucs = Vec::new();
+        let ok = {
+            let mut sub = ConvCtx::with_budgets(
+                self.globals,
+                self.metas,
+                self.fuel,
+                &mut local_ucs,
+                self.pmct_budget,
+                self.rw_budget - 1,
+            );
+            sub.is_sort_le(&cur_val, guard.max_sort, cur_lvl, &vt, depth + 1)?
+        };
+        Ok(ok && local_ucs.is_empty())
+    }
+
+    fn check_wild_eq_guard(
+        &mut self,
+        guard: &WildEqGuard,
+        matched_val: &Value,
+        cap_sentinels: &[usize],
+        cap: &RuleMatchCapture,
+        level: usize,
+        var_types: &[Option<Value>],
+        depth: u32,
+    ) -> Result<bool, EvalError> {
+        if cap_sentinels.len() != guard.allowed_local_tys.len() {
+            return Ok(false);
+        }
+        let check_level = level.max(cap.next_sentinel);
+        let mut check_vt = extend_var_types(var_types, check_level, &[]);
+        let mut eval_env: Env = cap.bindings.iter().cloned().collect();
+
+        for (&s_lvl, ty_core) in cap_sentinels.iter().zip(&guard.allowed_local_tys) {
+            if s_lvl >= check_level {
+                return Ok(false);
+            }
+            let ty_inst = if cap.level_map.is_empty() {
+                ty_core.clone()
+            } else {
+                subst_level_core(ty_core, &cap.level_map)
+            };
+            let ty_v = self
+                .eval_ctx()
+                .eval_in(&ty_inst, &eval_env, EVAL_DEPTH_LIMIT)?;
+            check_vt[s_lvl] = Some(ty_v);
+            eval_env.push(Value::Var(s_lvl));
+        }
+
+        let orig_inst = if cap.level_map.is_empty() {
+            guard.orig.clone()
+        } else {
+            subst_level_core(&guard.orig, &cap.level_map)
+        };
+        let orig_ty_inst = if cap.level_map.is_empty() {
+            guard.orig_ty.clone()
+        } else {
+            subst_level_core(&guard.orig_ty, &cap.level_map)
+        };
+        let orig_val = self
+            .eval_ctx()
+            .eval_in(&orig_inst, &eval_env, EVAL_DEPTH_LIMIT)?;
+        let orig_ty = self
+            .eval_ctx()
+            .eval_in(&orig_ty_inst, &eval_env, EVAL_DEPTH_LIMIT)?;
+
+        let mut local_ucs = Vec::new();
+        let eq = {
+            let mut sub = ConvCtx::with_budgets(
+                self.globals,
+                self.metas,
+                self.fuel,
+                &mut local_ucs,
+                self.pmct_budget,
+                self.rw_budget - 1,
+            );
+            sub.conv_at(
+                check_level,
+                matched_val,
+                &orig_val,
+                &orig_ty,
+                &mut check_vt,
+                depth + 1,
+            )?
+        };
+        Ok(eq && local_ucs.is_empty())
+    }
+
+    fn try_fire_guarded_rule(
+        &mut self,
+        rule: &RewriteRule,
+        target_root: &Value,
+        level: usize,
+        var_types: &[Option<Value>],
+        depth: u32,
+    ) -> Result<Option<Value>, EvalError> {
+        if rule.is_unconditional() || self.rw_budget == 0 {
+            return Ok(None);
+        }
+        let Some(cap) = try_match_rule_capture(
+            rule,
+            target_root,
+            level,
+            &mut self.eval_ctx(),
+            EVAL_DEPTH_LIMIT,
+        )?
+        else {
+            return Ok(None);
+        };
+        if cap.wild_captures.len() != rule.wild_guards.len() {
+            return Ok(None);
+        }
+        for guard in &rule.sort_guards {
+            if !self.check_sort_family_guard(guard, &cap, level, var_types, depth)? {
+                return Ok(None);
+            }
+        }
+        for (guard, (matched_val, cap_sentinels)) in
+            rule.wild_guards.iter().zip(&cap.wild_captures)
+        {
+            if !self.check_wild_eq_guard(
+                guard,
+                matched_val,
+                cap_sentinels,
+                &cap,
+                level,
+                var_types,
+                depth,
+            )? {
+                return Ok(None);
+            }
+        }
+        let rhs = eval_rule_rhs(rule, &cap, &mut self.eval_ctx(), EVAL_DEPTH_LIMIT)?;
+        Ok(Some(rhs))
+    }
+
+    /// Attempt one guarded rewrite step on a stuck neutral (root spine,
+    /// projection head, or eliminator scrutinee), checking all targeted
+    /// `SortFamilyGuard`s and `WildEqGuard`s against `var_types`.
+    fn guarded_rewrite_step(
+        &mut self,
+        v: &Value,
+        level: usize,
+        var_types: &[Option<Value>],
+        depth: u32,
+    ) -> Result<Option<Value>, EvalError> {
+        if depth > DEPTH_LIMIT
+            || self.rw_budget == 0
+            || !self.globals.rules.has_guarded()
+            || !may_be_pmct(v)
+        {
+            return Ok(None);
+        }
+        let globals = self.globals;
+        let mut head = v;
+        let mut args: Vec<&Value> = Vec::new();
+        while let Value::App(f, a) = head {
+            args.push(a.as_ref());
+            head = f.as_ref();
+        }
+        args.reverse();
+
+        // Step A: Root spine match against guarded rules.
+        match head {
+            Value::Prim(p) if !args.is_empty() => {
+                for &id in globals.rules.rules_for(RewriteHead::Prim(*p)) {
+                    let rule = &globals.rules.rules()[id];
+                    if rule.is_unconditional()
+                        || rule.spine_arity == 0
+                        || rule.spine_arity > args.len()
+                    {
+                        continue;
+                    }
+                    let mut prefix = head.clone();
+                    for a in &args[..rule.spine_arity] {
+                        prefix = Value::App(Arc::new(prefix), Arc::new((*a).clone()));
+                    }
+                    if let Some(mut reduced) =
+                        self.try_fire_guarded_rule(rule, &prefix, level, var_types, depth)?
+                    {
+                        for extra in &args[rule.spine_arity..] {
+                            reduced = self.eval_ctx().do_apply(
+                                reduced,
+                                (*extra).clone(),
+                                EVAL_DEPTH_LIMIT,
+                            )?;
+                        }
+                        return Ok(Some(reduced));
+                    }
+                }
+            }
+            Value::Fst(_) | Value::Snd(_) => {
+                let proj_head = if matches!(head, Value::Fst(_)) {
+                    RewriteHead::Fst
+                } else {
+                    RewriteHead::Snd
+                };
+                for &id in globals.rules.rules_for(proj_head) {
+                    let rule = &globals.rules.rules()[id];
+                    if rule.is_unconditional() {
+                        continue;
+                    }
+                    if let Some(mut reduced) =
+                        self.try_fire_guarded_rule(rule, head, level, var_types, depth)?
+                    {
+                        for extra in &args {
+                            reduced = self.eval_ctx().do_apply(
+                                reduced,
+                                (*extra).clone(),
+                                EVAL_DEPTH_LIMIT,
+                            )?;
+                        }
+                        return Ok(Some(reduced));
+                    }
+                }
+                if !args.is_empty() {
+                    for &id in globals.rules.rules_for(RewriteHead::ProjApp) {
+                        let rule = &globals.rules.rules()[id];
+                        if rule.is_unconditional()
+                            || rule.spine_arity == 0
+                            || rule.spine_arity > args.len()
+                        {
+                            continue;
+                        }
+                        let mut prefix = head.clone();
+                        for a in &args[..rule.spine_arity] {
+                            prefix = Value::App(Arc::new(prefix), Arc::new((*a).clone()));
+                        }
+                        if let Some(mut reduced) =
+                            self.try_fire_guarded_rule(rule, &prefix, level, var_types, depth)?
+                        {
+                            for extra in &args[rule.spine_arity..] {
+                                reduced = self.eval_ctx().do_apply(
+                                    reduced,
+                                    (*extra).clone(),
+                                    EVAL_DEPTH_LIMIT,
+                                )?;
+                            }
+                            return Ok(Some(reduced));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Step B: Projection head normalization (bare `fst p`/`snd p` and applied `(fst p) a...`).
+        match head {
+            Value::Fst(p) => {
+                let pw0 = self.eval_ctx().whnf(p)?;
+                if let Some(p2) = self.guarded_rewrite_step(&pw0, level, var_types, depth + 1)? {
+                    let pw = self.eval_ctx().whnf(&p2)?;
+                    let mut cur = match pw {
+                        Value::Pair(a, _) => Arc::unwrap_or_clone(a),
+                        other => Value::Fst(Arc::new(other)),
+                    };
+                    for extra in &args {
+                        cur = self
+                            .eval_ctx()
+                            .do_apply(cur, (*extra).clone(), EVAL_DEPTH_LIMIT)?;
+                    }
+                    return Ok(Some(cur));
+                }
+            }
+            Value::Snd(p) => {
+                let pw0 = self.eval_ctx().whnf(p)?;
+                if let Some(p2) = self.guarded_rewrite_step(&pw0, level, var_types, depth + 1)? {
+                    let pw = self.eval_ctx().whnf(&p2)?;
+                    let mut cur = match pw {
+                        Value::Pair(_, b) => Arc::unwrap_or_clone(b),
+                        other => Value::Snd(Arc::new(other)),
+                    };
+                    for extra in &args {
+                        cur = self
+                            .eval_ctx()
+                            .do_apply(cur, (*extra).clone(), EVAL_DEPTH_LIMIT)?;
+                    }
+                    return Ok(Some(cur));
+                }
+            }
+            _ => {}
+        }
+
+        // Step C: Eliminator scrutinee normalization.
+        if let Value::Prim(p) = head {
+            if let Some(scrut_idx) = elim_scrutinee_index(*p) {
+                if args.len() > scrut_idx {
+                    let scrut_whnf = self.eval_ctx().whnf(args[scrut_idx])?;
+                    if let Some(new_scrut) =
+                        self.guarded_rewrite_step(&scrut_whnf, level, var_types, depth + 1)?
+                    {
+                        let mut cur = Value::Prim(*p);
+                        for a in &args[..scrut_idx] {
+                            cur = Value::App(Arc::new(cur), Arc::new((*a).clone()));
+                        }
+                        cur = self.eval_ctx().do_apply(cur, new_scrut, EVAL_DEPTH_LIMIT)?;
+                        for extra in &args[scrut_idx + 1..] {
+                            cur = self.eval_ctx().do_apply(
+                                cur,
+                                (*extra).clone(),
+                                EVAL_DEPTH_LIMIT,
+                            )?;
+                        }
+                        return Ok(Some(cur));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Normalize a value to WHNF followed by type-directed PMCT eta and guarded
+    /// rewrite steps (including projection heads and eliminator scrutinees)
+    /// while fuel and budgets allow.
     pub fn norm_for_conv(
         &mut self,
         v: &Value,
@@ -528,7 +995,8 @@ impl<'a> ConvCtx<'a> {
         depth: u32,
     ) -> Result<Value, EvalError> {
         let mut cur = self.eval_ctx().whnf(v)?;
-        if self.pmct_budget == 0 || !may_be_pmct(&cur) {
+        let can_rw = self.rw_budget > 0 && self.globals.rules.has_guarded();
+        if (self.pmct_budget == 0 && !can_rw) || !may_be_pmct(&cur) {
             return Ok(cur);
         }
         loop {
@@ -543,9 +1011,19 @@ impl<'a> ConvCtx<'a> {
                 if !may_be_pmct(&cur) {
                     break;
                 }
-            } else {
-                break;
+                continue;
             }
+            if can_rw {
+                if let Some(next) = self.guarded_rewrite_step(&cur, level, var_types, depth)? {
+                    *self.fuel = self.fuel.saturating_sub(1);
+                    cur = self.eval_ctx().whnf(&next)?;
+                    if !may_be_pmct(&cur) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            break;
         }
         Ok(cur)
     }

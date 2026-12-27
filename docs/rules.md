@@ -403,29 +403,40 @@ def pmct_beta : (T:*) -> (v:T) -> (p:(P:(T -> *)) -> P v -> P v) ->
      normalized equation mentions no constrained universe level variables.
   2. **Extract & full normalization**: peel `∀x̄`, recognize
      `(P : T -> *) -> P l -> P r`, reject if `l ≡ r` already holds, and
-     quote both sides to full $\beta\delta\iota R$-normal form (unfolding
-     all transparent `def`s and eliminating $\delta$-overlaps).
-  3. **Pattern hygiene, forced dot-patterns, & CPO orientation**: try
+     quote both sides to full $\beta\delta\iota R$-normal form via
+     `quote_typed_m` (unfolding all transparent `def`s and applying both
+     unconditional and guarded active rules to eliminate $\delta$-overlaps).
+  3. **Pattern hygiene, non-circular type forcing, & CPO orientation**: try
      `nf(l) ⇝ nf(r)`, then `nf(r) ⇝ nf(l)`. The LHS must be rooted at a
      non-variable stuck neutral (`w_rect`, `either_rect`, `sig_rect`,
      `quot_lift`, `quot_ind`, `unit_rect`, `absurd`, `quot_sound`, `fst`,
      `snd`, or a projection application spine) and contain no
      $\beta$/$\iota$-redexes. Every quantified binder `x_i` must occur at
-     least once; repeated occurrences are accepted only when type-forced
-     dot-patterns (`Pat::Wild`, inferred by speculative `infer` with
-     local-binder scope guards and zero new universe constraints on the
-     rule's scheme variables) linearize them so runtime matching stays
-     conversion-free. Termination uses relaxed structural CPO (`@_right`,
-     `λ_right`, matched `Lam`/`App` descent, variadic `Prim` spines, and
-     `QuotSound`/`Absurd` above constructors; impredicative edge cases rely
-     on `FUEL_LIMIT`), and unary Miller codomain patterns `B x` bind
-     dependent/non-dependent families directly.
+     least once, every RHS universe level variable must be bound by a
+     non-wildcard LHS `Pat::Sort` node, and every candidate pattern (linear
+     or wildcard-linearized) must pass non-circular static pattern forcing
+     (`verify_forced_pattern_and_guards`, starting theorem binders with
+     fresh unknown type metas instead of assuming theorem-telescope types).
+     Binders whose theorem type narrows `Type(?l)` to concrete `*` or
+     `Type(n)` emit `SortFamilyGuard`s; forced dot-patterns (`Pat::Wild`
+     with `allowed_locals` scope guards) emit `WildEqGuard`s; any unforced
+     binder type is rejected (`UnforcedBinderType`). Termination uses
+     relaxed structural CPO (`@_right`, `λ_right`, matched `Lam`/`App`
+     descent, variadic `Prim` spines, and `QuotSound`/`Absurd` above
+     constructors; impredicative edge cases rely on `FUEL_LIMIT`), and unary
+     Miller codomain patterns `B x` bind dependent/non-dependent families
+     directly.
   4. **Confluence**: verify joinability (via typed `conv_at`) of all
-     $\iota$-critical pairs on eliminator scrutinee variables in the LHS and
-     all rule-vs-rule critical pairs (including proper self-overlaps).
-- **Computation**: `EvalCtx::whnf_in` (`src/core/eval.rs`) consults active
-  rules on stuck neutral terms (including under binders, which together with
-  typed $\Pi$-$\eta$ turns pointwise equalities into definitional function
+     $\iota$-critical pairs on eliminator scrutinee variables in the LHS
+     (rejecting reducible non-variable scrutinees: `Pat::Wild` and applied
+     `Var`/`Wild` scrutinees) and all rule-vs-rule critical pairs (including
+     proper self-overlaps and `(Pat::Wild, Pat::Wild)` payload/scope checks).
+- **Computation**: unconditional rules (no `SortFamilyGuard`s or
+  `WildEqGuard`s) fire directly in `EvalCtx::whnf_in` (`src/core/eval.rs`);
+  guarded rules fire in `ConvCtx::norm_for_conv` (`src/core/conv.rs`, under
+  `RW_GUARD_NESTING_LIMIT = 8`) and `quote_typed_m` after verifying all
+  runtime guards (including under binders, which together with typed
+  $\Pi$-$\eta$ turns pointwise equalities into definitional function
   equalities — `examples/rewrite.sig`). A rejected `rewrite` directive fails
   checking while leaving `<name>` valid as a theorem.
 

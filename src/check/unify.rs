@@ -712,6 +712,25 @@ impl Checker {
                 }
                 inv_map.insert(l, Value::Var(pos));
             }
+            // If any binder referenced by the candidate solution still has an
+            // unsolved metavariable in its `octx` type, defer instead of failing
+            // prematurely during `self.check`.
+            for pos_val in inv_map.values() {
+                if let Value::Var(pos) = *pos_val {
+                    if let Some(Some(bty)) = octx.types.get(pos) {
+                        let zbty = self.zonk_value(bty)?;
+                        if contains_meta(&zbty) {
+                            let a = self.zonk_value(&Value::Meta {
+                                id,
+                                span,
+                                spine: spine.to_vec(),
+                            })?;
+                            self.postpone(ctx, a, zrhs, eq_ty.cloned());
+                            return Ok(UOut::Defer);
+                        }
+                    }
+                }
+            }
             let remapped = subst_vars_value(&zrhs, &inv_map);
             let ckpt = self.ucheckpoint();
             let mut fuel_q = FUEL_LIMIT;

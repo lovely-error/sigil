@@ -250,17 +250,44 @@ and the pin.
 
 - **Rule**: a top-level `rewrite <name>;` directive promotes a closed,
   already-checked theorem `∀x̄. (P : T -> *) -> P l -> P r` into a
-  computational rewrite rule `nf(l) ⇝ nf(r)` (or `nf(r) ⇝ nf(l)`) consulted
-  by `EvalCtx::whnf_in` (`src/core/eval.rs`) on stuck non-variable neutral
-  terms. A rejected directive records a checked error while leaving `<name>`
-  valid as an ordinary theorem.
+  computational rewrite rule `nf(l) ⇝ nf(r)` (or `nf(r) ⇝ nf(l)`).
+  Unconditional rules (linear rules whose binder types are completely
+  determined by LHS syntax with no `Pat::Wild` nodes or concrete sort
+  narrowings) execute directly in `EvalCtx::whnf_in` (`src/core/eval.rs`);
+  guarded rules execute in `ConvCtx::norm_for_conv` (`src/core/conv.rs`)
+  and `quote_typed_m` (`src/core/quote.rs`) under a bounded nesting budget
+  (`RW_GUARD_NESTING_LIMIT = 8`) once all runtime guards pass. A rejected
+  directive records a checked error while leaving `<name>` valid as an
+  ordinary theorem.
 - **Premise**:
-  1. **Consistency**: every rule restates a closed theorem already checked by
-     the kernel in the empty context (nothing is postulated), and Gate 2
-     requires *every* quantified binder `x_i` in the theorem telescope to
-     appear in the normalized LHS so vacuous theorems over uninhabited types
-     (such as `v : Void`, ✗ `examples/fail_rewrite_unused_void.sig`) can
-     never become unconditional rules.
+  1. **Consistency & subject reduction**: every rule restates a closed
+     theorem already checked by the kernel in the empty context (nothing is
+     postulated). Gate 2 requires *every* quantified binder `x_i` in the
+     theorem telescope to appear in the normalized LHS so vacuous theorems
+     over uninhabited types (such as `v : Void`,
+     ✗ `examples/fail_rewrite_unused_void.sig`) can never become rules.
+     Crucially, **non-circular static pattern forcing**
+     (`verify_forced_pattern_and_guards`, `src/check/rewrite.rs`) re-checks
+     every candidate LHS (both strictly linear and wildcard-linearized) with
+     fresh unknown type metavariables `?Tk` for every theorem binder instead
+     of assuming `var_types_norm`:
+     - Any binder whose theorem type is not statically forced by the LHS
+       eliminator/spine syntax is rejected (`DirectionReject::UnforcedBinderType`,
+       blocking ✗ `examples/fail_rewrite_untyped_var.sig`), and duplicate
+       occurrences that were only solvable circularly from telescope
+       assumptions cannot become `Pat::Wild`
+       (blocking ✗ `examples/fail_rewrite_forced_dot.sig`).
+     - When a binder's forced type differs from its theorem type solely by
+       narrowing `Type(?l)` to concrete `*` or `Type(n)` under matching
+       contravariant `Pi` domains, Gate 2 emits a `SortFamilyGuard`, checked
+       fail-closed at runtime by `ConvCtx::is_sort_le` without pushing
+       universe constraints.
+     - Every `Pat::Wild` dot-pattern emits a `WildEqGuard`, verified at
+       runtime by `ConvCtx::check_wild_eq_guard` via typed `conv_at` against
+       the rule's expected `orig` term — blocking subtyping/cumulativity
+       widening attacks (e.g., `either_eta` on `either_rect * * (\_. Type0 or Type0)`).
+     - Any universe level variable occurring in RHS must be bound by a
+       non-wildcard LHS `Pat::Sort` node (`level_vars_pat_non_wild`).
   2. **Semantic lift**: turning a closed small-predicate Leibniz theorem
      `(P : T -> *) -> P l -> P r` into conversion also makes `M l ≡ M r`
      hold for large motives `M : T -> Type0`. This is sound in the
@@ -269,31 +296,41 @@ and the pin.
      hypotheses remain blocked from conversion (preserving
      ✗ `examples/fail_leib_lift.sig`).
   3. **Confluence & termination**: normalizing both sides to full
-     $\beta\delta\iota R$-normal form eliminates $\delta$-overlaps; Gate 2
-     enforces non-variable neutral heads, redex freedom, strict binder
-     exhaustiveness, type-forced dot-patterns (`Pat::Wild` with
-     `allowed_locals` scope guards verified by speculative `infer`,
-     keeping non-forced duplicates rejected and `whnf_in` conversion-free),
+     $\beta\delta\iota R$-normal form via `quote_typed_m` eliminates
+     $\delta$-overlaps; Gate 2 enforces non-variable neutral heads, redex
+     freedom, strict binder exhaustiveness, non-circular forced dot-patterns
+     (`Pat::Wild` with `allowed_locals` scope guards + runtime `WildEqGuard`),
      unary Miller codomain matching with outer-sentinel scope checks, and a
      relaxed structural CPO termination ordering (`@_right`, `λ_right`,
      matched `Lam`/`App` descent, variadic `Prim` spines; relaxed
-     impredicative extraction relies on `FUEL_LIMIT`). Gate 3 verifies
-     joinability of every $\iota$-critical pair (for every eliminator
-     scrutinee variable in LHS) and every rule-vs-rule critical pair
-     (including proper self-overlaps) via typed `conv_at` (failing closed
-     on ambiguous $\lambda$/neutral or unary Miller overlaps). `FUEL_LIMIT`
-     and `EVAL_DEPTH_LIMIT` remain the hard totality backstop. Note:
-     confluence of user rewrite rules combined with typed $\eta$ remains an
-     open theoretical gap outside mechanized metatheory.
-- **Enforcement**: `src/core/rewrite.rs` (pattern validation, CPO, pattern
-  unification, forced-wildcard & Miller-codomain matching) and
-  `src/check/rewrite.rs` (4-gate admission pipeline with speculative forced
-  dot-pattern inference). Pins: `examples/rewrite.sig`,
+     impredicative extraction relies on `FUEL_LIMIT`). Gate 3A verifies
+     joinability of every $\iota$-critical pair on eliminator scrutinee
+     variables in LHS while rejecting reducible non-variable scrutinees
+     (`Pat::Wild`, `Pat::App(Pat::Var(_), ...)`, and
+     `Pat::App(Pat::Wild { .. }, ...)`); Gate 3B verifies joinability of
+     every rule-vs-rule critical pair (including proper self-overlaps and
+     both `orig` payload + `allowed_locals` checks on `(Pat::Wild, Pat::Wild)`
+     overlaps) via typed `conv_at` (failing closed on ambiguous $\lambda$/neutral
+     or unary Miller overlaps). `FUEL_LIMIT` and `EVAL_DEPTH_LIMIT` remain
+     the hard totality backstop. Note: confluence of user rewrite rules
+     combined with typed $\eta$ remains an open theoretical gap outside
+     mechanized metatheory.
+- **Enforcement**: `src/core/rewrite.rs` (pattern validation, non-wildcard
+  level-var checks, CPO, pattern unification, unconditional vs guarded rule
+  capture), `src/core/conv.rs` (`SortFamilyGuard`, `WildEqGuard`,
+  `guarded_rewrite_step` in `norm_for_conv`), `src/core/quote.rs`
+  (`quote_typed_m`), and `src/check/rewrite.rs` (4-gate admission pipeline
+  with non-circular static pattern forcing). Pins: `examples/rewrite.sig`,
   `examples/fail_funext_beta.sig`,
   ✗ `examples/fail_rewrite_comm.sig`,
   ✗ `examples/fail_rewrite_unused_void.sig`,
   ✗ `examples/fail_rewrite_iota_cp.sig`,
-  ✗ `examples/fail_rewrite_overlap.sig`.
+  ✗ `examples/fail_rewrite_overlap.sig`,
+  ✗ `examples/fail_rewrite_untyped_var.sig`,
+  ✗ `examples/fail_rewrite_forced_dot.sig`,
+  `rewrite_soundness_rejects_untyped_var_and_circular_forced_dot`,
+  `rewrite_wild_eq_guard_blocks_either_eta_subject_reduction_widening`,
+  `rewrite_sort_family_guard_and_unconditional_classification`.
 
 ## The adversarial corpus (regression gates)
 
@@ -313,7 +350,7 @@ Every known attack path is pinned; run them as part of `cargo test`
 | `fail_hole*.sig`, `fail_hole_subtyping.sig` | Unchecked/meta solutions escaping, context/subtyping mismatch (`* : *`, `Type0 : Type0`, second-order spine smuggling, closed Hurkens `Void`) |
 | `fail_void.sig`, `fail_unit.sig` | Sort confusion (`() : Void`, `Unit : Unit`) |
 | `fail_either.sig` | Bare injections, non-sum scrutinees, bad motives |
-| `fail_rewrite_*.sig` | Unorientable commutativity, vacuous `Void` binder escape, non-joinable $\iota$-critical pairs, non-joinable rule-vs-rule overlaps |
+| `fail_rewrite_*.sig` | Unorientable commutativity, vacuous `Void` binder escape, non-joinable $\iota$-critical pairs, non-joinable rule-vs-rule overlaps, unforced binder types (`fail_rewrite_untyped_var.sig`), and circular `Pat::Wild` forcing (`fail_rewrite_forced_dot.sig`) |
 
 Plus the positive corpus (each `examples/*.sig`) doubles as an
 end-to-end exercise: `nat.sig`/`funext.sig` exercise the entire

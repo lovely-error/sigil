@@ -49,6 +49,8 @@ convention is sampled by the tour below.
 | `fail_leib_lift.sig` | Small-to-large proof ascriptions (`liftPath`) rejected. |
 | `fail_levels.sig`, `fail_pi_level.sig`, `fail_typetype.sig` | `Type0 : Type0`-style stratification enforced. |
 | `fail_proj.sig`, `fail_sigma.sig` | Term projections as types, bad Sigma formation rejected. |
+| `fail_rewrite_comm.sig`, `fail_rewrite_unused_void.sig`, `fail_rewrite_iota_cp.sig`, `fail_rewrite_overlap.sig` | Rewrite admission gates: unorientable commutativity, vacuous `Void` binder escape, non-joinable $\iota$-critical pairs, and non-joinable rule-vs-rule overlaps rejected. |
+| `fail_rewrite_untyped_var.sig`, `fail_rewrite_forced_dot.sig` | Rewrite soundness gates: unforced binder type in strictly linear `fst (g ())` (`UnforcedBinderType`) and circular `Pat::Wild` forcing via theorem-telescope types rejected. |
 | `fail_subsumes_pmct.sig` | Contravariant Pi subsumption cannot leak small-predicate PMCT eta onto large predicates (`P : T -> Type0`). |
 | `fail_tele.sig` | Bad telescope binders rejected. |
 | `fail_quot*.sig` | Bad carrier/relation shape, stuck non-reflexive `quot_sound` eliminations rejected. |

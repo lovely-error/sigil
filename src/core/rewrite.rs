@@ -59,6 +59,8 @@ pub enum DirectionReject {
     ContainsRedex,
     /// LHS or RHS contains an unexpected non-normal node (`Global`, `Let`, `Ann`, `Hole`, out-of-range `Bound`).
     InvalidPatternNode,
+    /// A theorem binder's type is not determined by the LHS syntax (e.g. refined Sigma or hidden premise).
+    UnforcedBinderType(usize),
     /// RHS does not strictly decrease under the CPO termination ordering.
     NotDecreasing,
 }
@@ -86,6 +88,12 @@ impl fmt::Display for DirectionReject {
             }
             DirectionReject::InvalidPatternNode => {
                 write!(f, "pattern contains a non-normal node")
+            }
+            DirectionReject::UnforcedBinderType(v) => {
+                write!(
+                    f,
+                    "pattern variable #{v}'s theorem type is not determined by the LHS syntax"
+                )
             }
             DirectionReject::NotDecreasing => {
                 write!(
@@ -493,10 +501,11 @@ pub fn validate_direction(
 /// Validate an already-linearized LHS pattern (possibly containing verified
 /// `Pat::Wild` forced dot-patterns) against `rhs_core`: head admissibility,
 /// strict left-linearity & binder exhaustiveness of non-wildcard vars,
-/// universe level binding, and relaxed structural CPO decrease.
+/// universe level binding (only from non-wildcard LHS nodes), and relaxed
+/// structural CPO decrease.
 pub fn validate_direction_pat(
     lhs: Pat,
-    lhs_core: &Core,
+    _lhs_core: &Core,
     rhs_core: &Core,
     arity: usize,
     scheme_vars: &[u32],
@@ -518,11 +527,12 @@ pub fn validate_direction_pat(
         }
     }
 
-    // Check universe level variables: every scheme var appearing in RHS must appear in LHS.
+    // Check universe level variables: every scheme var appearing in RHS must be
+    // matched by a non-wildcard `Pat::Sort` node in LHS (never hidden in `Pat::Wild`).
     if !scheme_vars.is_empty() {
         let mut lhs_lvs = Vec::new();
         let mut rhs_lvs = Vec::new();
-        level_vars_core(lhs_core, &mut lhs_lvs);
+        level_vars_pat_non_wild(&lhs, &mut lhs_lvs);
         level_vars_core(rhs_core, &mut rhs_lvs);
         for &u in &rhs_lvs {
             if scheme_vars.contains(&u) && !lhs_lvs.contains(&u) {
@@ -537,6 +547,28 @@ pub fn validate_direction_pat(
     }
 
     Ok((head, spine_arity, lhs, rhs))
+}
+
+fn level_vars_pat_non_wild(p: &Pat, out: &mut Vec<u32>) {
+    match p {
+        Pat::Sort(Sort::Type(Level::Var(u))) => {
+            if !out.contains(u) {
+                out.push(*u);
+            }
+        }
+        Pat::Wild { .. } | Pat::Var(_) | Pat::Local(_) | Pat::Sort(_) | Pat::Prim(_) => {}
+        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
+            level_vars_pat_non_wild(dom, out);
+            level_vars_pat_non_wild(cod, out);
+        }
+        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) | Pat::App(a, b) => {
+            level_vars_pat_non_wild(a, out);
+            level_vars_pat_non_wild(b, out);
+        }
+        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) | Pat::Lam(a) => {
+            level_vars_pat_non_wild(a, out);
+        }
+    }
 }
 
 /// Returns `Some(v)` if `p` is a unary Miller codomain pattern `App(Var(v), Local(0))`.
@@ -1083,7 +1115,23 @@ fn unify_pat_in(
     let a = resolve_pat_var(p1, subst);
     let b = resolve_pat_var(p2, subst);
     match (&a, &b) {
-        (Pat::Wild { .. }, Pat::Wild { .. }) => UnifyStep::Ok,
+        (
+            Pat::Wild {
+                allowed_locals: a1,
+                orig: o1,
+            },
+            Pat::Wild {
+                allowed_locals: a2,
+                orig: o2,
+            },
+        ) => {
+            if !pat_only_uses_allowed_locals(o2, bdepth, 0, a1)
+                || !pat_only_uses_allowed_locals(o1, bdepth, 0, a2)
+            {
+                return UnifyStep::Fail;
+            }
+            unify_pat_in(o1, o2, subst, depth, bdepth)
+        }
         (
             Pat::Wild {
                 allowed_locals,
@@ -1195,6 +1243,32 @@ fn unify_pat_in(
 // RewriteRule & RewriteTable
 // ---------------------------------------------------------------------------
 
+/// Targeted runtime guard for a pattern variable whose theorem type narrows a
+/// primitive's polymorphic `Type(?l)` family to a smaller concrete sort
+/// (e.g. `A : *`, `B : A -> *`, or `A : Type0`).
+#[derive(Debug, Clone)]
+pub struct SortFamilyGuard {
+    /// Pattern variable index `0..arity`.
+    pub var: usize,
+    /// Domain telescope types `doms[j]` quoted at `level = arity + j`.
+    pub doms: Vec<Core>,
+    /// Maximum allowed codomain sort (`Sort::Star` or concrete `Sort::Type(Const(n))`).
+    pub max_sort: Sort,
+}
+
+/// Targeted runtime guard verifying that a `Pat::Wild` occurrence matched at
+/// runtime is definitionally equal to its original pattern `orig` (blocking
+/// subsumption widening such as `* <: Type0` in `either_eta`'s motive).
+#[derive(Debug, Clone)]
+pub struct WildEqGuard {
+    /// Types of the `allowed_locals` binders, each quoted at `level = arity + j`.
+    pub allowed_local_tys: Vec<Core>,
+    /// Original expected pattern quoted at `level = arity + allowed_locals.len()`.
+    pub orig: Core,
+    /// Expected type of `orig`, quoted at `level = arity + allowed_locals.len()`.
+    pub orig_ty: Core,
+}
+
 #[derive(Debug, Clone)]
 pub struct RewriteRule {
     pub id: usize,
@@ -1218,12 +1292,27 @@ pub struct RewriteRule {
     pub lhs: Pat,
     /// Fully-normalized RHS template (quoted at `level = arity`, evaluated directly with `bindings`).
     pub rhs: Core,
+    /// Targeted runtime sort guards (empty when every `Pat::Var`'s forced type
+    /// statically subsumes into `var_types`).
+    pub sort_guards: Vec<SortFamilyGuard>,
+    /// Targeted runtime equality guards for every `Pat::Wild` occurrence (in
+    /// deterministic preorder matching `match_pat_node`).
+    pub wild_guards: Vec<WildEqGuard>,
+}
+
+impl RewriteRule {
+    /// True when the rule is 100% statically verified with zero runtime guards
+    /// and may fire directly inside untyped `EvalCtx::whnf_in`.
+    pub fn is_unconditional(&self) -> bool {
+        self.sort_guards.is_empty() && self.wild_guards.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct RewriteTable {
     rules: Vec<RewriteRule>,
     by_head: HashMap<RewriteHead, Vec<usize>>,
+    guarded_count: usize,
 }
 
 impl RewriteTable {
@@ -1233,6 +1322,10 @@ impl RewriteTable {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    pub fn has_guarded(&self) -> bool {
+        self.guarded_count > 0
     }
 
     pub fn len(&self) -> usize {
@@ -1255,6 +1348,9 @@ impl RewriteTable {
         let id = self.rules.len();
         rule.id = id;
         let head = rule.head;
+        if !rule.is_unconditional() {
+            self.guarded_count += 1;
+        }
         self.rules.push(rule);
         self.by_head.entry(head).or_default().push(id);
         id
@@ -1263,6 +1359,7 @@ impl RewriteTable {
     /// Roll back the rewrite table to a prefix of `len` rules.
     pub fn truncate(&mut self, len: usize) {
         self.rules.truncate(len);
+        self.guarded_count = self.rules.iter().filter(|r| !r.is_unconditional()).count();
         for ids in self.by_head.values_mut() {
             ids.retain(|&id| id < len);
         }
@@ -1476,15 +1573,29 @@ fn mentions_forbidden_sentinel_core(
     }
 }
 
-/// Try matching `rule` against an already-WHNF'd stuck neutral `target_root`
-/// (without re-calling `whnf_in` on `target_root` itself to avoid self-re-entry).
-/// On match, evaluates and returns the instantiated RHS.
-pub(super) fn try_match_rule(
+/// Captured bindings and wildcard subterms from a syntactic match of a
+/// `RewriteRule` (used by `ConvCtx` to validate targeted runtime guards before
+/// instantiating `rule.rhs`).
+pub(super) struct RuleMatchCapture {
+    pub bindings: Vec<Value>,
+    pub level_map: HashMap<u32, Level>,
+    /// One entry per `Pat::Wild` in preorder: `(matched_val, captured_allowed_sentinel_levels)`.
+    pub wild_captures: Vec<(Value, Vec<usize>)>,
+    /// Next fresh sentinel level strictly above every free level in the target and captures.
+    pub next_sentinel: usize,
+}
+
+/// Try syntactically matching `rule` against an already-WHNF'd stuck neutral
+/// `target_root`, returning captured bindings and wildcard subterms.
+/// `min_sentinel_base` ensures generated sentinels sit strictly above both the
+/// target's free levels and any ambient context `level`.
+pub(super) fn try_match_rule_capture(
     rule: &RewriteRule,
     target_root: &Value,
+    min_sentinel_base: usize,
     ctx: &mut EvalCtx<'_>,
     depth: u32,
-) -> Result<Option<Value>, EvalError> {
+) -> Result<Option<RuleMatchCapture>, EvalError> {
     if depth == 0 {
         return Err(EvalError {
             msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
@@ -1493,11 +1604,17 @@ pub(super) fn try_match_rule(
     }
     let mut ls = Vec::new();
     free_levels_value(target_root, &mut ls);
-    let sentinel_base = ls.into_iter().max().map(|l| l + 1).unwrap_or(0);
+    let sentinel_base = ls
+        .into_iter()
+        .max()
+        .map(|l| l + 1)
+        .unwrap_or(0)
+        .max(min_sentinel_base);
     let mut next_sentinel = sentinel_base;
     let mut local_sentinels: Vec<usize> = Vec::new();
     let mut bindings: Vec<Option<Value>> = vec![None; rule.arity];
     let mut level_map: HashMap<u32, Level> = HashMap::new();
+    let mut wild_captures: Vec<(Value, Vec<usize>)> = Vec::with_capacity(rule.wild_guards.len());
 
     let matched = match_pat_node(
         rule,
@@ -1511,26 +1628,68 @@ pub(super) fn try_match_rule(
         &mut local_sentinels,
         &mut bindings,
         &mut level_map,
+        &mut wild_captures,
     )?;
     if !matched {
         return Ok(None);
     }
 
-    let mut env = Env::new();
+    let mut resolved_bindings = Vec::with_capacity(rule.arity);
     for slot in bindings {
         let Some(v) = slot else {
             return Ok(None);
         };
-        env.push(v);
+        resolved_bindings.push(v);
     }
 
-    ctx.spend()?;
-    if level_map.is_empty() {
-        Ok(Some(ctx.eval_in(&rule.rhs, &env, depth - 1)?))
-    } else {
-        let rhs_inst = subst_level_core(&rule.rhs, &level_map);
-        Ok(Some(ctx.eval_in(&rhs_inst, &env, depth - 1)?))
+    Ok(Some(RuleMatchCapture {
+        bindings: resolved_bindings,
+        level_map,
+        wild_captures,
+        next_sentinel,
+    }))
+}
+
+/// Evaluate `rule.rhs` from a validated `RuleMatchCapture`.
+pub(super) fn eval_rule_rhs(
+    rule: &RewriteRule,
+    cap: &RuleMatchCapture,
+    ctx: &mut EvalCtx<'_>,
+    depth: u32,
+) -> Result<Value, EvalError> {
+    if depth == 0 {
+        return Err(EvalError {
+            msg: "maximum evaluation depth exceeded (diverging term or excessively deep nesting)"
+                .to_string(),
+        });
     }
+    let env: Env = cap.bindings.iter().cloned().collect();
+    ctx.spend()?;
+    if cap.level_map.is_empty() {
+        ctx.eval_in(&rule.rhs, &env, depth - 1)
+    } else {
+        let rhs_inst = subst_level_core(&rule.rhs, &cap.level_map);
+        ctx.eval_in(&rhs_inst, &env, depth - 1)
+    }
+}
+
+/// Try matching an *unconditional* `rule` against an already-WHNF'd stuck
+/// neutral `target_root` (without re-calling `whnf_in` on `target_root` itself
+/// to avoid self-re-entry). Guarded rules are skipped here and handled in
+/// `ConvCtx::norm_for_conv`.
+pub(super) fn try_match_rule(
+    rule: &RewriteRule,
+    target_root: &Value,
+    ctx: &mut EvalCtx<'_>,
+    depth: u32,
+) -> Result<Option<Value>, EvalError> {
+    if !rule.is_unconditional() {
+        return Ok(None);
+    }
+    let Some(cap) = try_match_rule_capture(rule, target_root, 0, ctx, depth)? else {
+        return Ok(None);
+    };
+    Ok(Some(eval_rule_rhs(rule, &cap, ctx, depth)?))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1546,6 +1705,7 @@ fn match_pat_node(
     local_sentinels: &mut Vec<usize>,
     bindings: &mut [Option<Value>],
     level_map: &mut HashMap<u32, Level>,
+    wild_captures: &mut Vec<(Value, Vec<usize>)>,
 ) -> Result<bool, EvalError> {
     if depth == 0 {
         return Err(EvalError {
@@ -1597,6 +1757,14 @@ fn match_pat_node(
         ) {
             return Ok(false);
         }
+        let mut cap_sentinels = Vec::with_capacity(allowed_locals.len());
+        for &d in allowed_locals {
+            let Some(&s_lvl) = local_sentinels.get(d) else {
+                return Ok(false);
+            };
+            cap_sentinels.push(s_lvl);
+        }
+        wild_captures.push((val_ref.clone(), cap_sentinels));
         return Ok(true);
     }
 
@@ -1647,6 +1815,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             )? {
                 return Ok(false);
             }
@@ -1662,6 +1831,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             )
         }
         (Pat::Pair(pa, pb), Value::Pair(va, vb))
@@ -1679,6 +1849,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             )? {
                 return Ok(false);
             }
@@ -1694,6 +1865,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             )
         }
         (Pat::Fst(p), Value::Fst(v))
@@ -1712,6 +1884,7 @@ fn match_pat_node(
             local_sentinels,
             bindings,
             level_map,
+            wild_captures,
         ),
         (Pat::Lam(pbody), Value::Lam { body, .. }) => {
             if let Some(v) = is_unary_miller_var(pbody) {
@@ -1740,6 +1913,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             );
             local_sentinels.pop();
             res
@@ -1768,6 +1942,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             );
             local_sentinels.pop();
             res
@@ -1796,6 +1971,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             )? {
                 return Ok(false);
             }
@@ -1825,6 +2001,7 @@ fn match_pat_node(
                 local_sentinels,
                 bindings,
                 level_map,
+                wild_captures,
             );
             local_sentinels.pop();
             res

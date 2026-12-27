@@ -37,12 +37,12 @@ pub use pretty::{
     pretty_value_display, pretty_value_in_ctx,
 };
 pub use prim::{eval_prim_type, prim_conv_type, prim_type_core};
-pub use quote::{quote, quote_m};
+pub use quote::{quote, quote_m, quote_typed_m};
 pub use rewrite::{
     apply_pat_subst, classify_lhs_head, core_to_pat, cpo_gt, has_free_local,
     is_admissible_prim_head, is_unary_miller_var, unify_pats, validate_direction,
     validate_direction_pat, DirectionReject, Pat, PatUnify, RewriteHead, RewriteReject,
-    RewriteRule, RewriteTable,
+    RewriteRule, RewriteTable, SortFamilyGuard, WildEqGuard,
 };
 pub use subst::{
     level_vars_constraint, level_vars_core, level_vars_value, level_vars_value_effective,
