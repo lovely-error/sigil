@@ -3849,3 +3849,107 @@ fn rewrite_gate3b_binder_aware_overlaps_under_pat_local() {
     ));
     assert_eq!(c_join.rewrite_rules().len(), 2);
 }
+
+#[test]
+fn rewrite_gate3b_catches_definitional_wild_eq_guard_overlap() {
+    // Regression for Issue #6 (Option 6A): `r1` has a forced `Pat::Wild { orig: B }`
+    // inside `sup Unit B () h` (matched definitionally via `WildEqGuard`), while `r2`
+    // matches `W Unit B1` + `sup Unit B2 () h` where `B1 = \u. path Unit u ()` and
+    // `B2 = \u. path Unit () ()` (`B1 ≡ B2` by Unit-eta, but syntactically non-unifiable).
+    // Gate 3B must NOT return `NoOverlap` from syntactic unification of `Wild::orig`.
+    let c = check_program(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot4 : Bool -> Bool = \b. bnot2 (bnot2 b);
+        def B1 : Unit -> * = \u. path Unit u ();
+        def B2 : Unit -> * = \u. path Unit () ();
+
+        def r2 :
+          (f : Unit -> W Unit B1 -> Bool) ->
+          (g : Unit -> W Unit B1 -> Bool) ->
+          (b : Bool) -> (h : B1 () -> W Unit B1) ->
+          path Bool
+            (either_rect Unit Unit (\_. W Unit B1 -> Bool) f g (bnot4 b) (sup Unit B2 () h))
+            (either_rect Unit Unit (\_. W Unit B1 -> Bool) f g b (sup Unit B2 () h)) =
+          \f g b h. either_rect Unit Unit
+            (\c. path Bool
+              (either_rect Unit Unit (\_. W Unit B1 -> Bool) f g (bnot4 c) (sup Unit B2 () h))
+              (either_rect Unit Unit (\_. W Unit B1 -> Bool) f g c (sup Unit B2 () h)))
+            (\_. id_path Bool (f () (sup Unit B2 () h)))
+            (\_. id_path Bool (g () (sup Unit B2 () h)))
+            b;
+
+        def r1 : (B : Unit -> *) ->
+          (f : Unit -> W Unit B -> Bool) ->
+          (g : Unit -> W Unit B -> Bool) ->
+          (b : Bool) -> (h : B () -> W Unit B) ->
+          path Bool
+            (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot4 b) (sup Unit B () h))
+            (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot2 b) (sup Unit B () h)) =
+          \B f g b h. either_rect Unit Unit
+            (\c. path Bool
+              (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot4 c) (sup Unit B () h))
+              (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot2 c) (sup Unit B () h)))
+            (\_. id_path Bool (f () (sup Unit B () h)))
+            (\_. id_path Bool (g () (sup Unit B () h)))
+            b;
+
+        rewrite r2;
+        rewrite r1;
+        "#
+    ))
+    .expect("must parse");
+    assert!(c.decls.iter().all(|d| d.ok));
+    assert!(c.rewrites[0].outcome.is_ok());
+    assert!(
+        matches!(
+            c.rewrites[1].outcome,
+            Err(RewriteReject::NonJoinableRuleCp { .. })
+        ),
+        "expected NonJoinableRuleCp for definitional WildEqGuard overlap, got {:?}",
+        c.rewrites[1].outcome
+    );
+
+    // Control: disjoint non-wild heads (`W Unit B` vs `W Bool B`) with forced
+    // `Pat::Wild` still separate cleanly as `NoOverlap`.
+    let c_disjoint = ok(&format!(
+        r#"{RW_PRELUDE}
+        def bnot2 : Bool -> Bool = \b. bnot (bnot b);
+        def bnot4 : Bool -> Bool = \b. bnot2 (bnot2 b);
+
+        def r_u : (B : Unit -> *) ->
+          (f : Unit -> W Unit B -> Bool) ->
+          (g : Unit -> W Unit B -> Bool) ->
+          (b : Bool) -> (h : B () -> W Unit B) ->
+          path Bool
+            (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot4 b) (sup Unit B () h))
+            (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot2 b) (sup Unit B () h)) =
+          \B f g b h. either_rect Unit Unit
+            (\c. path Bool
+              (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot4 c) (sup Unit B () h))
+              (either_rect Unit Unit (\_. W Unit B -> Bool) f g (bnot2 c) (sup Unit B () h)))
+            (\_. id_path Bool (f () (sup Unit B () h)))
+            (\_. id_path Bool (g () (sup Unit B () h)))
+            b;
+
+        def r_b : (B : Bool -> *) ->
+          (f : Unit -> W Bool B -> Bool) ->
+          (g : Unit -> W Bool B -> Bool) ->
+          (b : Bool) -> (a : Bool) -> (h : B a -> W Bool B) ->
+          path Bool
+            (either_rect Unit Unit (\_. W Bool B -> Bool) f g (bnot4 b) (sup Bool B a h))
+            (either_rect Unit Unit (\_. W Bool B -> Bool) f g b (sup Bool B a h)) =
+          \B f g b a h. either_rect Unit Unit
+            (\c. path Bool
+              (either_rect Unit Unit (\_. W Bool B -> Bool) f g (bnot4 c) (sup Bool B a h))
+              (either_rect Unit Unit (\_. W Bool B -> Bool) f g c (sup Bool B a h)))
+            (\_. id_path Bool (f () (sup Bool B a h)))
+            (\_. id_path Bool (g () (sup Bool B a h)))
+            b;
+
+        rewrite r_u;
+        rewrite r_b;
+        "#
+    ));
+    assert_eq!(c_disjoint.rewrite_rules().len(), 2);
+}

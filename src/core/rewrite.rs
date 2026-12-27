@@ -981,6 +981,68 @@ pub fn unify_pats(p1: &Pat, p2: &Pat, total_vars: usize) -> PatUnify {
     unify_pats_nested(p1, p2, total_vars, total_vars, 0)
 }
 
+struct DeferredWild {
+    lhs: Pat,
+    rhs: Pat,
+    depth: usize,
+    bdepth: usize,
+}
+
+/// Tag for canonical, injective type formers (which never participate in
+/// type-level η or irrelevance, so two distinct tags are provably non-convertible).
+fn canonical_type_tag(p: &Pat) -> Option<u8> {
+    match p {
+        Pat::Sort(_) => Some(0),
+        Pat::Prim(Prim::Unit) => Some(1),
+        Pat::Prim(Prim::Void) => Some(2),
+        Pat::Pi { .. } => Some(3),
+        Pat::Sigma { .. } => Some(4),
+        Pat::Either(_, _) => Some(5),
+        Pat::Quotient(_, _) => Some(6),
+        Pat::App(f, _) if matches!(f.as_ref(), Pat::App(h, _) if matches!(h.as_ref(), Pat::Prim(Prim::W))) => {
+            Some(7)
+        }
+        _ => None,
+    }
+}
+
+/// Conservatively check whether two already-substituted patterns are provably
+/// non-convertible under every possible instantiation (distinct canonical sum
+/// injections or distinct rigid type formers / concrete sorts).
+fn pats_provably_apart(a: &Pat, b: &Pat) -> bool {
+    match (a, b) {
+        (Pat::Inl(_), Pat::Inr(_)) | (Pat::Inr(_), Pat::Inl(_)) => true,
+        (Pat::Inl(x), Pat::Inl(y)) | (Pat::Inr(x), Pat::Inr(y)) => pats_provably_apart(x, y),
+        (Pat::Sort(s1), Pat::Sort(s2)) => match (s1, s2) {
+            (Sort::Star, Sort::Type(_)) | (Sort::Type(_), Sort::Star) => true,
+            (Sort::Type(Level::Const(m)), Sort::Type(Level::Const(n))) => m != n,
+            _ => false,
+        },
+        (Pat::Either(a1, b1), Pat::Either(a2, b2)) => {
+            pats_provably_apart(a1, a2) || pats_provably_apart(b1, b2)
+        }
+        (Pat::Pi { dom: d1, cod: c1 }, Pat::Pi { dom: d2, cod: c2 })
+        | (Pat::Sigma { dom: d1, cod: c1 }, Pat::Sigma { dom: d2, cod: c2 }) => {
+            pats_provably_apart(d1, d2) || pats_provably_apart(c1, c2)
+        }
+        (Pat::Quotient(a1, _), Pat::Quotient(a2, _)) => pats_provably_apart(a1, a2),
+        (Pat::App(f1, _), Pat::App(f2, _))
+            if matches!(f1.as_ref(), Pat::App(h, _) if matches!(h.as_ref(), Pat::Prim(Prim::W)))
+                && matches!(f2.as_ref(), Pat::App(h, _) if matches!(h.as_ref(), Pat::Prim(Prim::W))) =>
+        {
+            if let (Pat::App(_, a1), Pat::App(_, a2)) = (f1.as_ref(), f2.as_ref()) {
+                pats_provably_apart(a1, a2)
+            } else {
+                false
+            }
+        }
+        _ => match (canonical_type_tag(a), canonical_type_tag(b)) {
+            (Some(t1), Some(t2)) => t1 != t2,
+            _ => false,
+        },
+    }
+}
+
 /// Unify `inner_pat` (pattern variables `0..inner_arity`, closed at root) against
 /// `outer_sub` (a subterm of an outer LHS sitting under `outer_bdepth` enclosing
 /// binders, whose pattern variables are `inner_arity..total_vars`).
@@ -989,6 +1051,11 @@ pub fn unify_pats(p1: &Pat, p2: &Pat, total_vars: usize) -> PatUnify {
 /// depth `bdepth`) may be captured by inner variables (`< inner_arity`) because
 /// `inner` executes *inside* `outer`'s binders at runtime, whereas outer
 /// variables (`>= inner_arity`) may never capture any local.
+///
+/// Forced dot-patterns (`Pat::Wild`) are deferred to Phase 2 after the non-wild
+/// skeleton unifies: because `WildEqGuard` checks *definitional* equality at
+/// runtime, syntactic non-unifiability at a `Wild` slot never proves `NoOverlap`
+/// unless the substituted terms are provably apart (`pats_provably_apart`).
 pub fn unify_pats_nested(
     inner_pat: &Pat,
     outer_sub: &Pat,
@@ -997,6 +1064,7 @@ pub fn unify_pats_nested(
     outer_bdepth: usize,
 ) -> PatUnify {
     let mut subst = vec![None; total_vars];
+    let mut deferred: Vec<DeferredWild> = Vec::new();
     let step = unify_pat_in(
         inner_pat,
         outer_sub,
@@ -1005,26 +1073,64 @@ pub fn unify_pats_nested(
         0,
         inner_arity,
         outer_bdepth,
+        &mut deferred,
     );
     match step {
-        UnifyStep::Ok => {
-            // Post-check: no outer variable (`>= inner_arity`) may transitively
-            // resolve to a term containing a free local (escaping `outer`'s binders).
-            if outer_bdepth > 0 {
-                for w in inner_arity..total_vars {
-                    if subst[w].is_some() {
-                        let resolved = apply_pat_subst_shifted(&Pat::Var(w), &subst, 0);
-                        if has_free_local(&resolved, 0) {
-                            return PatUnify::NoOverlap;
-                        }
-                    }
+        UnifyStep::Fail => return PatUnify::NoOverlap,
+        UnifyStep::Ambiguous => return PatUnify::Ambiguous,
+        UnifyStep::Ok => {}
+    }
+
+    // Phase 1 outer-variable escape check: a non-wild outer variable (`>= inner_arity`)
+    // transitively referencing a free local cannot match at runtime.
+    if outer_bdepth > 0 {
+        for w in inner_arity..total_vars {
+            if subst[w].is_some() {
+                let resolved = apply_pat_subst_shifted(&Pat::Var(w), &subst, 0);
+                if has_free_local(&resolved, 0) {
+                    return PatUnify::NoOverlap;
                 }
             }
-            PatUnify::Unified(subst)
         }
-        UnifyStep::Fail => PatUnify::NoOverlap,
-        UnifyStep::Ambiguous => PatUnify::Ambiguous,
     }
+
+    // Phase 2: resolve deferred `Pat::Wild` constraints conservatively.
+    while let Some(dw) = deferred.pop() {
+        let a_inst = apply_pat_subst_shifted(&dw.lhs, &subst, dw.bdepth);
+        let b_inst = apply_pat_subst_shifted(&dw.rhs, &subst, dw.bdepth);
+        if pats_provably_apart(&a_inst, &b_inst) {
+            return PatUnify::NoOverlap;
+        }
+        let step2 = unify_pat_in(
+            &dw.lhs,
+            &dw.rhs,
+            &mut subst,
+            dw.depth,
+            dw.bdepth,
+            inner_arity,
+            outer_bdepth,
+            &mut deferred,
+        );
+        match step2 {
+            UnifyStep::Ok => {}
+            // Syntactic unification failure at a `Pat::Wild` slot does NOT rule out
+            // definitional equality under `WildEqGuard` (e.g. Unit/Sigma/Void/PMCT eta).
+            UnifyStep::Fail | UnifyStep::Ambiguous => return PatUnify::Ambiguous,
+        }
+    }
+
+    if outer_bdepth > 0 {
+        for w in inner_arity..total_vars {
+            if subst[w].is_some() {
+                let resolved = apply_pat_subst_shifted(&Pat::Var(w), &subst, 0);
+                if has_free_local(&resolved, 0) {
+                    return PatUnify::Ambiguous;
+                }
+            }
+        }
+    }
+
+    PatUnify::Unified(subst)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1222,37 +1328,6 @@ fn is_pat_neutral(p: &Pat) -> bool {
     ) || matches!(p, Pat::Prim(pr) if pr.is_callable_const())
 }
 
-fn pat_only_uses_allowed_locals(p: &Pat, bdepth: usize, inner: usize, allowed: &[usize]) -> bool {
-    match p {
-        Pat::Local(ix) => {
-            if *ix < inner {
-                true
-            } else {
-                let outer = *ix - inner;
-                if outer < bdepth {
-                    allowed.contains(&(bdepth - 1 - outer))
-                } else {
-                    false
-                }
-            }
-        }
-        Pat::Wild { orig, .. } => pat_only_uses_allowed_locals(orig, bdepth, inner, allowed),
-        Pat::Var(_) | Pat::Sort(_) | Pat::Prim(_) => true,
-        Pat::Pi { dom, cod } | Pat::Sigma { dom, cod } => {
-            pat_only_uses_allowed_locals(dom, bdepth, inner, allowed)
-                && pat_only_uses_allowed_locals(cod, bdepth, inner + 1, allowed)
-        }
-        Pat::Lam(b) => pat_only_uses_allowed_locals(b, bdepth, inner + 1, allowed),
-        Pat::Pair(a, b) | Pat::Either(a, b) | Pat::Quotient(a, b) | Pat::App(a, b) => {
-            pat_only_uses_allowed_locals(a, bdepth, inner, allowed)
-                && pat_only_uses_allowed_locals(b, bdepth, inner, allowed)
-        }
-        Pat::Fst(a) | Pat::Snd(a) | Pat::Inl(a) | Pat::Inr(a) | Pat::QuotMk(a) => {
-            pat_only_uses_allowed_locals(a, bdepth, inner, allowed)
-        }
-    }
-}
-
 fn pat_contains_wild(p: &Pat) -> bool {
     match p {
         Pat::Wild { .. } => true,
@@ -1277,6 +1352,7 @@ fn unify_miller_with_body(
     bdepth: usize,
     inner_arity: usize,
     outer_bdepth: usize,
+    deferred: &mut Vec<DeferredWild>,
 ) -> UnifyStep {
     if pat_contains_wild(body) || has_free_local(body, 1) {
         return UnifyStep::Ambiguous;
@@ -1295,6 +1371,7 @@ fn unify_miller_with_body(
         bdepth,
         inner_arity,
         outer_bdepth,
+        deferred,
     )
 }
 
@@ -1306,6 +1383,7 @@ fn unify_binder_body(
     bdepth: usize,
     inner_arity: usize,
     outer_bdepth: usize,
+    deferred: &mut Vec<DeferredWild>,
 ) -> UnifyStep {
     match (is_unary_miller_var(b1), is_unary_miller_var(b2)) {
         (Some(v1), Some(v2)) => unify_pat_in(
@@ -1316,13 +1394,28 @@ fn unify_binder_body(
             bdepth,
             inner_arity,
             outer_bdepth,
+            deferred,
         ),
-        (Some(v1), None) => {
-            unify_miller_with_body(v1, b2, subst, depth, bdepth, inner_arity, outer_bdepth)
-        }
-        (None, Some(v2)) => {
-            unify_miller_with_body(v2, b1, subst, depth, bdepth, inner_arity, outer_bdepth)
-        }
+        (Some(v1), None) => unify_miller_with_body(
+            v1,
+            b2,
+            subst,
+            depth,
+            bdepth,
+            inner_arity,
+            outer_bdepth,
+            deferred,
+        ),
+        (None, Some(v2)) => unify_miller_with_body(
+            v2,
+            b1,
+            subst,
+            depth,
+            bdepth,
+            inner_arity,
+            outer_bdepth,
+            deferred,
+        ),
         (None, None) => unify_pat_in(
             b1,
             b2,
@@ -1331,6 +1424,7 @@ fn unify_binder_body(
             bdepth + 1,
             inner_arity,
             outer_bdepth,
+            deferred,
         ),
     }
 }
@@ -1366,6 +1460,7 @@ fn bind_pat_var(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unify_pat_in(
     p1: &Pat,
     p2: &Pat,
@@ -1374,6 +1469,7 @@ fn unify_pat_in(
     bdepth: usize,
     inner_arity: usize,
     outer_bdepth: usize,
+    deferred: &mut Vec<DeferredWild>,
 ) -> UnifyStep {
     let a = resolve_pat_var(p1, subst, bdepth);
     let b = resolve_pat_var(p2, subst, bdepth);
@@ -1381,48 +1477,36 @@ fn unify_pat_in(
         // Conservative fail-closed guard for any remaining unary Miller pattern
         // `App(Var(v), Local(0))` against ANY pattern (including `Pat::Var` and
         // `Pat::Wild`, which would otherwise fail on `has_free_local` or
-        // `pat_only_uses_allowed_locals` and falsely report `NoOverlap`).
+        // `Pat::Wild` deferral and falsely report `NoOverlap`).
         (m, _) | (_, m) if depth > 0 && is_unary_miller_var(m).is_some() => UnifyStep::Ambiguous,
-        (
-            Pat::Wild {
-                allowed_locals: a1,
-                orig: o1,
-            },
-            Pat::Wild {
-                allowed_locals: a2,
-                orig: o2,
-            },
-        ) => {
-            if !pat_only_uses_allowed_locals(o2, bdepth, 0, a1)
-                || !pat_only_uses_allowed_locals(o1, bdepth, 0, a2)
-            {
-                return UnifyStep::Fail;
-            }
-            unify_pat_in(o1, o2, subst, depth, bdepth, inner_arity, outer_bdepth)
+        // Defer `Pat::Wild` forced dot-patterns until after the non-wild skeleton
+        // unifies so definitional `WildEqGuard` overlaps cannot be falsely dropped.
+        (Pat::Wild { orig: o1, .. }, Pat::Wild { orig: o2, .. }) => {
+            deferred.push(DeferredWild {
+                lhs: (**o1).clone(),
+                rhs: (**o2).clone(),
+                depth,
+                bdepth,
+            });
+            UnifyStep::Ok
         }
-        (
-            Pat::Wild {
-                allowed_locals,
-                orig,
-            },
-            other,
-        ) => {
-            if !pat_only_uses_allowed_locals(other, bdepth, 0, allowed_locals) {
-                return UnifyStep::Fail;
-            }
-            unify_pat_in(orig, other, subst, depth, bdepth, inner_arity, outer_bdepth)
+        (Pat::Wild { orig, .. }, other) => {
+            deferred.push(DeferredWild {
+                lhs: (**orig).clone(),
+                rhs: other.clone(),
+                depth,
+                bdepth,
+            });
+            UnifyStep::Ok
         }
-        (
-            other,
-            Pat::Wild {
-                allowed_locals,
-                orig,
-            },
-        ) => {
-            if !pat_only_uses_allowed_locals(other, bdepth, 0, allowed_locals) {
-                return UnifyStep::Fail;
-            }
-            unify_pat_in(other, orig, subst, depth, bdepth, inner_arity, outer_bdepth)
+        (other, Pat::Wild { orig, .. }) => {
+            deferred.push(DeferredWild {
+                lhs: other.clone(),
+                rhs: (**orig).clone(),
+                depth,
+                bdepth,
+            });
+            UnifyStep::Ok
         }
         (Pat::Var(v1), Pat::Var(v2)) if v1 == v2 => UnifyStep::Ok,
         // Always bind an inner var (`< inner_arity`) to an outer var (`>= inner_arity`)
@@ -1464,10 +1548,26 @@ fn unify_pat_in(
         },
         (Pat::Pi { dom: d1, cod: c1 }, Pat::Pi { dom: d2, cod: c2 })
         | (Pat::Sigma { dom: d1, cod: c1 }, Pat::Sigma { dom: d2, cod: c2 }) => {
-            match unify_pat_in(d1, d2, subst, depth + 1, bdepth, inner_arity, outer_bdepth) {
-                UnifyStep::Ok => {
-                    unify_binder_body(c1, c2, subst, depth, bdepth, inner_arity, outer_bdepth)
-                }
+            match unify_pat_in(
+                d1,
+                d2,
+                subst,
+                depth + 1,
+                bdepth,
+                inner_arity,
+                outer_bdepth,
+                deferred,
+            ) {
+                UnifyStep::Ok => unify_binder_body(
+                    c1,
+                    c2,
+                    subst,
+                    depth,
+                    bdepth,
+                    inner_arity,
+                    outer_bdepth,
+                    deferred,
+                ),
                 other => other,
             }
         }
@@ -1475,10 +1575,26 @@ fn unify_pat_in(
         | (Pat::Either(a1, b1), Pat::Either(a2, b2))
         | (Pat::Quotient(a1, b1), Pat::Quotient(a2, b2))
         | (Pat::App(a1, b1), Pat::App(a2, b2)) => {
-            match unify_pat_in(a1, a2, subst, depth + 1, bdepth, inner_arity, outer_bdepth) {
-                UnifyStep::Ok => {
-                    unify_pat_in(b1, b2, subst, depth + 1, bdepth, inner_arity, outer_bdepth)
-                }
+            match unify_pat_in(
+                a1,
+                a2,
+                subst,
+                depth + 1,
+                bdepth,
+                inner_arity,
+                outer_bdepth,
+                deferred,
+            ) {
+                UnifyStep::Ok => unify_pat_in(
+                    b1,
+                    b2,
+                    subst,
+                    depth + 1,
+                    bdepth,
+                    inner_arity,
+                    outer_bdepth,
+                    deferred,
+                ),
                 other => other,
             }
         }
@@ -1486,12 +1602,26 @@ fn unify_pat_in(
         | (Pat::Snd(x), Pat::Snd(y))
         | (Pat::Inl(x), Pat::Inl(y))
         | (Pat::Inr(x), Pat::Inr(y))
-        | (Pat::QuotMk(x), Pat::QuotMk(y)) => {
-            unify_pat_in(x, y, subst, depth + 1, bdepth, inner_arity, outer_bdepth)
-        }
-        (Pat::Lam(x), Pat::Lam(y)) => {
-            unify_binder_body(x, y, subst, depth, bdepth, inner_arity, outer_bdepth)
-        }
+        | (Pat::QuotMk(x), Pat::QuotMk(y)) => unify_pat_in(
+            x,
+            y,
+            subst,
+            depth + 1,
+            bdepth,
+            inner_arity,
+            outer_bdepth,
+            deferred,
+        ),
+        (Pat::Lam(x), Pat::Lam(y)) => unify_binder_body(
+            x,
+            y,
+            subst,
+            depth,
+            bdepth,
+            inner_arity,
+            outer_bdepth,
+            deferred,
+        ),
         // Conservative fail-closed guard for η-overlap between a lambda and a callable neutral
         // inside already-matched compound heads (`depth > 0`); at root `depth == 0`, a rule LHS
         // is never a `Lam` so a `Lam` subterm cannot match a rule root.

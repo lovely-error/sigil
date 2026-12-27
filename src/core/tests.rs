@@ -1115,7 +1115,11 @@ fn rewrite_unify_pats_wild_wild_checks_orig_and_scope() {
         other => panic!("expected PatUnify::Unified, got {other:?}"),
     }
 
-    // 3. Scope mismatch under a binder (`allowed_locals: []` vs `Local(0)`) must fail.
+    // 3. Scope mismatch under a binder (`allowed_locals: []` vs `Local(0)`) cannot
+    //    be declared `NoOverlap`, because at runtime `WildEqGuard` checks definitional
+    //    equality (e.g., `\u. ()` at `Unit` matches BOTH `orig: Var(0) := ()` with
+    //    `allowed_locals: []` AND `orig: Local(0)` with `allowed_locals: [0]`).
+    //    Gate 3B must fail closed as `Ambiguous`.
     let lam_no_local = Pat::Lam(Box::new(Pat::Wild {
         allowed_locals: vec![],
         orig: Box::new(Pat::Var(0)),
@@ -1126,6 +1130,6 @@ fn rewrite_unify_pats_wild_wild_checks_orig_and_scope() {
     }));
     assert!(matches!(
         unify_pats(&lam_no_local, &lam_uses_local, 1),
-        PatUnify::NoOverlap
+        PatUnify::Ambiguous
     ));
 }
