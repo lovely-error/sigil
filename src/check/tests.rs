@@ -3185,3 +3185,96 @@ fn rewrite_happly_fext_prop_admitted_and_scope_sound() {
         "#
     ));
 }
+
+#[test]
+fn scheme_projection_preserves_hidden_strict_gap_two() {
+    // Hidden intermediate `B` enforces `A < B < C` (i.e. `a + 2 <= c`).
+    // Using `A or C` (`Value::Either`, no closure env) ensures `B` does not
+    // appear in `ty_v` or `val_v`, so exact projection eliminates `B` from
+    // `scheme.vars` while preserving `Rel::Plus(2)`.
+    let base = "
+        def ReqLt2 : Type =
+          let A : Type = Type in
+          let B : Type = Type in
+          let C : Type = Type in
+          let w1 : B = A in
+          let w2 : C = B in
+          A or C;
+    ";
+    let c_ok = ok(&format!(
+        "{base} def good : ReqLt2 -> (Type0 or Type2) = \\x. x;"
+    ));
+    // `ReqLt2` has only 3 visible level vars (`ty` sort, `A`, `C`) — `B` is gone!
+    assert_eq!(c_ok.gschemes[0].vars.len(), 3, "scheme: {:?}", c_ok.gschemes[0]);
+    assert!(
+        c_ok.gschemes[0]
+            .constraints
+            .iter()
+            .any(|c| c.rel == crate::levels::Rel::Plus(2)),
+        "expected Rel::Plus(2) in projected scheme, got {:?}",
+        c_ok.gschemes[0].constraints
+    );
+    assert!(c_ok.ucons.is_empty(), "ucons must be cleared after def commit");
+
+    // `Type1 or Type2` satisfies `1 < 2` and `2 <= 2`, so ONLY `a + 2 <= c` rejects it!
+    for bad_ty in ["Type0 or Type1", "Type1 or Type2"] {
+        let c_bad = check_program(&format!(
+            "{base} def bad : ReqLt2 -> ({bad_ty}) = \\x. x;"
+        ))
+        .expect("must parse");
+        assert!(!c_bad.decls[1].ok, "{bad_ty} must violate a + 2 <= c");
+        assert!(
+            c_bad.decls[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("universe inconsistency"),
+            "expected universe inconsistency for {bad_ty}, got: {:?}",
+            c_bad.decls[1].error
+        );
+    }
+}
+
+#[test]
+fn scheme_projection_eliminates_dead_vars_and_scales_type_poly_chain() {
+    let c = ok("
+        def Bool : * = Unit or Unit;
+        def Bf : Bool -> * = \\b. either_rect Unit Unit (\\_. *) (\\_. Void) (\\_. Unit) b;
+        def WNat : * = W Bool Bf;
+        def id (A : Type) (x : A) : A = x;
+        def path (T : Type) (a : T) (b : T) : * = (P : T -> *) -> P a -> P b;
+        def id_path (T : Type) (x : T) : path T x x = \\P h. h;
+        def path_symm (T : Type) (a : T) (b : T) (p : path T a b) : path T b a =
+          p (\\z. path T z a) (id_path T a);
+        def path_trans (T : Type) (a : T) (b : T) (c : T)
+          (p : path T a b) (q : path T b c) : path T a c =
+          q (\\z. path T a z) p;
+        def comp (A : Type) (B : Type) (C : Type) (g : B -> C) (f : A -> B) (x : A) : C =
+          g (f x);
+        def use_chain : path Type1 (comp Type0 Type0 Type0 (id Type0) (id Type0) Unit) Unit =
+          path_trans Type1
+            (comp Type0 Type0 Type0 (id Type0) (id Type0) Unit)
+            (id Type0 Unit)
+            Unit
+            (id_path Type1 Unit)
+            (path_symm Type1 Unit Unit (id_path Type1 Unit));
+    ");
+    // Concrete `*`-only defs have zero scheme vars and zero constraints even after using `W`/`either_rect`.
+    for i in 0..3 {
+        assert!(
+            c.gschemes[i].vars.is_empty() && c.gschemes[i].constraints.is_empty(),
+            "def {} should have empty scheme, got {:?}",
+            c.gnames[i],
+            c.gschemes[i]
+        );
+    }
+    // `id` and `path` have strictly 1 visible var and 0 constraints.
+    assert_eq!(c.gschemes[3].vars.len(), 1);
+    assert!(c.gschemes[3].constraints.is_empty());
+    assert_eq!(c.gschemes[4].vars.len(), 1);
+    assert!(c.gschemes[4].constraints.is_empty());
+    // `comp` has strictly 3 visible vars (A, B, C) and 0 constraints.
+    assert_eq!(c.gschemes[8].vars.len(), 3);
+    assert!(c.gschemes[8].constraints.is_empty());
+    assert!(c.ucons.is_empty());
+}

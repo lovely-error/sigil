@@ -470,6 +470,8 @@ struct HoleSnapshot {
 #[derive(Clone)]
 struct Checkpoint {
     ucons: usize,
+    #[cfg(debug_assertions)]
+    level_next: u32,
     metas: HashMap<u32, MetaEntry>,
     postponed: usize,
 }
@@ -878,6 +880,8 @@ impl Checker {
     fn ucheckpoint(&self) -> Checkpoint {
         Checkpoint {
             ucons: self.ucons.len(),
+            #[cfg(debug_assertions)]
+            level_next: self.levels.next_id(),
             metas: self.metas.clone(),
             postponed: self.postponed.len(),
         }

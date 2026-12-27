@@ -17,7 +17,9 @@
 //!   mutable state), so parallel test runs and independent `Checker` instances
 //!   are completely isolated and deterministic.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
 /// A universe level: concrete `Const(n)` (`Type0`, `Type1`, ...) or an
@@ -48,16 +50,38 @@ impl fmt::Display for Sort {
     }
 }
 
-/// Relation between levels: `<=` (cumulativity, formation bounds) or `<`
-/// (axiom `Type(l) : Type(?m)` needs `l < ?m`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Relation between levels: `<=` (`Le`, offset 0), `<` (`Lt`, offset 1), or
+/// `Plus(k)` (`lhs + k <= rhs`, canonicalized so `0 => Le`, `1 => Lt`, and
+/// `k >= 2` represents projected strict chains such as `a < ?m < b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rel {
     Le,
     Lt,
+    Plus(u32),
+}
+
+impl Rel {
+    /// Non-negative integer offset `k` such that `lhs rel rhs` means `lhs + k <= rhs`.
+    pub fn offset(self) -> u32 {
+        match self {
+            Rel::Le => 0,
+            Rel::Lt => 1,
+            Rel::Plus(k) => k,
+        }
+    }
+
+    /// Canonical constructor from a non-negative offset `k` (`lhs + k <= rhs`).
+    pub fn from_offset(k: u32) -> Self {
+        match k {
+            0 => Rel::Le,
+            1 => Rel::Lt,
+            k => Rel::Plus(k),
+        }
+    }
 }
 
 /// One level constraint `lhs rel rhs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Constraint {
     pub lhs: Level,
     pub rhs: Level,
@@ -66,17 +90,33 @@ pub struct Constraint {
 
 impl Constraint {
     pub fn new(lhs: Level, rel: Rel, rhs: Level) -> Self {
-        Self { lhs, rel, rhs }
+        Self {
+            lhs,
+            rhs,
+            rel: Rel::from_offset(rel.offset()),
+        }
+    }
+
+    /// True if the constraint is unconditionally satisfied under the `>= 0`
+    /// variable floor (e.g. `a <= a`, `0 <= ?v`, or a valid concrete bound).
+    pub fn is_trivial(&self) -> bool {
+        let off = self.rel.offset();
+        match (self.lhs, self.rhs) {
+            (a, b) if a == b && off == 0 => true,
+            (Level::Const(0), Level::Var(_)) if off == 0 => true,
+            (Level::Const(m), Level::Const(n)) => (m as u64) + (off as u64) <= (n as u64),
+            _ => false,
+        }
     }
 }
 
 impl fmt::Display for Constraint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let op = match self.rel {
-            Rel::Le => "<=",
-            Rel::Lt => "<",
-        };
-        write!(f, "{} {op} {}", self.lhs, self.rhs)
+        match self.rel {
+            Rel::Le | Rel::Plus(0) => write!(f, "{} <= {}", self.lhs, self.rhs),
+            Rel::Lt | Rel::Plus(1) => write!(f, "{} < {}", self.lhs, self.rhs),
+            Rel::Plus(k) => write!(f, "{} + {k} <= {}", self.lhs, self.rhs),
+        }
     }
 }
 
@@ -114,6 +154,11 @@ impl LevelSupply {
     pub fn fresh_level(&mut self) -> Level {
         Level::Var(self.fresh())
     }
+
+    /// Next fresh level variable id that will be minted (monotone high-water mark).
+    pub fn next_id(&self) -> u32 {
+        self.next
+    }
 }
 
 /// Substitute levels through one side of a constraint.
@@ -129,58 +174,285 @@ pub fn subst_level_constraint(c: &Constraint, m: &HashMap<u32, Level>) -> Constr
     Constraint::new(subst_side(c.lhs, m), c.rel, subst_side(c.rhs, m))
 }
 
-/// Check a set of constraints for satisfiability. `Ok(())` means some
-/// assignment of `Type`-levels (`>= 0`) to variables satisfies all of them;
-/// `Err` describes one violated requirement (concrete contradiction or a
-/// negative cycle through variables).
-pub fn check_satisfiable(cs: &[Constraint]) -> Result<(), String> {
-    // Collect variable ids.
+/// A satisfiable difference-constraint graph together with Bellman-Ford
+/// potentials `pot` satisfying `w + pot[u] - pot[v] >= 0` for every edge
+/// `(u, v, w)`, ready for O(|V_vis| * (|E| + |V| log |V|)) exact projection.
+#[derive(Debug, Clone)]
+pub struct SolvedConstraints {
+    ids: Vec<u32>,
+    idx: HashMap<u32, usize>,
+    edges: Vec<(usize, usize, i64)>,
+    pot: Vec<i64>,
+}
+
+impl SolvedConstraints {
+    /// Exact existential projection of the solved constraint system onto
+    /// `visible` level variables (eliminating all hidden variables via Johnson
+    /// reweighting + Dijkstra from `visible ∪ {0}`, followed by 0-weight SCC
+    /// partitioning and exact transitive reduction).
+    ///
+    /// Semantic equivalence: for every assignment `σ : visible -> Z_{>= 0}`,
+    /// `(∃ τ : hidden -> Z_{>= 0}. (σ ∪ τ) |= cs)  <=>  σ |= projected`.
+    pub fn project(&self, visible: &[u32]) -> Result<Vec<Constraint>, String> {
+        let mut active_vis: Vec<(u32, usize)> = Vec::new();
+        let mut seen_vis: HashSet<u32> = HashSet::new();
+        for &v in visible {
+            if seen_vis.insert(v) {
+                if let Some(&node) = self.idx.get(&v) {
+                    active_vis.push((v, node));
+                }
+            }
+        }
+        if active_vis.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nvars = self.ids.len();
+        let z = nvars;
+        let nnodes = nvars + 1;
+        let nvis = active_vis.len();
+        let pz = nvis;
+        let k = nvis + 1;
+
+        let mut pnode = Vec::with_capacity(k);
+        for &(_, node) in &active_vis {
+            pnode.push(node);
+        }
+        pnode.push(z);
+
+        // Build Johnson-reweighted adjacency list (all edge weights >= 0).
+        let mut adj: Vec<Vec<(usize, i64)>> = vec![Vec::new(); nnodes];
+        for &(u, v, w) in &self.edges {
+            let rw = w
+                .checked_add(self.pot[u])
+                .and_then(|x| x.checked_sub(self.pot[v]))
+                .ok_or_else(|| "universe constraint arithmetic overflow".to_string())?;
+            debug_assert!(rw >= 0, "Bellman-Ford potential must yield non-negative edge");
+            adj[u].push((v, rw));
+        }
+
+        // Shortest paths between every pair in `active_vis ∪ {z}` via Dijkstra.
+        let mut dist_mat: Vec<Vec<Option<i64>>> = vec![vec![None; k]; k];
+        let mut d_rw = vec![i64::MAX; nnodes];
+        let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
+        for i in 0..k {
+            let src = pnode[i];
+            d_rw.fill(i64::MAX);
+            heap.clear();
+            d_rw[src] = 0;
+            heap.push(Reverse((0, src)));
+            while let Some(Reverse((d, u))) = heap.pop() {
+                if d > d_rw[u] {
+                    continue;
+                }
+                for &(v, rw) in &adj[u] {
+                    let nd = d
+                        .checked_add(rw)
+                        .ok_or_else(|| "universe constraint arithmetic overflow".to_string())?;
+                    if nd < d_rw[v] {
+                        d_rw[v] = nd;
+                        heap.push(Reverse((nd, v)));
+                    }
+                }
+            }
+            for j in 0..k {
+                let tgt = pnode[j];
+                if d_rw[tgt] != i64::MAX {
+                    let true_d = d_rw[tgt]
+                        .checked_sub(self.pot[src])
+                        .and_then(|x| x.checked_add(self.pot[tgt]))
+                        .ok_or_else(|| "universe constraint arithmetic overflow".to_string())?;
+                    dist_mat[i][j] = Some(true_d);
+                }
+            }
+        }
+
+        let same_scc = |a: usize, b: usize| -> bool {
+            matches!(
+                (dist_mat[a][b], dist_mat[b][a]),
+                (Some(d1), Some(d2)) if d1.checked_add(d2) == Some(0)
+            )
+        };
+
+        let mut out: Vec<Constraint> = Vec::new();
+
+        // 1. Variables in `z`'s 0-weight SCC are pinned to an exact constant `c >= 0`.
+        let mut assigned = vec![false; nvis];
+        for i in 0..nvis {
+            if same_scc(pz, i) {
+                assigned[i] = true;
+                let c_i64 = dist_mat[pz][i].expect("z-SCC distance exists");
+                debug_assert!(c_i64 >= 0);
+                let c = u32::try_from(c_i64)
+                    .map_err(|_| "universe constraint arithmetic overflow".to_string())?;
+                out.push(Constraint::new(
+                    Level::Var(active_vis[i].0),
+                    Rel::Le,
+                    Level::Const(c),
+                ));
+                if c > 0 {
+                    out.push(Constraint::new(
+                        Level::Const(c),
+                        Rel::Le,
+                        Level::Var(active_vis[i].0),
+                    ));
+                }
+            }
+        }
+
+        // 2. Partition remaining variables into equality SCCs (`d(u, v) = d(v, u) = 0`),
+        //    emitting a minimal cycle per SCC and keeping the first member as representative.
+        let mut reps: Vec<usize> = Vec::with_capacity(nvis + 1);
+        for i in 0..nvis {
+            if assigned[i] {
+                continue;
+            }
+            let mut scc = vec![i];
+            assigned[i] = true;
+            for j in (i + 1)..nvis {
+                if !assigned[j] && same_scc(i, j) {
+                    debug_assert_eq!(dist_mat[i][j], Some(0));
+                    debug_assert_eq!(dist_mat[j][i], Some(0));
+                    assigned[j] = true;
+                    scc.push(j);
+                }
+            }
+            reps.push(i);
+            if scc.len() >= 2 {
+                for w in 0..scc.len() {
+                    let u = active_vis[scc[w]].0;
+                    let v = active_vis[scc[(w + 1) % scc.len()]].0;
+                    out.push(Constraint::new(Level::Var(u), Rel::Le, Level::Var(v)));
+                }
+            }
+        }
+        reps.push(pz);
+
+        // 3. Exact transitive reduction on the quotient graph over `reps`
+        //    (strictly positive cycles guarantee unique minimal edge set).
+        for &a in &reps {
+            for &b in &reps {
+                if a == b {
+                    continue;
+                }
+                let Some(dab) = dist_mat[a][b] else {
+                    continue;
+                };
+                // Implicit `>= 0` floor (`a -> z` weight 0) is always enforced.
+                if b == pz && dab == 0 {
+                    continue;
+                }
+                let redundant = reps.iter().any(|&w| {
+                    w != a
+                        && w != b
+                        && matches!(
+                            (dist_mat[a][w], dist_mat[w][b]),
+                            (Some(daw), Some(dwb)) if (daw as i128) + (dwb as i128) <= (dab as i128)
+                        )
+                });
+                if redundant {
+                    continue;
+                }
+                if a == pz {
+                    debug_assert!(dab >= 0);
+                    let n = u32::try_from(dab)
+                        .map_err(|_| "universe constraint arithmetic overflow".to_string())?;
+                    out.push(Constraint::new(
+                        Level::Var(active_vis[b].0),
+                        Rel::Le,
+                        Level::Const(n),
+                    ));
+                } else if b == pz {
+                    debug_assert!(dab < 0);
+                    let m = u32::try_from(-dab)
+                        .map_err(|_| "universe constraint arithmetic overflow".to_string())?;
+                    out.push(Constraint::new(
+                        Level::Const(m),
+                        Rel::Le,
+                        Level::Var(active_vis[a].0),
+                    ));
+                } else {
+                    // Every positive-weight edge leaves `z`, so any path with `dab > 0`
+                    // factors through `pz` and was eliminated by `w = pz` above.
+                    debug_assert!(dab <= 0);
+                    let k = u32::try_from(-dab)
+                        .map_err(|_| "universe constraint arithmetic overflow".to_string())?;
+                    out.push(Constraint::new(
+                        Level::Var(active_vis[b].0),
+                        Rel::from_offset(k),
+                        Level::Var(active_vis[a].0),
+                    ));
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+/// Solve a set of difference constraints via Bellman-Ford, returning either
+/// the solved graph + Johnson potentials (for optional exact projection) or
+/// a descriptive unsatisfiability error.
+pub fn solve_constraints(cs: &[Constraint]) -> Result<SolvedConstraints, String> {
+    // Collect variable ids in O(|cs|) preserving first-seen order.
     let mut ids: Vec<u32> = Vec::new();
+    let mut idx: HashMap<u32, usize> = HashMap::new();
     for c in cs {
         for l in [c.lhs, c.rhs] {
             if let Level::Var(a) = l {
-                if !ids.contains(&a) {
+                if let Entry::Vacant(e) = idx.entry(a) {
+                    e.insert(ids.len());
                     ids.push(a);
                 }
             }
         }
     }
-    let idx: HashMap<u32, usize> = ids.iter().enumerate().map(|(i, a)| (*a, i)).collect();
     let nvars = ids.len();
     // Node `nvars` is the constant-zero reference. Edges `(u, v, w)` mean
     // `x_v <= x_u + w`. Variable nodes also get the `>= 0` floor as
     // `x_ref <= x_v + 0`.
     let z = nvars;
     let mut edges: Vec<(usize, usize, i64)> = Vec::new();
+    let mut edge_pos: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut push_edge = |u: usize, v: usize, w: i64| {
+        if u == v && w >= 0 {
+            return;
+        }
+        match edge_pos.entry((u, v)) {
+            Entry::Occupied(e) => {
+                let ei = *e.get();
+                if w < edges[ei].2 {
+                    edges[ei].2 = w;
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(edges.len());
+                edges.push((u, v, w));
+            }
+        }
+    };
+
     for c in cs {
         let (a, b) = (c.lhs, c.rhs);
-        // Strictness as offset: `a < b` iff `a + 1 <= b`.
-        let off: i64 = match c.rel {
-            Rel::Le => 0,
-            Rel::Lt => 1,
-        };
+        let off = c.rel.offset() as i64;
         match (a, b) {
             (Level::Const(m), Level::Const(n)) => {
-                let ok = match c.rel {
-                    Rel::Le => m as i64 <= n as i64,
-                    Rel::Lt => (m as i64) < n as i64,
-                };
-                if !ok {
+                if (m as i64) + off > (n as i64) {
                     return Err(format!("level contradiction: {c}"));
                 }
             }
             (Level::Const(m), Level::Var(v)) => {
-                // `m (+off) <= x_v`: edge `v -> z` with weight `-(m+off)`.
-                edges.push((idx[&v], z, -((m as i64) + off)));
+                // `m + off <= x_v`: edge `v -> z` with weight `-(m + off)`.
+                push_edge(idx[&v], z, -((m as i64) + off));
             }
             (Level::Var(v), Level::Const(n)) => {
                 // `x_v + off <= n`: edge `z -> v` with weight `n - off`.
-                edges.push((z, idx[&v], (n as i64) - off));
+                push_edge(z, idx[&v], (n as i64) - off);
             }
             (Level::Var(u), Level::Var(v)) => {
                 // `x_u + off <= x_v`, i.e. `x_u <= x_v + (-off)`:
                 // edge `v -> u` with weight `-off`.
-                edges.push((idx[&v], idx[&u], -off));
+                push_edge(idx[&v], idx[&u], -off);
             }
         }
     }
@@ -191,7 +463,7 @@ pub fn check_satisfiable(cs: &[Constraint]) -> Result<(), String> {
     // beyond the floor below.
     for v in 0..nvars {
         // Floor `x_v >= 0`: edge `v -> z` weight `0`.
-        edges.push((v, z, 0));
+        push_edge(v, z, 0);
     }
     let nnodes = nvars + 1;
     // Bellman-Ford with all-zero init (catches cycles in every component).
@@ -257,7 +529,20 @@ pub fn check_satisfiable(cs: &[Constraint]) -> Result<(), String> {
             involved.join(", ")
         ));
     }
-    Ok(())
+    Ok(SolvedConstraints {
+        ids,
+        idx,
+        edges,
+        pot: dist,
+    })
+}
+
+/// Check a set of constraints for satisfiability. `Ok(())` means some
+/// assignment of `Type`-levels (`>= 0`) to variables satisfies all of them;
+/// `Err` describes one violated requirement (concrete contradiction or a
+/// negative cycle through variables).
+pub fn check_satisfiable(cs: &[Constraint]) -> Result<(), String> {
+    solve_constraints(cs).map(|_| ())
 }
 
 #[cfg(test)]
@@ -322,5 +607,136 @@ mod tests {
             Constraint::new(c, Rel::Le, a),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn rel_plus_and_projection_exactness() {
+        let (a, b, m1, m2) = (Level::Var(1), Level::Var(2), Level::Var(3), Level::Var(4));
+        // Hidden strict chain `a < m1 < m2 <= b` projects to `a + 2 <= b`.
+        let cs = vec![
+            Constraint::new(a, Rel::Lt, m1),
+            Constraint::new(m1, Rel::Lt, m2),
+            Constraint::new(m2, Rel::Le, b),
+        ];
+        let proj = solve_constraints(&cs).unwrap().project(&[1, 2]).unwrap();
+        assert_eq!(proj, vec![Constraint::new(a, Rel::Plus(2), b)]);
+
+        // `a = 1, b = 2` fails `a + 2 <= b`; `a = 1, b = 3` succeeds.
+        let mut bad = proj.clone();
+        bad.push(Constraint::new(Level::Const(1), Rel::Le, a));
+        bad.push(Constraint::new(b, Rel::Le, Level::Const(2)));
+        assert!(check_satisfiable(&bad).is_err());
+
+        let mut good = proj.clone();
+        good.push(Constraint::new(Level::Const(1), Rel::Le, a));
+        good.push(Constraint::new(b, Rel::Le, Level::Const(3)));
+        assert!(check_satisfiable(&good).is_ok());
+
+        // No visible vars => empty projected constraints.
+        let empty_proj = solve_constraints(&cs).unwrap().project(&[]).unwrap();
+        assert!(empty_proj.is_empty());
+    }
+
+    #[test]
+    fn projection_sccs_constants_and_transitive_reduction() {
+        // 3-var equality SCC `1 == 2 == 3`, constant-pinned `4 == 3`, `1 < 4`, `4 < 5`,
+        // plus hidden intermediate vars `10`, `11`.
+        let v = |i| Level::Var(i);
+        let cs = vec![
+            Constraint::new(v(1), Rel::Le, v(10)),
+            Constraint::new(v(10), Rel::Le, v(2)),
+            Constraint::new(v(2), Rel::Le, v(3)),
+            Constraint::new(v(3), Rel::Le, v(1)),
+            Constraint::new(Level::Const(3), Rel::Le, v(11)),
+            Constraint::new(v(11), Rel::Le, v(4)),
+            Constraint::new(v(4), Rel::Le, Level::Const(3)),
+            Constraint::new(v(2), Rel::Lt, v(4)),
+            Constraint::new(v(4), Rel::Lt, v(5)),
+        ];
+        let vis = [1, 2, 3, 4, 5];
+        let proj = solve_constraints(&cs).unwrap().project(&vis).unwrap();
+        // `4 == 3`, `1 == 2 == 3` (3-cycle), `1 <= 2` (from `1 < 4 = 3`), `4 <= 5` (from `4 < 5`).
+        assert!(proj.len() <= 7, "expected minimal reduced constraints, got: {proj:?}");
+
+        // Exhaustive semantic equivalence over small integer assignments.
+        assert_projection_equiv(&cs, &vis, &[10, 11], 5);
+    }
+
+    /// Verify for every assignment `σ ∈ [0..=max_val]^|vis|` that
+    /// `(∃ τ >= 0. (σ ∪ τ) |= orig) <=> σ |= proj` using Bellman-Ford on `orig + σ`
+    /// vs `proj + σ`.
+    fn assert_projection_equiv(orig: &[Constraint], vis: &[u32], _hid: &[u32], max_val: u32) {
+        let proj = solve_constraints(orig).unwrap().project(vis).unwrap();
+        let mut assignment = vec![0u32; vis.len()];
+        loop {
+            let mut pin = Vec::with_capacity(vis.len() * 2);
+            for (&vid, &val) in vis.iter().zip(&assignment) {
+                pin.push(Constraint::new(Level::Const(val), Rel::Le, Level::Var(vid)));
+                pin.push(Constraint::new(Level::Var(vid), Rel::Le, Level::Const(val)));
+            }
+            let mut c_orig = orig.to_vec();
+            c_orig.extend_from_slice(&pin);
+            let mut c_proj = proj.clone();
+            c_proj.extend_from_slice(&pin);
+            assert_eq!(
+                check_satisfiable(&c_orig).is_ok(),
+                check_satisfiable(&c_proj).is_ok(),
+                "projection mismatch at {vis:?} = {assignment:?}\norig: {orig:?}\nproj: {proj:?}"
+            );
+            // Next assignment in lexicographic order.
+            let mut k = vis.len();
+            while k > 0 {
+                k -= 1;
+                if assignment[k] < max_val {
+                    assignment[k] += 1;
+                    break;
+                }
+                assignment[k] = 0;
+                if k == 0 {
+                    return;
+                }
+            }
+            if vis.is_empty() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn projection_semantic_equivalence_cases() {
+        let v = |i| Level::Var(i);
+        // Case 1: diamond with strict + loose paths and upper/lower bounds via hidden vars.
+        let c1 = vec![
+            Constraint::new(v(1), Rel::Le, v(10)),
+            Constraint::new(v(10), Rel::Lt, v(2)),
+            Constraint::new(v(1), Rel::Lt, v(11)),
+            Constraint::new(v(11), Rel::Lt, v(2)),
+            Constraint::new(v(2), Rel::Le, v(3)),
+            Constraint::new(v(10), Rel::Le, Level::Const(4)),
+            Constraint::new(Level::Const(1), Rel::Le, v(11)),
+        ];
+        assert_projection_equiv(&c1, &[1, 2, 3], &[10, 11], 5);
+
+        // Case 2: disjoint upper and lower constant bounds (`1 <= 2`, `5 <= 2` via `3`),
+        // testing elimination of positive-weight binary paths through `z`.
+        let c2 = vec![
+            Constraint::new(v(1), Rel::Le, v(10)),
+            Constraint::new(v(10), Rel::Le, Level::Const(2)),
+            Constraint::new(Level::Const(3), Rel::Le, v(11)),
+            Constraint::new(v(11), Rel::Lt, v(2)),
+            Constraint::new(v(1), Rel::Le, v(3)),
+            Constraint::new(v(3), Rel::Le, v(2)),
+        ];
+        assert_projection_equiv(&c2, &[1, 2, 3], &[10, 11], 5);
+
+        // Case 3: pinned to 0 + strict chain + equality SCC through hidden var.
+        let c3 = vec![
+            Constraint::new(v(1), Rel::Le, Level::Const(0)),
+            Constraint::new(v(1), Rel::Lt, v(2)),
+            Constraint::new(v(2), Rel::Le, v(10)),
+            Constraint::new(v(10), Rel::Le, v(3)),
+            Constraint::new(v(3), Rel::Le, v(2)),
+        ];
+        assert_projection_equiv(&c3, &[1, 2, 3], &[10], 4);
     }
 }

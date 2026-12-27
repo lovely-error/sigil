@@ -10,7 +10,9 @@ impl Checker {
     // -- universe levels ----------------------------------------------------
 
     pub(super) fn urecord(&mut self, c: Constraint) {
-        self.ucons.push(c);
+        if !c.is_trivial() {
+            self.ucons.push(c);
+        }
     }
 
     /// Cycle-check the accumulated constraints (called at each successful def
@@ -62,6 +64,7 @@ impl Checker {
             (Sort::Type(Level::Const(m)), Sort::Type(Level::Const(n))) => {
                 Sort::Type(Level::Const(*m.max(n)))
             }
+            (Sort::Type(a), Sort::Type(b)) if a == b => Sort::Type(*a),
             (Sort::Type(a), Sort::Type(b)) => {
                 let w = self.fresh_level();
                 self.urecord(Constraint::new(*a, Rel::Le, w));
@@ -132,12 +135,12 @@ impl Checker {
                 .copied()
                 .zip(inst.iter().copied())
                 .collect();
-            let to_add: Vec<Constraint> = scheme
-                .constraints
-                .iter()
-                .map(|c| subst_level_constraint(c, &map))
-                .collect();
-            self.ucons.extend(to_add);
+            for c in &scheme.constraints {
+                let sc = subst_level_constraint(c, &map);
+                if !sc.is_trivial() {
+                    self.ucons.push(sc);
+                }
+            }
         }
         Ok(())
     }

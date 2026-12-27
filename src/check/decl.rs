@@ -4,9 +4,10 @@
 use super::scope::{display_name, fresh_wild};
 use super::{Checker, Checkpoint, Ctx, Decl, ItemCheckReport, ItemDeps, ItemStatus, Scheme};
 use crate::core::{
-    level_vars_constraint, level_vars_value, level_vars_value_effective, pretty_core_human,
-    pretty_value_display, Core, Env, GlobalDef, RewriteTable, Sort, Value, FUEL_LIMIT,
+    level_vars_value, level_vars_value_effective, pretty_core_human, pretty_value_display, Core,
+    Env, GlobalDef, RewriteTable, Sort, Value, FUEL_LIMIT,
 };
+use crate::levels::{solve_constraints, Constraint};
 use crate::lexer::Span;
 use crate::meta::contains_meta;
 use crate::parser::{SDecl, SExpr, SItem};
@@ -369,11 +370,28 @@ impl Checker {
             pre_ty_v,
             val_eval_err_prefix,
         } = commit;
-        let res: Result<(Value, Value), String> = (|| {
+        let res: Result<(Value, Value, Vec<u32>, Vec<Constraint>), String> = (|| {
             self.drain_postponed().map_err(|e| format!("{e}"))?;
             self.unsolved_holes().map_err(|e| format!("{e}"))?;
             self.unresolved_postponed().map_err(|e| format!("{e}"))?;
-            self.ucheck()
+            if ckpt.ucons > 0 {
+                self.ucheck()
+                    .map_err(|e| format!("universe inconsistency: {e}"))?;
+            }
+            let new_ucons = &self.ucons[ckpt.ucons..];
+            #[cfg(debug_assertions)]
+            for c in new_ucons {
+                for l in [c.lhs, c.rhs] {
+                    if let crate::levels::Level::Var(a) = l {
+                        debug_assert!(
+                            a >= ckpt.level_next,
+                            "constraint {c} in decl '{name}' mentions level var ?{a} from before this decl (start ?{})",
+                            ckpt.level_next
+                        );
+                    }
+                }
+            }
+            let solved = solve_constraints(new_ucons)
                 .map_err(|e| format!("universe inconsistency: {e}"))?;
             let empty = Env::new();
             let ty_v = match pre_ty_v {
@@ -397,22 +415,22 @@ impl Checker {
                         .to_string(),
                 );
             }
-            Ok((ty_v, val_v))
+            let mut vars: Vec<u32> = Vec::new();
+            level_vars_value(&ty_v, &mut vars);
+            level_vars_value(&val_v, &mut vars);
+            let projected = solved
+                .project(&vars)
+                .map_err(|e| format!("universe inconsistency: {e}"))?;
+            Ok((ty_v, val_v, vars, projected))
         })();
 
         match res {
-            Ok((ty_v, val_v)) => {
-                let mut vars: Vec<u32> = Vec::new();
-                level_vars_value(&ty_v, &mut vars);
-                level_vars_value(&val_v, &mut vars);
-                // Every variable the retained constraints mention must be
-                // quantified too: otherwise instantiation re-records the raw
-                // id and one use's bounds leak into the next (spurious
-                // universe inconsistencies across definitions).
-                let retained = self.ucons[ckpt.ucons..].to_vec();
-                for c in &retained {
-                    level_vars_constraint(c, &mut vars);
-                }
+            Ok((ty_v, val_v, vars, projected)) => {
+                // Every level variable in `ty_v`/`val_v` is generalized into
+                // `scheme.vars` and all constraints over hidden variables have
+                // been projected exactly onto `vars`; drop this def's raw
+                // constraints from `self.ucons` so later defs stay O(single def).
+                self.ucons.truncate(ckpt.ucons);
                 let mut val_eff_vars: Vec<u32> = Vec::new();
                 level_vars_value_effective(&val_v, &self.gvals, &mut val_eff_vars);
                 let value_level_ixs: Vec<usize> = vars
@@ -422,7 +440,7 @@ impl Checker {
                     .collect();
                 let scheme = Scheme {
                     vars,
-                    constraints: retained,
+                    constraints: projected,
                 };
                 self.gnames.push(name.clone());
                 self.gtypes.push(Some(ty_v.clone()));
